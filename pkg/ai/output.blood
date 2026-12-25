@@ -143,7 +143,6 @@ priv fn check_snapshot(part: Part, text: str) fails { Error } {
 
 priv fn snapshot_part(mut stream: Stream, pos: Position, text: str, complete: bool = true) fails { Error } {
     if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count { fail .InvalidResponse }
-    if !complete && text.is_empty() { return }
     if stream.parts.get_view(pos) is .Some(part) {
         check_snapshot(part, text)?
         if part.complete { return }
