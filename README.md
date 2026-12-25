@@ -328,6 +328,7 @@ bd
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
+- At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Press Enter to send the edited message.
 - Use the mouse wheel or Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Scroll to the end to follow new output again. Scrolling and resizing do not pause Bash commands.
 
 ### First session
@@ -417,6 +418,16 @@ pub fn ask_codex(credential: ai.Credential, prompt: str) -> ai.Completion
 ```
 
 Both examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. It uses server-sent events internally. Requests have a 120-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
+
+For a vision-capable model, attach one or more images to a user message in `ai.complete` or `ai.respond`. Supply encoded file bytes (`Vec<u8>`) in PNG, JPEG, WebP or non-animated GIF format. The library sends text first (omit it with `content: ""`), then images in order as base64 data URLs. The 8 MiB request limit includes that encoding and all conversation history. File paths in text are not read automatically.
+
+```blood
+let message = ai.Message {
+    role: .User
+    content: "What does this screenshot show?"
+    images: [ai.Image { format: .Png, data: move png_bytes }]
+}
+```
 
 **Protect credentials in your application.** Keep a separate record per provider. `ai.encode_credential` and `ai.decode_credential` handle one plaintext JSON record, not a file. OAuth `expires` is Unix time in milliseconds. When `credential.expired()` is true, call `ai.refresh(credential)?` and securely replace the old record with the returned one before the next request. Keep credentials, login state and callback URLs out of logs, scripts, worker messages and snapshots.
 

@@ -11,6 +11,7 @@ pub enum Error {
     RandomFailed
     InvalidCallback
     InvalidToken
+    InvalidImage
     RequestTooLarge
     TransportFailed
     Timeout

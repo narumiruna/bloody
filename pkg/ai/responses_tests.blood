@@ -125,3 +125,47 @@ test "HTTP failures never retry, refresh or switch providers" {
         }
     }
 }
+
+test "both providers send ordered user images as standard padded base64 with optional text" {
+    for p in providers() {
+        let model = p.model("gpt-6.1-sol")?
+        let codex = p == .OpenAICodex
+        let credential = if codex { oauth() } else { key() }
+        let reply = if codex { terminal(RESPONSE) } else { RESPONSE }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(reply.clone())) } {
+            let messages = [
+                Message { role: .User, content: "compare", images: [
+                    Image { format: .Png, data: [137, 80, 78, 71] },
+                    Image { format: .Jpeg, data: [255, 216, 255] }
+                ] },
+                Message { role: .User, content: "", images: [Image { format: .Webp, data: [251, 255] }] }
+            ]
+            let _ = complete_with(model, credential, messages)?
+            let calls = Probe.requests()
+            let input = std.json.Cursor.new(calls[0].body).field("input")?
+            let parts = input.index(0)?.field("content")?
+            assert parts.index(0)?.field("text")?.as_str()? == "compare"
+            let png = parts.index(1)?
+            assert png.field("type")?.as_str()? == "input_image"
+            assert png.field("detail")?.as_str()? == "auto"
+            assert png.get_field("text")?.is_none()
+            assert png.field("image_url")?.as_str()? == "data:image/png;base64,iVBORw=="
+            assert parts.index(2)?.field("image_url")?.as_str()? == "data:image/jpeg;base64,/9j/"
+            let only = input.index(1)?.field("content")?
+            assert only.index(0)?.field("image_url")?.as_str()? == "data:image/webp;base64,+/8="
+            assert (try only.index(1)).is_err()
+        }
+    }
+}
+
+test "empty images and images outside user messages are rejected before transport" {
+    let model = provider("openai")?.model("gpt-6.1-sol")?
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.TransportFailed)) } {
+        for role in [Role.Developer, Role.Assistant, Role.User] {
+            let data: Vec<u8> = if role is .User { [] } else { [1] }
+            let msg = Message { role, content: "", images: [Image { format: .Gif, data }] }
+            assert (try respond_with(model, key(), [.Message(msg)], [])) is .Err(.InvalidImage)
+        }
+        assert Probe.requests().is_empty()
+    }
+}

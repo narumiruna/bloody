@@ -13,6 +13,7 @@ pub struct Transcript {
     priv latest: u64 = 0
     priv cols: u64 = 0
     priv height: u64 = 0
+    priv full_width_rows: u64 = 0
     priv top: Option<u64> = .None
 }
 
@@ -111,6 +112,7 @@ pub fn Transcript.dismiss_preview(mut t: Transcript) {
     // The preview owns exactly one tag and no other styling or list metadata.
     let span = t.spans.len() - 1
     if t.spans[span].start != t.latest { return }
+    t.full_width_rows = 0
     t.spans.truncate(span)
     t.text = t.text[0..t.latest].clone()
     while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= t.latest {
@@ -140,6 +142,7 @@ pub fn Transcript.scroll(mut t: Transcript, up: bool, step: u64) {
 priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
     if cols == t.cols { return }
     let anchor = if t.top is .Some(i) { t.starts[i] } else { 0 }
+    t.full_width_rows = 0
     t.cols = cols
     t.starts.clear()
     t.indents.clear()
@@ -204,6 +207,24 @@ priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut
 }
 
 pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
+    t.viewport(cols, height, false)
+}
+
+pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64) -> str {
+    if cols < 3 || height < 2 || t.is_empty() { return t.render(cols, height) }
+    // Appends can only increase the full-width row count. Reuse that lower
+    // bound so we don't rewrap the entire history twice on every frame.
+    if t.cols != cols - 1 || t.full_width_rows <= height {
+        t.reflow(cols)
+        if t.starts.len() <= height { return t.render(cols, height) }
+        let rows = t.starts.len()
+        t.reflow(cols - 1)
+        t.full_width_rows = rows
+    }
+    t.viewport(cols - 1, height, t.starts.len() > height)
+}
+
+priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar: bool) -> str {
     t.height = height
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
@@ -211,6 +232,8 @@ pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
     if t.top is .Some(i) && i >= last { t.follow() }
     let first = t.top ?? last
     let end = std.num.min(first + height, t.starts.len())
+    let thumb = if scrollbar { std.num.max(1, height * height / t.starts.len()) } else { 0 }
+    let offset = if scrollbar { first * (height - thumb) / last } else { 0 }
     let out = ""
     let index = t.first_span(t.starts[first])
     for i in first..end {
@@ -225,7 +248,11 @@ pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
         } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
         else { t.draw(mut out, start, limit, mut index) }
         // Full rows soft-wrap naturally so a long sign-in URL stays copyable.
-        if i + 1 < end && (hard || indent + std.text.str_width_range(t.text, start, limit) < cols) {
+        if scrollbar {
+            let mark = if i - first >= offset && i - first < offset + thumb { "${LAVENDER}┃" } else { "${MUTED}│" }
+            out.push("\x1b[${cols + 1}G$mark$RESET")
+            if i + 1 < end { out.push("\r\n") }
+        } else if i + 1 < end && (hard || indent + std.text.str_width_range(t.text, start, limit) < cols) {
             out.push("\r\n")
         }
     }

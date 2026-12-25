@@ -7,14 +7,14 @@ pub fn Session.next(mut s: Session) -> Step {
         if s.steps >= 64 { return .Limit }
         skip_pending(mut s, "Skipped: the user changed the task.")
         let corrections = std.mem.take(mut s.steering)
-        for text in move corrections { message(mut s, .User, move text) }
+        for msg in move corrections { s.history.push(.Message(move msg)) }
         s.needs_reply = true
     }
     if s.pending.front() is .Some(call) { return .Tool(call.to_owned()) }
     if !s.needs_reply {
         s.running = false
-        let .Some(text) = s.followups.pop_front() else { return .Idle }
-        let _ = s.submit(move text, false)
+        let .Some(msg) = s.followups.pop_front() else { return .Idle }
+        let _ = s.submit_images(move msg.content, move msg.images, false)
     }
     if s.steps >= 64 { return .Limit }
     s.steps += 1

@@ -74,6 +74,48 @@ test "short terminals show a command before allowing selection" {
     }
 }
 
+test "Working stays at the prompt across model and tool steps until idle" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        assert frame(mut app, 80, 24).contains("\x1b[24;1H${DIM}Working…")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        app.working = "Thinking"
+        assert frame(mut app, 120, 24).contains("Working…")
+        let call = ai.Call { name: "read", call_id: "one", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+        let between = frame(mut app, 42, 6)
+        assert between.contains("Working…") && !between.contains("Ready")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Tool { .. })
+        app.working = "Running read"
+        on_key(mut app, .Text("correction"))
+        assert frame(mut app, 42, 6).contains("Working…")
+        receive(mut app, .Tool { summary: "read", output: "ok" })
+        assert frame(mut app, 42, 6).contains("Working…")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
+        schedule(mut app)
+        assert !frame(mut app, 80, 24).contains("Working…")
+    }
+}
+
+test "Working clears on failure and Ctrl+C" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "first", false)
+        app.working = "Thinking"
+        on_key(mut app, .Interrupt)
+        assert !frame(mut app, 80, 24).contains("Working…")
+        submit(mut app, "second", false)
+        assert frame(mut app, 80, 24).contains("Working…")
+        receive(mut app, .Error(.Http { status: 500 }))
+        assert !frame(mut app, 80, 24).contains("Working…")
+    }
+}
+
 test "signing in displays a cancellable wait state without a send prompt" {
     let app = sample_app()
     app.working = "Signing in"
@@ -213,4 +255,19 @@ test "running preview is literal across pages and cancellation removes only that
         assert !app.transcript.contains(preview) && app.transcript.contains("task")
         assert app.transcript.contains("Stopped") && !app.transcript.contains("✓")
     }
+}
+
+test "transcript scrollbar tracks wrapped history and disappears when it fits" {
+    let app = sample_app()
+    app.transcript.push("", std.text.repeat("界", 30))
+    assert !frame(mut app, 20, 6).contains("┃")
+    app.transcript.push("", "end")
+    let bottom = frame(mut app, 20, 6)
+    assert bottom.contains("end\x1b[20G\x1b[38;2;167;152;215m┃") && bottom.contains("│")
+    app.transcript.page(true)
+    let first = frame(mut app, 20, 6)
+    assert first.contains("${std.text.repeat("界", 9)}\x1b[20G\x1b[38;2;167;152;215m┃")
+    assert !first.contains("end\x1b[20G")
+    let large = frame(mut app, 20, 7)
+    assert !large.contains("┃") && !large.contains("│") && !app.transcript.scrolled()
 }

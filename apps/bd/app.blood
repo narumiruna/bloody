@@ -12,6 +12,9 @@ priv struct App {
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     screen: Screen = .Chat
     editor: tui.Editor = tui.Editor.new()
+    sent: Vec<str> = []
+    history_offset: u64 = 0
+    draft: tui.Editor = tui.Editor.new()
     menu: tui.Menu = tui.Menu { title: "", labels: [] }
     login: Option<ai.Login> = .None
     job: Option<Job> = .None

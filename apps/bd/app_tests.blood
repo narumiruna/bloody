@@ -146,3 +146,38 @@ test "only replies render Markdown; queued input survives the running Bash previ
         assert app.session.history[4] is .Output { output, .. } && output == "Error: **文字**"
     }
 }
+
+test "chat arrows recall only submitted messages and restore the draft and cursor" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        on_key(mut app, .Up)
+        assert app.editor.text.is_empty()
+        submit(mut app, "第一句", false)
+        submit(mut app, "/unknown", false)
+        submit(mut app, "sk-rejected", false)
+        submit(mut app, "second", true)
+        on_key(mut app, .Text("ab"))
+        on_key(mut app, .Left)
+        on_key(mut app, .Down)
+        on_key(mut app, .Up)
+        assert app.editor.text == "second"
+        on_key(mut app, .Up)
+        on_key(mut app, .Up)
+        assert app.editor.text == "第一句"
+        on_key(mut app, .Down)
+        assert app.editor.text == "second"
+        on_key(mut app, .Down)
+        on_key(mut app, .Text("!"))
+        assert app.editor.text == "a!b"
+        on_key(mut app, .Up)
+        on_key(mut app, .Text("!"))
+        on_key(mut app, .Enter)
+        on_key(mut app, .Up)
+        assert app.editor.text == "second!"
+        on_key(mut app, .Up)
+        assert app.editor.text == "second"
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Down)
+        assert app.editor.text.is_empty()
+    }
+}

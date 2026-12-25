@@ -44,6 +44,7 @@ priv fn submit(mut app: App, text: str, follow: bool) {
         .Steer => "  steer  "
         .FollowUp => "  queued  "
     }
+    app.sent.push(text.clone())
     line(mut app, label, text)
 }
 
@@ -70,6 +71,30 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     }
 }
 
+priv fn recall(mut app: App, older: bool) {
+    if older {
+        if app.history_offset == app.sent.len() { return }
+        if app.history_offset == 0 {
+            app.draft = std.mem.replace(mut app.editor, tui.Editor.new())
+        }
+        app.history_offset += 1
+    } else {
+        if app.history_offset == 0 { return }
+        app.history_offset -= 1
+        if app.history_offset == 0 {
+            app.editor = std.mem.replace(mut app.draft, tui.Editor.new())
+            return
+        }
+    }
+    let _ = app.editor.take()
+    app.editor.apply(.Text(app.sent[app.sent.len() - app.history_offset].clone()))
+}
+
+priv fn reset_recall(mut app: App) {
+    app.history_offset = 0
+    app.draft = tui.Editor.new()
+}
+
 priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if key is .Eof {
         app.quit = true
@@ -84,6 +109,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         return
     }
     if key is .Interrupt {
+        reset_recall(mut app)
         app.suggestions.labels.clear()
         if app.session.busy() || !app.working.is_empty() {
             stop(mut app, "Stopped. Already completed actions are not undone.")
@@ -117,7 +143,12 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
                 if key is .Tab { return }
             }
         }
+        if app.screen is .Chat && (key is .Up || key is .Down) {
+            recall(mut app, key is .Up)
+            return
+        }
         if key is .Enter || key is .AltEnter {
+            reset_recall(mut app)
             app.suggestions.labels.clear()
             let text = app.editor.take().trim()
             if app.screen is .Chat { submit(mut app, text, key is .AltEnter) }

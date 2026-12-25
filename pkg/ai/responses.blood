@@ -4,9 +4,19 @@ namespace ai
 @std.Json(rename_all: "lowercase")
 pub enum Role { Developer, User, Assistant }
 
+@derive(Copy, Eq)
+pub enum ImageFormat { Png, Jpeg, Webp, Gif }
+
+/// Encoded image file bytes, not base64 or raw pixels.
+pub struct Image {
+    pub format: ImageFormat
+    pub data: Vec<u8>
+}
+
 pub struct Message {
     pub role: Role
     pub content: str
+    pub images: Vec<Image> = []
 }
 
 pub struct Completion {
@@ -41,7 +51,7 @@ priv struct Body {
 priv enum Input {
     Message {
         role: Role
-        content: Vec<Text>
+        content: Vec<ContentPart>
         @std.Json(omit_empty)
         id: str
         @std.Json(omit_empty)
@@ -52,25 +62,41 @@ priv enum Input {
 }
 
 @derive(std.Json)
-priv struct Text {
-    @std.Json(rename: "type")
-    kind: str
-    text: str
-    @std.Json(omit_empty)
-    annotations: Option<Vec<str>> = .None
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ContentPart {
+    InputText { text: str }
+    InputImage { image_url: str, detail: str }
+    OutputText { text: str, annotations: Vec<str> }
 }
 
-priv fn input_message(msg: Message, index: u64) -> Input {
+priv fn input_message(msg: Message, index: u64, mut image_budget: u64) -> Input fails { Error } {
+    if !msg.images.is_empty() && msg.role != .User { fail .InvalidImage }
     if msg.role is .Assistant {
-        let part = Text { kind: "output_text", text: msg.content.clone(), annotations: .Some([]) }
         return .Message {
             role: msg.role
-            content: [part]
+            content: [.OutputText { text: msg.content.clone(), annotations: [] }]
             id: "msg_bloody_$index"
             status: "completed"
         }
     }
-    .Message { role: msg.role, content: [Text { kind: "input_text", text: msg.content.clone() }], id: "", status: "" }
+    let content: Vec<ContentPart> = []
+    if !msg.content.is_empty() || msg.images.is_empty() {
+        content.push(.InputText { text: msg.content.clone() })
+    }
+    for image in msg.images {
+        if image.data.is_empty() { fail .InvalidImage }
+        if image.data.len() > image_budget / 4 * 3 { fail .RequestTooLarge }
+        image_budget -= (image.data.len() + 2) / 3 * 4
+        let mime = match image.format {
+            .Png => "image/png"
+            .Jpeg => "image/jpeg"
+            .Webp => "image/webp"
+            .Gif => "image/gif"
+        }
+        let url = "data:$mime;base64,${std.enc.base64_str(image.data, .Standard)}"
+        content.push(.InputImage { image_url: move url, detail: "auto" })
+    }
+    .Message { role: msg.role, content, id: "", status: "" }
 }
 
 priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> (Request, Set<str>)
@@ -104,9 +130,11 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
     }
     let pending: Set<str> = Set.new()
     let previous: Set<str> = Set.new()
+    // Bound base64 expansion across all turns before building the curl config.
+    let image_budget = LIMIT
     for item in input {
         let entry: Input = match item {
-            .Message(msg) => input_message(msg, body.input.len())
+            .Message(msg) => input_message(msg, body.input.len(), mut image_budget)?
             .Call(call) => {
                 if call.call_id.trim().is_empty() || !previous.insert(call.call_id.clone()) { fail .InvalidResponse }
                 let _ = pending.insert(call.call_id.clone())

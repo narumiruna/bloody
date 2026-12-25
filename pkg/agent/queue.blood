@@ -1,18 +1,23 @@
 namespace agent
 
 pub fn Session.submit(mut s: Session, move text: str, follow_up: bool) -> Submission {
+    s.submit_images(move text, [], follow_up)
+}
+
+pub fn Session.submit_images(mut s: Session, move text: str, move images: Vec<ai.Image>, follow_up: bool) -> Submission {
+    let msg = ai.Message { role: .User, content: move text, images }
     if !s.running {
-        message(mut s, .User, move text)
+        s.history.push(.Message(move msg))
         s.running = true
         s.needs_reply = true
         s.steps = 0
         return .Start
     }
     if follow_up {
-        s.followups.push_back(move text)
+        s.followups.push_back(move msg)
         return .FollowUp
     }
-    s.steering.push(move text)
+    s.steering.push(move msg)
     .Steer
 }
 
@@ -24,7 +29,9 @@ pub fn Session.stop(mut s: Session) -> Vec<str> {
     if s.running { message(mut s, .Developer, "The previous task stopped. Wait for a new user request.") }
     s.running = false
     s.needs_reply = false
-    let dropped = std.mem.take(mut s.steering)
-    while s.followups.pop_front() is .Some(text) { dropped.push(move text) }
+    let dropped: Vec<str> = []
+    let corrections = std.mem.take(mut s.steering)
+    for msg in move corrections { dropped.push(move msg.content) }
+    while s.followups.pop_front() is .Some(msg) { dropped.push(move msg.content) }
     dropped
 }

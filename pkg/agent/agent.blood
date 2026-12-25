@@ -5,8 +5,8 @@ namespace agent
 pub struct Session {
     pub history: Vec<ai.Item> = []
     priv pending: std.VecDeque<ai.Call> = std.VecDeque.new()
-    priv steering: Vec<str> = []
-    priv followups: std.VecDeque<str> = std.VecDeque.new()
+    priv steering: Vec<ai.Message> = []
+    priv followups: std.VecDeque<ai.Message> = std.VecDeque.new()
     priv running: bool = false
     priv needs_reply: bool = false
     priv steps: u64 = 0
