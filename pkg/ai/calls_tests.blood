@@ -102,6 +102,43 @@ test "Codex message parts and function calls cannot claim the same output index"
     }
 }
 
+test "Codex validates added text prefixes before returning calls" {
+    let message = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"In"}]}}"#)
+    let part = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"In"}}"#)
+    let done = item_done(0, MESSAGE_ITEM)
+    let call = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    for start in [message, part] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$done$call$end")) } {
+            let response = tool_reply(.OpenAICodex, [])?
+            assert response.text == "Inspecting" && response.calls == [read_call()]
+        }
+        let conflict = done.replace("Inspecting", "Different")
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$conflict$call$end")) } {
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "message and call identities cannot overlap across JSON or streamed snapshots" {
+    let same = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"id\":\"fc_1\"")
+    for message in [same.clone(), same.replace("fc_1", "msg_1")] {
+        let json = completed("$message,$CALL_ITEM")
+        let text = item_done(0, message)
+        let call = item_done(1, CALL_ITEM)
+        let end = terminal(json)
+        for (provider, raw) in [
+            (Provider.OpenAI, json.clone()), (.OpenAICodex, "$text$call$end"), (.OpenAICodex, "$call$text$end")
+        ] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+                let result = try tool_reply(provider, [])
+                if message == same { assert result is .Err(.InvalidResponse) }
+                else { assert result is .Ok(reply) && reply.calls == [read_call()] }
+            }
+        }
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)

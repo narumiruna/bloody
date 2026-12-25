@@ -3,7 +3,6 @@ namespace ai
 // Argument snapshots alone cannot authorize a call. Require a completed item
 // and a successful terminal response, even when the stream includes text.
 priv struct PendingCall {
-    item_id: str = ""
     call_id: str = ""
     name: str = ""
     arguments: Part = Part {}
@@ -16,9 +15,8 @@ priv fn reconcile(mut saved: str, value: str) fails { Error } {
 }
 
 priv fn update_arguments(mut stream: Stream, output: u64, doc: std.json.Cursor, delta: bool) fails { Error, std.json.Bad } {
-    if stream.non_calls.contains(output) { fail .InvalidResponse }
+    register_item(mut stream, output, "function_call", doc.opt_str("item_id")?)?
     let call = stream.calls.take_or(output, PendingCall {})
-    if doc.opt_str("item_id")? is .Some(id) { reconcile(mut call.item_id, id)? }
     if doc.opt_str("call_id")? is .Some(id) { reconcile(mut call.call_id, id)? }
     if doc.opt_str("name")? is .Some(name) { reconcile(mut call.name, name)? }
     if delta {
@@ -33,9 +31,7 @@ priv fn update_arguments(mut stream: Stream, output: u64, doc: std.json.Cursor, 
 }
 
 priv fn call_item(mut stream: Stream, output: u64, item: std.json.Cursor, added: bool) fails { Error, std.json.Bad } {
-    if stream.non_calls.contains(output) { fail .InvalidResponse }
     let call = stream.calls.take_or(output, PendingCall {})
-    if item.opt_str("id")? is .Some(id) { reconcile(mut call.item_id, id)? }
     let call_id = item.field("call_id")?.as_str()?
     let name = item.field("name")?.as_str()?
     if call_id.trim().is_empty() || name.trim().is_empty() { fail .InvalidResponse }
@@ -60,11 +56,9 @@ priv fn finished_calls(mut stream: Stream) -> Vec<Call> fails { Error } {
     let order = stream.calls.keys_view().to_vec()
     order.sort()
     let calls: Vec<Call> = []
-    let ids: Set<str> = Set.new()
     for index in order {
         let .Some(call) = stream.calls.remove(index) else { fail .InvalidResponse }
         if !call.complete { fail .Incomplete }
-        if !call.item_id.is_empty() && !ids.insert(move call.item_id) { fail .InvalidResponse }
         calls.push(Call { call_id: move call.call_id, name: move call.name, arguments: move call.arguments.text })
     }
     calls
