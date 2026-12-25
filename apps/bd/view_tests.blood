@@ -29,7 +29,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels == ["/model", "/settings", "/login", "/reload", "/new"]
+        assert app.suggestions.labels == ["/model", "/settings", "/login", "/reload", "/resumes", "/new"]
         on_key(mut app, .Up)
         assert frame(mut app, 50, 4).contains("→ /new")
         on_key(mut app, .Down)
@@ -234,7 +234,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     assert view.contains("\x1b[47;1H\x1b[48;2;56;52;72m")
     app.editor.apply(.Text("/"))
     complete(mut app)
-    let slash = frame(mut app, 40, 12)
+    let slash = frame(mut app, 40, 13)
     assert slash.contains("\x1b[5;1H\x1b[38;2;54;57;70m─") && slash.contains("\x1b[6;1H")
 }
 

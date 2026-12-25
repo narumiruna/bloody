@@ -323,12 +323,15 @@ export PATH="$HOME/.local/bin:$PATH"
 bd
 ```
 
+After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello world"`) to send the first message automatically. The interactive chat stays open for follow-up messages.
+
 ### Full-screen terminal
 
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
 - Use `/reload` while idle to apply model, Bash approval and debug changes from `~/.bd/settings.json` without clearing the conversation or input history. If the file is invalid or the provider changed, the current settings stay in effect. Restart `bd` to switch providers.
+- Use `/resumes` while idle to pick a previous conversation (newest first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Incomplete tool exchanges and journals over 64 MiB cannot be resumed.
 - Use `/new` at an idle prompt to start a fresh session. It clears the conversation and input history but keeps your sign-in, model and settings. It does not undo file changes.
 - At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Press Enter to send the edited message.
 - Use the mouse wheel or Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Scroll to the end to follow new output again. Scrolling and resizing do not pause Bash commands.

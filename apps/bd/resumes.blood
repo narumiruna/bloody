@@ -1,0 +1,160 @@
+namespace bd
+
+priv struct SavedChat {
+    name: str
+    stat: std.sys.Stat
+    title: str
+}
+
+// Only read a prefix for the picker; tool results can include large images.
+priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fails { StorageError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable) != st { fail .StorageUnavailable }
+    let size = if st.len > 16384 { 16384 } else { st.len }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, size) ?? fail .StorageUnavailable
+    let start: u64 = 0
+    for i in 0..size {
+        if bytes[i] != 10 { continue }
+        if start == 0 { start = i + 1; continue }
+        let text = std.text.from_utf8_slice(bytes[start..i]) ?? fail .StorageUnavailable
+        let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
+        if entry is .Message { role: .User, content, .. } { return tui.label(content, 100) }
+        break
+    }
+    fail .StorageUnavailable
+}
+
+priv fn saved_chats(app: App) -> Vec<SavedChat> needs { std.sys.Fs } fails { StorageError } {
+    check_config(app)?
+    let root = "${app.dir}/sessions"
+    let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        _ => fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move dir)
+    check_dir(std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable)?
+    let base = directory_path(dir)
+    let chats: Vec<SavedChat> = []
+    let files = std.sys.Fs.list(base) ?? fail .StorageUnavailable
+    for file in files {
+        if !file.name.ends_with(".jsonl") || file.name == app.journal.name { continue }
+        let path = "$base/${file.name}"
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if (try check_private(st)).is_err() || st.len == 0 { continue }
+        let title = chat_title(path, st) ?? file.name.clone()
+        chats.push(SavedChat { name: file.name.clone(), stat: st, title })
+    }
+    chats.sort_by(|a, b| b.stat.modified.cmp(a.stat.modified))
+    move chats
+}
+
+priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
+    if app.binding.is_none() { line(mut app, "  ! ", "Use /login to sign in first."); return }
+    let chats = saved_chats(app) catch {
+        e => return line(mut app, "  ! ", "Cannot list ~/.bd/sessions/: $e.")
+    }
+    if chats.is_empty() { line(mut app, "  bd  ", "No previous conversations."); return }
+    let labels: Vec<str> = []
+    for chat in chats {
+        let time = std.time.format_rfc3339(chat.stat.modified)
+        labels.push("${time[0..10]} ${time[11..16]}Z  ${chat.title}")
+    }
+    app.resumes = move chats
+    choose(mut app, .Resumes, "Resume conversation", move labels, 0)
+}
+
+priv fn decode_image(url: str) -> ai.Image fails { StorageError } {
+    for format in [ai.ImageFormat.Png, .Jpeg, .Webp, .Gif] {
+        let prefix = "data:${format.mime()};base64,"
+        if url.starts_with(prefix) {
+            let data = std.enc.base64_decode_vec(url[prefix.len()..url.len()], .Standard) ?? fail .StorageUnavailable
+            return ai.Image { format, data }
+        }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn load_chat(app: App, chat: SavedChat) -> agent.Session needs { std.sys.Fs } fails { StorageError } {
+    check_config(app)?
+    let dir = lock_dir("${app.dir}/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let fd = std.sys.Fs.open("${directory_path(dir)}/${chat.name}", .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .SharedNonBlocking) ?? fail .StorageUnavailable
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(st)?
+    if st != chat.stat { fail .StorageUnavailable }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 64 * 1024 * 1024) ?? fail .StorageUnavailable
+    let text = bytes.to_str() ?? fail .StorageUnavailable
+    if !text.ends_with("\n") { fail .StorageUnavailable }
+    let session = agent.Session.new(coding_agent.prompt())
+    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let lines = text.lines()
+    if lines.len() < 2 { fail .StorageUnavailable }
+    // Keep current instructions rather than loading an old developer prompt.
+    let first = std.json.decode<SessionEntry>(lines[0]) ?? fail .StorageUnavailable
+    if !(first is .Message { role: .Developer, .. }) { fail .StorageUnavailable }
+    for i in 1..lines.len() {
+        let entry = std.json.decode<SessionEntry>(lines[i]) ?? fail .StorageUnavailable
+        if i == 1 && !(entry is .Message { role: .User, .. }) { fail .StorageUnavailable }
+        restore_entry(mut session, mut pending, move entry)?
+    }
+    if !pending.is_empty() { fail .StorageUnavailable }
+    move session
+}
+
+priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, move entry: SessionEntry) fails { StorageError } {
+    match move entry {
+        .Message { role, content, images } => {
+            if !pending.is_empty() { fail .StorageUnavailable }
+            if role == .Developer && (content != agent.STOP_NOTICE || !images.is_empty()) { fail .StorageUnavailable }
+            let msg = ai.Message { role, content }
+            for url in images { msg.images.push(decode_image(url)?) }
+            session.history.push(.Message(move msg))
+        }
+        .Call { call_id, name, arguments } => {
+            pending.push_back(call_id.clone())
+            session.history.push(.Call(ai.Call { call_id, name, arguments }))
+        }
+        .Output { call_id, output } => {
+            if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
+            session.history.push(.Output { call_id, output })
+        }
+        .ImageOutput { call_id, output, image } => {
+            if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
+            session.history.push(.ImageOutput { call_id, output, image: decode_image(image)? })
+        }
+    }
+}
+
+priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
+    let chats = std.mem.take(mut app.resumes)
+    let chat = chats[index]
+    let session = load_chat(app, chat) catch {
+        e => return line(mut app, "  ! ", "Cannot resume this conversation: $e. It may have changed or be incomplete.")
+    }
+    let transcript = tui.Transcript.new()
+    let sent: Vec<str> = []
+    let tools: std.VecDeque<str> = std.VecDeque.new()
+    for item in session.history {
+        match item {
+            .Message(msg) => {
+                if msg.role == .User {
+                    sent.push(msg.content.clone())
+                    transcript.push("  you  ", msg.content)
+                } else if msg.role == .Assistant { transcript.push_markdown("  bd", msg.content) }
+            }
+            .Call(call) => tools.push_back(summary(call, app.settings.approval))
+            .Output { output, .. } | .ImageOutput { output, .. } => {
+                let tool = tools.pop_front() ?? "Tool"
+                transcript.push_tool("  · $tool", output)
+            }
+        }
+    }
+    reset_recall(mut app)
+    app.sent = move sent
+    app.transcript = move transcript
+    app.journal = Journal { name: chat.name.clone(), file: chat.stat.file_id(), saved: session.history.len(), bytes: chat.stat.len }
+    app.session = move session
+}

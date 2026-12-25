@@ -4,6 +4,7 @@ priv struct Journal {
     name: str = ""
     file: Option<std.sys.FileId> = .None
     saved: u64 = 0
+    bytes: u64 = 0
     failed: bool = false
 }
 
@@ -60,14 +61,20 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Random } fails 
     defer std.sys.Fs.close_quiet(move pin)
     let fd = private_append_fd(path, pin)?
     defer std.sys.Fs.close_quiet(move fd)
-    let id = (std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+    // Two processes can resume the same chat. Never interleave their histories.
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageUnavailable
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    if st.len != app.journal.bytes { fail .StorageUnavailable }
+    let id = st.file_id() ?? fail .UnsafePermissions
     if app.journal.file is .Some(previous) {
         if previous != id { fail .UnsafePermissions }
     }
     app.journal.file = .Some(id)
     while app.journal.saved < app.session.history.len() {
         let entry = session_entry(app.session.history[app.journal.saved])
-        std.sys.Fs.write_all(fd, "${std.json.encode(entry)}\n") ?? fail .StorageUnavailable
+        let record = "${std.json.encode(entry)}\n"
+        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+        app.journal.bytes += record.len()
         app.journal.saved += 1
     }
 }

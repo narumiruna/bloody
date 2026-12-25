@@ -260,3 +260,14 @@ test "/reload applies saved settings only while idle and preserves the conversat
         assert app.settings == next && app.transcript.contains("Provider changed")
     }
 }
+
+test "startup prompt accepts one nonblank message or no arguments" {
+    assert initial_prompt([]) == .Some("")
+    for flag in ["--prompt", "-p"] {
+        assert initial_prompt([flag.clone(), "  print hello world  "]) == .Some("print hello world")
+        assert initial_prompt([flag.clone()]).is_none()
+        assert initial_prompt([flag.clone(), "  "]).is_none()
+        assert initial_prompt([flag.clone(), "hello", "world"]).is_none()
+    }
+    assert initial_prompt(["--unknown", "hello"]).is_none()
+}

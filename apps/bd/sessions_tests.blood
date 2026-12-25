@@ -55,3 +55,64 @@ test "session journal rejects symlink directories without stopping chat" {
         assert !std.sys.Fs.exists("${app.dir}/${app.journal.name}")?
     }
 }
+
+test "/resumes restores idle history and appends only new messages" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "/resumes", false)
+        assert app.screen is .Chat && app.transcript.contains("No previous")
+        submit(mut app, "第一行\nsecond", false)
+        let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
+        app.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
+        app.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
+        app.session.reply(ai.Completion { text: "finished", usage: .None })
+        assert app.session.next() is .Idle
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.journal.name}"
+        let original = std.sys.Fs.read_text(path)?
+        submit(mut app, "/new", false)
+        on_key(mut app, .Text("/resu"))
+        on_key(mut app, .Enter)
+        assert app.screen is .Resumes && app.menu.labels[0].contains("第一行")
+        on_key(mut app, .Escape)
+        assert app.session.history.len() == 1
+        submit(mut app, "/resumes", false)
+        on_key(mut app, .Enter)
+        assert app.screen is .Chat && !app.session.busy() && app.session.next() is .Idle
+        assert app.transcript.contains("finished") && app.sent == ["第一行\nsecond"]
+        assert app.session.history[4] is .ImageOutput { image, .. } && image.data == [1, 2, 3]
+        submit(mut app, "continue", false)
+        save_session(mut app)
+        let updated = std.sys.Fs.read_text(path)?
+        assert updated.starts_with(original) && updated.lines().len() == 7 && updated.contains("continue")
+    }
+}
+
+test "/resumes keeps the current conversation if a journal changed or is incomplete" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "old", false)
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.journal.name}"
+        stop(mut app, "stop")
+        submit(mut app, "/new", false)
+        submit(mut app, "current", false)
+        stop(mut app, "stop")
+        submit(mut app, "/resumes", false)
+        assert app.screen is .Resumes
+        std.sys.write_text(path, "partial")?
+        on_key(mut app, .Enter)
+        assert app.transcript.contains("Cannot resume") && app.sent == ["current"]
+        submit(mut app, "/resumes", false)
+        on_key(mut app, .Enter)
+        assert app.session.history[1] is .Message(msg) && msg.content == "current"
+    }
+}

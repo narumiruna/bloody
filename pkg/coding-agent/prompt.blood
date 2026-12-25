@@ -5,6 +5,7 @@ pub fn prompt() -> str {
     # bd
 
     - You are bd, a coding agent working in the user's current project.
+    - Users can run `bd -p "print hello world"` (or `bd --prompt "print hello world"`) to send the first message automatically and keep the interactive chat open.
 
     ## Workflow
 
