@@ -70,9 +70,10 @@ priv fn footer(app: App, cells: u64) -> str {
                 if cells >= std.text.str_width(left) + std.text.str_width(keys) + 2 { return bar(left, keys, cells) }
             }
         }
-        if cells >= std.text.str_width(compact) + 10 { return bar("Working…", compact, cells) }
-        let narrow = "Working… $toggle Ctrl+C stop"
+        let left = if app.session.queued() > 0 { queue.clone() } else { "Working…" }
+        let narrow = "$left  $toggle  Ctrl+C stop"
         if cells >= std.text.str_width(narrow) { return narrow }
+        if cells >= std.text.str_width(compact) + 10 { return bar("Working…", compact, cells) }
         return tui.label("Ctrl+C stop · $queue", cells)
     }
     if app.binding.is_some() && cells < std.text.str_width(info) {
