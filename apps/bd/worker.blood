@@ -1,7 +1,7 @@
 namespace bd
 
 priv enum Job {
-    Model { model: ai.Model, input: Vec<ai.Item> }
+    Model { model: ai.Model, input: Vec<ai.Item>, binding: Option<[u8; 32]> }
     Tool { call: ai.Call, approved: bool }
     Login { login: ai.Login, callback: str }
 }
@@ -24,18 +24,24 @@ priv fn explain(e: ai.Error) -> str {
     }
 }
 
-priv fn work(job: Job, root: str, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
-        .Model { model, input } => {
+        .Model { model, input, binding } => {
             let credential = try { current_credential(dir, model.provider)? } catch {
                 e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")
+            }
+            if binding != .Some(identity(credential)) {
+                return .Error("The login changed. Use /login to start a fresh conversation.")
             }
             match try ai.respond(model, credential, input, coding_agent.tools()) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(explain(e))
             }
         }
-        .Tool { call, approved } => .Tool(coding_agent.execute(call, root, dir, approved))
+        .Tool { call, approved } => {
+            let config = std.sys.Fs.resolve(dir) ?? return .Tool("Error: cannot locate protected bd directory.")
+            .Tool(coding_agent.execute(call, project, config, approved))
+        }
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
             .Err(e) => .Error(explain(e))
@@ -74,7 +80,7 @@ priv fn schedule(mut app: App) {
                 stop(mut app, "Unknown model. Use /model to select another.")
                 return
             }
-            app.job = .Some(.Model { model, input: app.session.history.clone() })
+            app.job = .Some(.Model { model, input: app.session.history.clone(), binding: app.binding })
         }
         .Tool(call) => {
             let preview = coding_agent.preview(call)

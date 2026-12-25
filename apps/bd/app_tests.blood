@@ -1,7 +1,7 @@
 namespace bd
 
 priv fn sample_app() -> App {
-    App { dir: "/config", root: "/project", settings: Settings { provider: "openai", model: "gpt-5.4" } }
+    App { dir: "/config", settings: Settings { provider: "openai", model: "gpt-5.4" } }
 }
 
 test "slash commands stay local; cancelled sign-in never exposes credentials or changes the model" {

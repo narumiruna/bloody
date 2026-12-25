@@ -5,7 +5,9 @@ priv fn call(name: str, args: str) -> ai.Call {
 }
 
 priv fn run(root: str, name: str, args: str, approved: bool = true) -> str needs { std.sys.Fs, std.sys.Process } {
-    execute(call(name, args), root, "$root/.bd", approved)
+    let project = std.sys.Fs.open(root, .Read) ?? return "Error: opening project"
+    defer std.sys.Fs.close_quiet(move project)
+    execute(call(name, args), project, "$root/.bd", approved)
 }
 
 test "approval preview shows complete validated arguments and escapes terminal controls" {
@@ -23,6 +25,8 @@ test "denied and malformed calls never run" {
             assert run(root, "write", r#"{"path":"f","content":"changed"}"#, false).starts_with("Error: ")
             assert run(root, "edit", r#"{"path":"f","old_text":"original","new_text":"changed"}"#, false).starts_with("Error: ")
             assert run(root, "bash", r#"{"command":"> f"}"#, false).starts_with("Error: ")
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
             for bad in [
                 call("other", r#"{"command":"> f"}"#)
                 call("write", r#"{"path":"f"}"#)
@@ -32,7 +36,7 @@ test "denied and malformed calls never run" {
                 call("bash", r#"{"command":"> f"} trailing"#)
             ] {
                 assert preview(bad).starts_with("Error: ")
-                assert execute(bad, root, "$root/.bd", true).starts_with("Error: ")
+                assert execute(bad, project, "$root/.bd", true).starts_with("Error: ")
             }
             assert run(root, "bash", r#"{"command":"> f\u0000"}"#).starts_with("Error: ")
             assert run(root, "write", r#"{"path":"f\u0000","content":""}"#).starts_with("Error: ")

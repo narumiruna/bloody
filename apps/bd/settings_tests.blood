@@ -4,7 +4,7 @@ priv fn key_settings() -> Settings { Settings { provider: "openai", model: "gpt-
 priv fn account_settings() -> Settings { Settings { provider: "openai-codex", model: "gpt-6.3-astra" } }
 priv fn fake_key() -> ai.Credential { .ApiKey { key: "sk-FAKE" } }
 priv fn fake_account() -> ai.Credential { .OAuth { access: "OLD", refresh: "BEFORE", expires: 1, account_id: "A" } }
-priv fn rotated_account() -> ai.Credential { .OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "B" } }
+priv fn rotated_account() -> ai.Credential { .OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "A" } }
 
 test "private storage starts empty and remembers independent provider records" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
@@ -132,14 +132,26 @@ test "expired OAuth refresh holds the lock and persists the entire rotation befo
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
         let probe = std.sys.Fs.open(dir, .Read)?
         defer std.sys.Fs.close_quiet(move probe)
-        let failed = try current_credential_with(dir, .OpenAICodex) { _ => .Err(.TransportFailed) }
-        assert failed is .Err(.LoginRequired)
+        for error in [ai.Error.TransportFailed, ai.Error.InvalidToken] {
+            let failed = try current_credential_with(dir, .OpenAICodex) { _ => .Err(error) }
+            assert failed is .Err(.LoginRequired)
+            let retry = try current_credential_with(dir, .OpenAICodex) { _ => .Ok(rotated_account()) }
+            assert retry is .Err(.LoginRequired)
+            assert current_credential(dir, .OpenAI)? == fake_key()
+            save_login(dir, account_settings(), fake_account())?
+        }
+        let other = try current_credential_with(dir, .OpenAICodex) { _ =>
+            .Ok(.OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "OTHER" })
+        }
+        assert other is .Err(.LoginRequired)
+        save_login(dir, account_settings(), fake_account())?
+        let original = saved_identity(dir, "openai-codex")?
         let fresh = current_credential_with(dir, .OpenAICodex) { old =>
             assert old == fake_account()
             assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
             .Ok(rotated_account())
         }?
-        assert fresh == rotated_account()
+        assert fresh == rotated_account() && original == .Some(identity(fresh))
         assert current_credential(open_dir(home.path())?, .OpenAICodex)? == fresh
         assert current_credential(dir, .OpenAI)? == fake_key()
         assert !std.sys.Fs.read_text("$dir/auth.json")?.contains("BEFORE")
@@ -172,6 +184,8 @@ test "a failed login publication restores the selection and leaves the previous 
         assert load_settings(dir)? == key_settings()
         provide { FailDirectorySync } {
             assert (try save_login(dir, account_settings(), fake_account())) is .Err(.StorageUnavailable)
+            let next = ai.Credential.ApiKey { key: "sk-replacement" }
+            assert (try save_login(dir, key_settings(), next)) is .Err(.LoginUncertain)
         }
         assert load_settings(dir)? == key_settings()
         assert current_credential(dir, .OpenAI)? == fake_key()

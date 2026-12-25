@@ -338,7 +338,7 @@ bd
 | Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
 | Ctrl+D | Exit. |
 
-The three commands are local. Use them while idle. Signing in starts a fresh conversation. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
+The three commands are local. Use them while idle. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
 
 ### What bd can access
 
@@ -347,7 +347,7 @@ The three commands are local. Use them while idle. Signing in starts a fresh con
 - `read` reads regular UTF-8 files inside the starting directory without asking. `write` creates or replaces a file, including missing parent directories. `edit` requires exactly one match. File tools reject links, `..`, and the bd configuration directory. Reads and edits are limited to 1 MiB.
 - Each `write`, `edit`, and `bash` request shows its arguments and requires **Allow once**. Enter on **Deny** or Esc rejects it. Bash has no interactive input and a 120-second timeout. Tool results are limited to 64 KiB. Excessive shell output stops the command.
 
-`~/.bd/settings.json` remembers the provider and model. `~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and both files at `0600`. If a login expires and cannot be refreshed, use `/login` again. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
+`~/.bd/settings.json` remembers the provider and model. `~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and both files at `0600`. If a login expires and cannot be refreshed, use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
 
 ### Offline terminal check
 

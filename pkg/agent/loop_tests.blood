@@ -88,5 +88,11 @@ test "stop closes pending calls and never starts queued inputs after an error or
         assert s.next() is .Tool(_)
         s.result("output")
     }
+    let before = s.history.len()
+    assert s.submit("undelivered correction", false) == .Steer
     assert s.next() is .Limit
+    assert s.stop() == ["undelivered correction"]
+    assert s.history.len() == before + 1
+    assert s.history[before] is .Message(m) && m.role is .Developer
+    assert s.submit("unrelated task", false) == .Start && s.next() is .Model
 }

@@ -3,13 +3,15 @@ namespace coding_agent
 priv const FILE_LIMIT: u64 = 1024 * 1024
 priv const NOT_REGULAR: str = "Error: expected a regular project file without links."
 
-priv fn file_tool(name: str, args: Map<str, str>, root: str, config_dir: str) -> str
+priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = args.get("path") ?? return INVALID
     if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.ends_with("/") || path.ends_with("/.") {
         return "Error: invalid file path."
     }
     if path.split_views("/").contains("..") { return "Error: use a path without '..'." }
+    // The name is for policy checks only. All I/O starts from the session's pinned directory.
+    let root = std.sys.Fs.read_link(anchor)?
     let full = std.path.normalize(std.path.join(root, path))
     if !std.path.is_under_in(.Posix, full, root) || full == config_dir || std.path.is_under_in(.Posix, full, config_dir) {
         return "Error: path outside the project or in the protected bd directory."
@@ -18,7 +20,7 @@ priv fn file_tool(name: str, args: Map<str, str>, root: str, config_dir: str) ->
     // On Linux, use the open directory to look up just one component at a time.
     // A symlink swapped in for an earlier component cannot redirect later operations.
     let parts = std.path.relative(root, full).split("/")
-    let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move dir)
     for i in 0..parts.len() - 1 {
         let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[i]}"

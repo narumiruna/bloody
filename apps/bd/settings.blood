@@ -13,6 +13,7 @@ priv enum StorageError {
     InvalidSettings
     InvalidAuth
     LoginRequired
+    LoginUncertain
     StorageUnavailable
 }
 
@@ -33,8 +34,7 @@ priv fn open_dir(home: str) -> str needs { std.sys.Fs } fails { StorageError } {
     dir
 }
 
-// Lock the directory, not an inode that an atomic rename will replace. On Linux
-// /proc/self/fd keeps all child lookups relative to this same checked directory.
+// Lock the directory, not an inode that an atomic rename will replace.
 priv fn lock_dir(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
     let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -43,7 +43,7 @@ priv fn lock_dir(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.
     move fd
 }
 
-priv fn locked_dir(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+priv fn directory_path(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
 
 priv fn read_private(path: str) -> Option<str> needs { std.sys.Fs } fails { StorageError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
@@ -90,14 +90,14 @@ priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Storag
 priv fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .Shared)?
     defer std.sys.Fs.close_quiet(move lock)
-    read_settings(locked_dir(lock))?
+    read_settings(directory_path(lock))?
 }
 
 priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { StorageError } {
     let _ = settings_provider(settings)?
     let lock = lock_dir(dir, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = locked_dir(lock)
+    let root = directory_path(lock)
     let old = read_settings(root)?
     if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
     write_private("$root/settings.json", std.json.encode(settings))?
@@ -133,13 +133,31 @@ priv fn restore_settings(path: str, old: Settings) needs { std.sys.Fs } fails { 
     else { write_private(path, std.json.encode(old))? }
 }
 
+// Keep a session tied to one login without storing API keys in conversation state.
+priv fn identity(credential: ai.Credential) -> [u8; 32] {
+    match credential {
+        .ApiKey { key } => std.crypto.sha256(key)
+        .OAuth { account_id, .. } => std.crypto.sha256(account_id)
+    }
+}
+
+priv fn saved_identity(dir: str, provider: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { StorageError } {
+    if provider.is_empty() { return .None }
+    let lock = lock_dir(dir, .Shared)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let auth = read_auth(directory_path(lock))?
+    let .Some(saved) = auth.get_view(provider) else { return .None }
+    .Some(identity(saved))
+}
+
 priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) needs { std.sys.Fs } fails { StorageError } {
     check_credential(settings_provider(settings)?, credential)?
     let lock = lock_dir(dir, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = locked_dir(lock)
+    let root = directory_path(lock)
     let old = read_settings(root)?
     let auth = read_auth(root)?
+    let previous = auth.remove(settings.provider)
     auth.insert(settings.provider.clone(), credential.clone())
     // Stage both before publishing credentials. If the final rename fails, restore
     // the selection; a directory sync failure is already past that rename.
@@ -157,7 +175,14 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
         }
     }
     if (try std.sys.AtomicFile.commit_durable_staged(move file, .Stable)) is .Err(e) {
-        if old != settings && !(e is .SyncDir { .. }) { restore_settings(path, old)? }
+        if e is .SyncDir { .. } {
+            // The credential is already visible. Restore it before releasing the lock.
+            let _ = auth.remove(settings.provider)
+            if previous is .Some(record) { auth.insert(settings.provider.clone(), move record) }
+            let restored = try write_private("$root/auth.json", std.json.encode(auth))
+            if old != settings { restore_settings(path, old) ?? fail .LoginUncertain }
+            if restored.is_err() { fail .LoginUncertain }
+        } else if old != settings { restore_settings(path, old)? }
         fail .StorageUnavailable
     }
 }
@@ -166,7 +191,7 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, refresh: ai.Cre
     -> ai.Credential needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let lock = lock_dir(dir, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = locked_dir(lock)
+    let root = directory_path(lock)
     let auth = read_auth(root)?
     let old = auth.remove(provider.id()) ?? fail .LoginRequired
     if !old.expired() { return old }
@@ -175,13 +200,10 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, refresh: ai.Cre
     // A crash or failed rotation write must never replay it on the next request.
     let path = "$root/auth.json"
     write_private(path, std.json.encode(auth))?
-    let .Ok(updated) = refresh(old) else {
-        auth.insert(provider.id(), move old)
-        write_private(path, std.json.encode(auth))?
-        fail .LoginRequired
-    }
+    // Even a failed exchange may have consumed the token at the provider.
+    let .Ok(updated) = refresh(old) else { fail .LoginRequired }
     check_credential(provider, updated)?
-    if updated.expired() { fail .LoginRequired }
+    if updated.expired() || identity(updated) != identity(old) { fail .LoginRequired }
     auth.insert(provider.id(), updated.clone())
     write_private(path, std.json.encode(auth)) ?? fail .LoginRequired
     updated

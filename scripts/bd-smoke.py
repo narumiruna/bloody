@@ -71,6 +71,13 @@ class Terminal:
         assert self.proc.wait(timeout=4) == 0
         assert termios.tcgetattr(self.slave) == self.before
 
+    def cleanup(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        os.close(self.master)
+        os.close(self.slave)
+
     def request(self):
         path = self.root / "request"
         for _ in range(300):
@@ -136,7 +143,7 @@ def run(t):
     assert json.loads((home / "settings.json").read_text()) == {"provider": "openai", "model": "gpt-5.4"}
     assert not (t.root / "request").exists()
 
-    t.start("/mock/another-project")
+    t.start("/mock/parent/project")
     t.expect("openai / gpt-5.4 ")
     t.send("你好x\x7f\r")
     raw, data = t.request()
@@ -153,6 +160,10 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[-2]["call_id"] == "skip" and "Skipped" in history[-2]["output"]
     assert history[-1]["content"][0]["text"] == "change"
+    # A replacement ancestor must not redirect automatic reads, approved writes or Bash.
+    (t.root / "parent").rename(t.root / "original")
+    (t.root / "parent").symlink_to(".")
+    (t.root / "project" / "note.txt").write_text("outside")
     t.respond(result(call("write", "write", path="note.txt", content="before")))
     t.expect("→ Deny")
     t.send(DOWN + ENTER)
@@ -176,8 +187,28 @@ def run(t):
     assert json.loads(t.request()[1])["input"][-1]["content"][0]["text"] == "next"
     t.respond("{}", 403)
     t.expect("choose another model")
-    assert not any((t.root / "another-project" / name).exists() for name in ("skipped", "denied"))
+    assert not any((t.root / "original/project" / name).exists() for name in ("skipped", "denied"))
+    assert (t.root / "project/note.txt").read_text() == "outside"
+    assert (t.root / "original/project/note.txt").read_text() == "after"
 
+    # Another bd instance signs in with a different key for the same provider.
+    other = Terminal(t.root)
+    try:
+        other.start()
+        other.expect("openai / gpt-5.4 ")
+        other.send("/login\r")
+        other.expect("Select authentication method:")
+        other.send(DOWN + ENTER)
+        other.expect("API key (hidden)")
+        other.send("sk-different-key\r")
+        other.expect("Key saved")
+        other.close()
+        assert b"sk-different-key" not in other.transcript
+    finally:
+        other.cleanup()
+    t.send("continue\r")
+    t.expect("The login changed")
+    assert not (t.root / "request").exists()
     saved = (home / "auth.json").read_bytes()
     t.send("/login\r\r")
     t.expect("Paste redirect URL")
@@ -219,7 +250,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / "project").mkdir()
-        (root / "another-project").mkdir()
+        (root / "parent/project").mkdir(parents=True)
         bindir = root / "home" / ".local" / "bin"
         bindir.mkdir(parents=True)
         subprocess.run(["install", "-m", "755", "./bd", bindir / "bd"], check=True)
@@ -229,9 +260,5 @@ if __name__ == "__main__":
         try:
             run(terminal)
         finally:
-            if terminal.proc.poll() is None:
-                terminal.proc.kill()
-                terminal.proc.wait()
-            os.close(terminal.master)
-            os.close(terminal.slave)
+            terminal.cleanup()
     print("bd PTY: login, settings, model, queues, all tools, approvals and terminal restoration passed")

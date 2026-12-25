@@ -4,6 +4,7 @@ namespace agent
 /// takes precedence over calls proposed before the correction arrived.
 pub fn Session.next(mut s: Session) -> Step {
     if !s.steering.is_empty() {
+        if s.steps >= 64 { return .Limit }
         skip_pending(mut s, "Skipped: the user changed the task.")
         let corrections = std.mem.take(mut s.steering)
         for text in move corrections { message(mut s, .User, move text) }

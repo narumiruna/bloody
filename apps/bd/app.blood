@@ -4,8 +4,8 @@ namespace bd
 priv enum Screen { Chat, Login, ApiKey, Callback, Models, Settings, Allow }
 
 priv struct App {
-    root: str
     dir: str
+    binding: Option<[u8; 32]> = .None
     settings: Settings
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     screen: Screen = .Chat

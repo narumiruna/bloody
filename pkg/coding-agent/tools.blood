@@ -46,16 +46,17 @@ priv fn bounded(move text: str) -> str {
     "${text[0..end]}$note"
 }
 
-pub fn execute(call: ai.Call, root: str, config_dir: str, approved: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn execute(call: ai.Call, project: std.os.Fd, config_dir: str, approved: bool) -> str needs { std.sys.Fs, std.sys.Process } {
     let args = ai.validate_call(tools(), call) ?? return INVALID
     if call.name != "read" && !approved {
         return "Error: user denied ${call.name}; nothing ran. Respect the denial and reconsider the approach."
     }
+    let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
         let command = args.get_view("command") ?? return INVALID
-        return bash(command, root, 120_000_000_000)
+        return bash(command, anchor, 120_000_000_000)
     }
-    try { file_tool(call.name, args, root, config_dir)? } catch {
+    try { file_tool(call.name, args, anchor, config_dir)? } catch {
         std.sys.IoError { kind, .. } => match kind {
             .NotFound => "Error: file or parent directory not found."
             .Denied => "Error: permission denied."

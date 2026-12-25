@@ -12,7 +12,7 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
     if busy { render(mut app, terminal)? }
 }
 
-priv fn run_job(mut app: App, mut terminal: tui.Terminal, job: Job)
+priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, job: Job)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     app.working = match job {
@@ -23,10 +23,9 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, job: Job)
     render(mut app, terminal)?
     let replies = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move replies)
-    let root = app.root.clone()
     let dir = app.dir.clone()
     scope {
-        let worker = fork { let _ = replies.try_send(work(job, root, dir)) }
+        let worker = fork { let _ = replies.try_send(work(job, project, dir)) }
         defer worker.cancel()
         while !app.quit && !app.working.is_empty() {
             if replies.try_recv() is .Ok(reply) {
@@ -42,14 +41,15 @@ priv fn run(mut app: App) needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
     std.sys.Process, std.sys.Clock, std.tasks.Tasks
 } fails { std.sys.IoError } {
+    let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move project)
     let terminal = tui.Terminal.open()?
     defer terminal.close()
-    let root = app.root.clone()
-    line(mut app, "bd  ", root)
+    line(mut app, "bd  ", std.sys.Fs.resolve(".")?)
     while !app.quit {
         schedule(mut app)
         if app.job.take() is .Some(job) {
-            run_job(mut app, mut terminal, job)?
+            run_job(mut app, mut terminal, project, job)?
         } else {
             render(mut app, terminal)?
             input(mut app, mut terminal, false)?
@@ -68,9 +68,12 @@ pub fn main() -> u8 {
             return 1
         }
         try {
-            let dir = open_dir(home)?
+            let config = std.sys.Fs.open(open_dir(home)?, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move config)
+            let dir = "${directory_path(config)}/."
             let settings = load_settings(dir)?
-            let app = App { root: std.sys.Fs.resolve(".")?, dir, settings }
+            let binding = saved_identity(dir, settings.provider)?
+            let app = App { dir, settings, binding }
             run(mut app)?
             0
         } catch {
