@@ -301,6 +301,49 @@ Managed bytes measure work, not process memory. Synchronous slots, values, and l
 
 The [example host](pkg/host/worker.blood) enforces one five-second deadline across tool waits and worker restarts. Each worker gets two CPU seconds, 256 MiB of address space, 32 file descriptors, and no core dumps. These limits do not isolate tenants.
 
+## Generate text from a Blood application
+
+[`pkg/ai`](pkg/ai) is a separate Blood library. It does not add commands to the CLI or give Bloody scripts access to a model. On Linux, install curl 8.4 or later with HTTPS support at `/usr/bin/curl`. A workspace application can use this manifest:
+
+```blood
+Package {
+    name: "chat"
+    caps: [.Clock, .Process, .Random]
+    deps: [Dep { name: "ai", caps: [.Clock, .Process, .Random] }]
+}
+```
+
+Choose a provider with `ai.provider(id)`, list its models with `provider.models()`, then call `provider.model(id)`. The built-in [catalogs](pkg/ai/models.blood) do not guarantee account access. The same ID can have different limits on each provider.
+
+### OpenAI API key
+
+Pass a literal key from your application's secret store. Requests go to the OpenAI Responses API and can incur charges.
+
+```blood
+pub fn ask_openai(key: str, prompt: str) -> ai.Completion
+    needs { std.sys.Process, std.sys.Clock } fails { ai.Error } {
+    let model = ai.provider("openai")?.model("gpt-4.1-mini")?
+    let credential = ai.Credential.ApiKey { key: key.clone() }
+    ai.complete(model, credential, [ai.Message { role: .User, content: prompt.clone() }])?
+}
+```
+
+### Codex OAuth
+
+Call `let login = ai.begin_login()?` with `std.sys.Random`. Open `login.url` in the user's browser. Your application must collect the full redirect URL at `http://localhost:1455/auth/callback` and pass it to `ai.finish_login(login, callback)?`. The library does not start a listener. Keep the returned credential for ChatGPT Codex requests.
+
+```blood
+pub fn ask_codex(credential: ai.Credential, prompt: str) -> ai.Completion
+    needs { std.sys.Process, std.sys.Clock } fails { ai.Error } {
+    let model = ai.provider("openai-codex")?.model("gpt-6.1-sol")?
+    ai.complete(model, credential, [ai.Message { role: .User, content: prompt.clone() }])?
+}
+```
+
+Both examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. It uses server-sent events internally. Requests have a 120-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
+
+**Protect credentials in your application.** Keep a separate record per provider. `ai.encode_credential` and `ai.decode_credential` handle one plaintext JSON record, not a file. OAuth `expires` is Unix time in milliseconds. When `credential.expired()` is true, call `ai.refresh(credential)?` and securely replace the old record with the returned one before the next request. Keep credentials, login state and callback URLs out of logs, scripts, worker messages and snapshots.
+
 ## Run the CLI on WASI
 
 Blood 0.0.22 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:

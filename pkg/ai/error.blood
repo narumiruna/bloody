@@ -1,0 +1,23 @@
+namespace ai
+
+/// Failures carry no request, credential, callback, or upstream text.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnknownProvider
+    UnknownModel
+    WrongCredential
+    InvalidCredential
+    Expired
+    RandomFailed
+    InvalidCallback
+    InvalidToken
+    RequestTooLarge
+    TransportFailed
+    Timeout
+    ResponseTooLarge
+    Http { status: u64 }
+    InvalidResponse
+    Incomplete
+    Refused
+    ResponseFailed
+}

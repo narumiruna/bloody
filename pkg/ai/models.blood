@@ -1,0 +1,117 @@
+namespace ai
+
+@derive(Copy, Eq, Show)
+pub enum Provider { OpenAI, OpenAICodex }
+
+@derive(Copy, Eq, Show)
+pub enum Auth { ApiKey, OAuth }
+
+@derive(Eq, Show)
+pub struct Model {
+    pub provider: Provider
+    pub id: str
+    pub name: str
+    pub context_window: u64
+    pub max_tokens: u64
+}
+
+pub fn providers() -> Vec<Provider> { [.OpenAI, .OpenAICodex] }
+
+pub fn provider(id: str) -> Provider fails { Error } {
+    for p in providers() {
+        if p.id() == id { return p }
+    }
+    fail .UnknownProvider
+}
+
+pub fn Provider.id(p: Provider) -> str {
+    match p {
+        .OpenAI => "openai"
+        .OpenAICodex => "openai-codex"
+    }
+}
+
+pub fn Provider.auth(p: Provider) -> Auth {
+    match p {
+        .OpenAI => .ApiKey
+        .OpenAICodex => .OAuth
+    }
+}
+
+pub fn Provider.api(p: Provider) -> str {
+    match p {
+        .OpenAI => "openai-responses"
+        .OpenAICodex => "openai-codex-responses"
+    }
+}
+
+pub fn Provider.model(p: Provider, id: str) -> Model fails { Error } {
+    for m in p.models() {
+        if m.id == id { return m.clone() }
+    }
+    fail .UnknownModel
+}
+
+priv fn model(p: Provider, id: str, name: str, context_window: u64, max_tokens: u64) -> Model {
+    Model { provider: p, id: id.clone(), name: name.clone(), context_window, max_tokens }
+}
+
+// Chat models from @earendil-works/pi-ai 1.11.0. Availability depends on the account.
+pub fn Provider.models(p: Provider) -> Vec<Model> {
+    match p {
+        .OpenAI => [
+            model(p, "chat-latest", "Chat Latest", 400000, 128000),
+            model(p, "gpt-4.1", "GPT-4.1", 1047576, 32768),
+            model(p, "gpt-4.1-mini", "GPT-4.1 mini", 1047576, 32768),
+            model(p, "gpt-4o", "GPT-4o", 128000, 16384),
+            model(p, "gpt-4o-2024-08-06", "GPT-4o (2024-08-06)", 128000, 16384),
+            model(p, "gpt-4o-2024-11-20", "GPT-4o (2024-11-20)", 128000, 16384),
+            model(p, "gpt-4o-mini", "GPT-4o mini", 128000, 16384),
+            model(p, "gpt-5.1", "GPT-5.1", 400000, 128000),
+            model(p, "gpt-5.2", "GPT-5.2", 400000, 128000),
+            model(p, "gpt-5.2-pro", "GPT-5.2 Pro", 400000, 128000),
+            model(p, "gpt-5.3-codex", "GPT-5.3 Codex", 400000, 128000),
+            model(p, "gpt-5.4", "GPT-5.4", 272000, 128000),
+            model(p, "gpt-5.4-mini", "GPT-5.4 mini", 400000, 128000),
+            model(p, "gpt-5.4-nano", "GPT-5.4 nano", 400000, 128000),
+            model(p, "gpt-5.4-pro", "GPT-5.4 Pro", 1050000, 128000),
+            model(p, "gpt-5.5", "GPT-5.5", 272000, 128000),
+            model(p, "gpt-5.5-pro", "GPT-5.5 Pro", 1050000, 128000),
+            model(p, "gpt-5.6-cyber", "GPT-5.6 Cyber", 400000, 128000),
+            model(p, "gpt-5.6-luna", "GPT-5.6 Luna", 272000, 128000),
+            model(p, "gpt-5.6-sol", "GPT-5.6 Sol", 272000, 128000),
+            model(p, "gpt-5.6-terra", "GPT-5.6 Terra", 272000, 128000),
+            model(p, "gpt-6-astra", "GPT-6 Astra", 272000, 128000),
+            model(p, "gpt-6-astra-healthcare", "GPT-6 Astra Healthcare", 1050000, 128000),
+            model(p, "gpt-6-cyber", "GPT-6 Cyber", 1050000, 128000),
+            model(p, "gpt-6-luna", "GPT-6 Luna", 272000, 128000),
+            model(p, "gpt-6-luna-healthcare", "GPT-6 Luna Healthcare", 1050000, 128000),
+            model(p, "gpt-6-sol", "GPT-6 Sol", 272000, 128000),
+            model(p, "gpt-6.1-sol", "GPT-6.1 Sol", 272000, 128000),
+            model(p, "gpt-6.1-sol-healthcare", "GPT-6.1 Sol Healthcare", 1050000, 128000),
+            model(p, "gpt-6.1-terra", "GPT-6.1 Terra", 272000, 128000),
+            model(p, "gpt-6.1-terra-healthcare", "GPT-6.1 Terra Healthcare", 1050000, 128000),
+            model(p, "gpt-6.2-astra", "GPT-6.2 Astra", 272000, 128000),
+            model(p, "gpt-6.2-astra-healthcare", "GPT-6.2 Astra Healthcare", 1050000, 128000),
+            model(p, "gpt-6.2-sol", "GPT-6.2 Sol", 272000, 128000),
+            model(p, "gpt-6.2-sol-healthcare", "GPT-6.2 Sol Healthcare", 1050000, 128000),
+            model(p, "gpt-6.3-astra", "GPT-6.3 Astra", 272000, 128000),
+            model(p, "gpt-6.3-astra-healthcare", "GPT-6.3 Astra Healthcare", 1050000, 128000),
+            model(p, "gpt-daybreak-blue-latest", "Daybreak Blue", 1050000, 128000),
+            model(p, "gpt-daybreak-red-latest", "Daybreak Red", 400000, 128000),
+        ]
+        .OpenAICodex => [
+            model(p, "gpt-5.6-luna", "GPT-5.6 Luna", 272000, 128000),
+            model(p, "gpt-5.6-sol", "GPT-5.6 Sol", 272000, 128000),
+            model(p, "gpt-5.6-terra", "GPT-5.6 Terra", 272000, 128000),
+            model(p, "gpt-6-astra", "GPT-6 Astra", 272000, 128000),
+            model(p, "gpt-6-luna", "GPT-6 Luna", 272000, 128000),
+            model(p, "gpt-6-sol", "GPT-6 Sol", 272000, 128000),
+            model(p, "gpt-6.1-sol", "GPT-6.1 Sol", 500000, 128000),
+            model(p, "gpt-6.1-terra", "GPT-6.1 Terra", 500000, 128000),
+            model(p, "gpt-6.2-astra", "GPT-6.2 Astra", 272000, 128000),
+            model(p, "gpt-6.2-sol", "GPT-6.2 Sol", 500000, 128000),
+            model(p, "gpt-6.3-astra", "GPT-6.3 Astra", 272000, 128000),
+        ]
+    }
+}

@@ -1,0 +1,23 @@
+namespace ai
+
+test "catalogs are unique and provider scoped" {
+    let api = provider("openai")?
+    let codex = provider("openai-codex")?
+    assert providers() == [api, codex]
+    assert api.auth() == .ApiKey && api.api() == "openai-responses"
+    assert codex.auth() == .OAuth && codex.api() == "openai-codex-responses"
+    assert api.models().len() == 39 && codex.models().len() == 11
+    for p in providers() {
+        let ids = Set.new<str>()
+        for m in p.models() {
+            assert m.provider == p && ids.insert(m.id.clone())
+            assert p.model(m.id)? == m
+        }
+    }
+    assert api.model("gpt-6.1-sol")?.context_window == 272000
+    assert codex.model("gpt-6.1-sol")?.context_window == 500000
+    assert api.model("gpt-4.1")?.name == "GPT-4.1"
+    assert (try codex.model("gpt-4.1")) is .Err(.UnknownModel)
+    assert (try api.model("missing")) is .Err(.UnknownModel)
+    assert (try provider("missing")) is .Err(.UnknownProvider)
+}

@@ -1,0 +1,87 @@
+namespace ai
+
+priv struct Request {
+    url: str
+    headers: Vec<str>
+    body: str
+}
+
+priv service Transport {
+    fn post(request: Request) -> str fails { Error }
+}
+
+priv const LIMIT: u64 = 8 * 1024 * 1024
+
+priv layer Curl: Transport needs { std.sys.Process } {
+    fn post(request: Request) -> str fails { Error } {
+        let input = curl_config(request)
+        if input.len() > LIMIT { fail .RequestTooLarge }
+        run_curl(curl_command(), input, LIMIT)?
+    }
+}
+
+priv fn curl_command() -> std.sys.Command {
+    // -q must be first. Do not inherit proxy, CA bundle or TLS key log settings.
+    let cmd = std.sys.argv_command([
+        "/usr/bin/curl", "-q", "--silent", "--proto", "=https", "--globoff",
+        "--max-time", "120", "--max-filesize", "$LIMIT",
+        "--write-out", "%{http_code}", "--config", "-"
+    ])
+    cmd.env = .Some([])
+    cmd.timeout_ns = 125_000_000_000
+    cmd
+}
+
+priv fn quote(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+}
+
+priv fn curl_config(request: Request) -> str {
+    let input = "url = \"${quote(request.url)}\"\n"
+    for header in request.headers {
+        input.push("header = \"${quote(header)}\"\n")
+    }
+    input.push("data-raw = \"${quote(request.body)}\"\n")
+    input
+}
+
+priv fn io_error(kind: std.sys.IoKind) -> Error {
+    if kind is .TimedOut { .Timeout } else { .TransportFailed }
+}
+
+priv fn run_curl(cmd: std.sys.Command, input: str, limit: u64) -> str needs { std.sys.Process } fails { Error } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail io_error(e.kind) }
+    let out = std.bytes.Bytes.new()
+    try {
+        child.write_all(input)?
+        child.close_stdin()
+        while child.read_stdout_some(mut out)? > 0 {
+            if out.len() > limit + 3 {
+                child.abort()
+                fail .ResponseTooLarge
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            fail io_error(kind)
+        }
+        _ => ?
+    }
+    let status = try { child.close_exit()? } catch { e => fail io_error(e.kind) }
+    match status {
+        .Code(0) => {}
+        .Code(28) => fail .Timeout
+        .Code(63) => fail .ResponseTooLarge
+        _ => fail .TransportFailed
+    }
+    // Only trust the three-byte status suffix after curl has exited successfully.
+    if out.len() < 3 { fail .InvalidResponse }
+    let end = out.len() - 3
+    let suffix = std.text.from_utf8_slice(out.view_of()[end..out.len()]) ?? fail .InvalidResponse
+    let http = std.num.parse_u64(suffix) ?? fail .InvalidResponse
+    if http < 200 || http >= 300 { fail .Http { status: http } }
+    std.text.from_utf8_slice(out.view_of()[0..end]) ?? fail .InvalidResponse
+}

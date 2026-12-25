@@ -1,0 +1,17 @@
+namespace ai
+
+priv service Probe {
+    fn requests() -> Vec<Request>
+}
+
+priv layer Endpoint(move answer: Result<str, Error>): Transport, Probe {
+    let log: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new([])
+    fn post(request: Request) -> str fails { Error } {
+        log.with { mut items => items.push(request.clone()) }
+        match answer {
+            .Ok(body) => body.clone()
+            .Err(e) => fail e
+        }
+    }
+    fn requests() -> Vec<Request> { log.with { mut items => items.clone() } }
+}

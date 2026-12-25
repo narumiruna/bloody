@@ -1,0 +1,125 @@
+namespace ai
+
+priv fn key() -> Credential { .ApiKey { key: "SECRET-KEY" } }
+
+priv fn oauth() -> Credential {
+    .OAuth { access: "SECRET-ACCESS", refresh: "SECRET-REFRESH", account_id: "ACCOUNT", expires: 2000 }
+}
+
+priv fn conversation() -> Vec<Message> {
+    [
+        Message { role: .Developer, content: "Be brief." },
+        Message { role: .User, content: "SECRET-PROMPT \"x\"\n你好" },
+        Message { role: .Assistant, content: "Hello" },
+        Message { role: .User, content: "Again" }
+    ]
+}
+
+priv const RESPONSE: str = r#"{"status":"completed","output":[{"type":"reasoning","summary":[]},{"type":"message","status":"completed","content":[{"type":"output_text","text":"你"},{"type":"output_text","text":"好🌏"}]},{"type":"message","content":[{"type":"output_text","text":"!"}]}],"usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}}"#
+
+priv fn terminal(response: str) -> str {
+    "event: response.completed\r\ndata: {\"type\":\"response.completed\",\r\ndata: \"response\":$response}\r\n\r\n"
+}
+
+priv const DELTAS: str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你\"}\n\ndata:{\"type\":\"response.output_text.delta\",\"delta\":\"好🌏!\"}\n\n"
+
+test "shared model routes only by provider with ordered text history and correct headers" {
+    for p in providers() {
+        let model = p.model("gpt-6.1-sol")?
+        let codex = p == .OpenAICodex
+        let credential = if codex { oauth() } else { key() }
+        let reply = if codex { "$DELTAS${terminal(RESPONSE)}data: [DONE]\n\n" } else { RESPONSE }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(reply.clone())) } {
+            let result = complete_with(model, credential, conversation())?
+            assert result.text == "你好🌏!"
+            assert result.usage == .Some(Usage { input_tokens: 10, output_tokens: 3, total_tokens: .Some(13) })
+            let calls = Probe.requests()
+            assert calls.len() == 1
+            let req = calls[0]
+            if codex {
+                assert req.url == "https://chatgpt.com/backend-api/codex/responses"
+                assert req.headers == [
+                    "Content-Type: application/json", "Authorization: Bearer SECRET-ACCESS",
+                    "ChatGPT-Account-Id: ACCOUNT", "OpenAI-Beta: responses=experimental",
+                    "originator: bloody", "Accept: text/event-stream"
+                ]
+            } else {
+                assert req.url == "https://api.openai.com/v1/responses"
+                assert req.headers == ["Content-Type: application/json", "Authorization: Bearer SECRET-KEY", "Accept: application/json"]
+            }
+            let json = std.json.Cursor.new(req.body)
+            assert json.field("model")?.as_str()? == "gpt-6.1-sol"
+            assert json.field("stream")?.as_bool()? == codex
+            assert json.get_field("instructions")?.is_some() == codex
+            assert !json.field("store")?.as_bool()?
+            let input = json.field("input")?
+            let roles = ["developer", "user", "assistant", "user"]
+            let history = conversation()
+            for i in 0..history.len() {
+                let item = input.index(i)?
+                assert item.field("role")?.as_str()? == roles[i]
+                assert item.field("type")?.as_str()? == "message"
+                let part = item.field("content")?.index(0)?
+                let expected = if i == 2 { "output_text" } else { "input_text" }
+                assert part.field("type")?.as_str()? == expected
+                assert part.field("text")?.as_str()? == history[i].content
+                if i == 2 {
+                    assert item.field("status")?.as_str()? == "completed"
+                    assert item.field("id")?.as_str()? == "msg_bloody_2"
+                    assert part.field("annotations")?.decode<Vec<str>>()?.is_empty()
+                } else {
+                    assert item.get_field("id")?.is_none() && part.get_field("annotations")?.is_none()
+                }
+            }
+            assert (try input.index(4)).is_err()
+            assert !req.body.contains("SECRET-ACCESS") && !req.body.contains("SECRET-KEY")
+            assert !req.body.contains("SECRET-REFRESH")
+        }
+    }
+}
+
+test "Codex user-only requests include instructions without changing the conversation" {
+    let model = provider("openai-codex")?.model("gpt-6.1-sol")?
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(terminal(RESPONSE))) } {
+        let _ = complete_with(model, oauth(), [Message { role: .User, content: "Hello" }])?
+        let calls = Probe.requests()
+        assert calls.len() == 1
+        let json = std.json.Cursor.new(calls[0].body)
+        assert !json.field("instructions")?.as_str()?.is_empty()
+        let input = json.field("input")?
+        assert input.index(0)?.field("role")?.as_str()? == "user"
+        assert (try input.index(1)).is_err()
+    }
+}
+
+test "invalid model, wrong credential, unsafe headers and expiration do no I/O" {
+    let api = provider("openai")?.model("gpt-6.1-sol")?
+    let codex = provider("openai-codex")?.model("gpt-6.1-sol")?
+    provide { std.sys.Clock.Test, Endpoint(.Err(.TransportFailed)) } {
+        assert (try complete_with(api, oauth(), conversation())) is .Err(.WrongCredential)
+        assert (try complete_with(codex, key(), conversation())) is .Err(.WrongCredential)
+        assert (try complete_with(api, .ApiKey { key: "SECRET\r\n" }, conversation())) is .Err(.InvalidCredential)
+        let unsafe = Credential.OAuth { access: "A", refresh: "R", account_id: "SECRET\n", expires: 42 }
+        assert (try complete_with(codex, unsafe, conversation())) is .Err(.InvalidCredential)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000 })
+        assert (try complete_with(codex, oauth(), conversation())) is .Err(.Expired)
+        codex.id = "gpt-4.1"
+        assert (try complete_with(codex, oauth(), conversation())) is .Err(.UnknownModel)
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "HTTP failures never retry, refresh or switch providers" {
+    for p in providers() {
+        let credential = if p is .OpenAI { key() } else { oauth() }
+        let model = p.model("gpt-6.1-sol")?
+        let failures: Vec<Error> = [.Http { status: 401 }, .Http { status: 429 }, .Timeout]
+        for failure in failures {
+            provide { std.sys.Clock.Fixed, Endpoint(.Err(failure)) } {
+                let result = try complete_with(model, credential, conversation())
+                assert result is .Err(e) && e == failure
+                assert Probe.requests().len() == 1
+            }
+        }
+    }
+}

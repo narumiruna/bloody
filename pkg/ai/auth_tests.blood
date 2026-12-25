@@ -1,0 +1,41 @@
+namespace ai
+
+test "Pi credentials coexist and round trip as individual records" {
+    let fixture = r#"{"openai":{"type":"api_key","key":"KEY"},"openai-codex":{"type":"oauth","access":"ACCESS","refresh":"REFRESH","expires":1800000000000,"accountId":"ACCOUNT"}}"#
+    let entries = std.json.Cursor.new(fixture)
+    for p in providers() {
+        let record = std.text.from_utf8_slice(entries.field(p.id())?.raw()?)?
+        let credential = decode_credential(record)?
+        assert encode_credential(credential)? == record
+        match p {
+            .OpenAI => assert credential is .ApiKey { key } && key == "KEY"
+            .OpenAICodex => assert credential is .OAuth { account_id, .. } && account_id == "ACCOUNT"
+        }
+    }
+}
+
+test "credential records require literal, nonempty and header-safe fields" {
+    for invalid in [
+        r#"{"type":"api_key"}"#,
+        r#"{"type":"api_key","key":"!command"}"#,
+        r#"{"type":"api_key","key":"KEY","key":"OTHER"}"#,
+        r#"{"type":"api_key","key":"KEY\r\nInjected:header"}"#,
+        r#"{"type":"api_key","key":"KEY","refresh":"REFRESH"}"#,
+        r#"{"type":"oauth","access":"A","refresh":"R","expires":1}"#,
+        r#"{"type":"oauth","access":"A","expires":1,"accountId":"I"}"#,
+        r#"{"type":"oauth","access":"A","refresh":"R","accountId":"I"}"#,
+        r#"{"type":"oauth","refresh":"R","expires":1,"accountId":"I"}"#,
+        r#"{"type":"oauth","access":"A","refresh":"R","expires":0,"accountId":"I"}"#,
+        r#"{"type":"unknown","key":"KEY"}"#
+    ] {
+        assert (try decode_credential(invalid)) is .Err(.InvalidCredential)
+    }
+    for invalid in ["", " ", "BAD\n", "A\tB", "A\rB", "中文", "A\u{7f}"] {
+        assert (try encode_credential(.ApiKey { key: invalid.clone() })) is .Err(.InvalidCredential)
+        for field in ["ACCESS", "REFRESH", "ACCOUNT"] {
+            let record = r#"{"type":"oauth","access":"ACCESS","refresh":"REFRESH","expires":1,"accountId":"ACCOUNT"}"#
+            let bad = record.replace(std.json.encode(field), std.json.encode(invalid))
+            assert (try decode_credential(bad)) is .Err(.InvalidCredential)
+        }
+    }
+}

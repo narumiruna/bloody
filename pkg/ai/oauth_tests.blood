@@ -1,0 +1,96 @@
+namespace ai
+
+priv layer ZeroRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
+}
+
+priv fn fake_token(account: str, refresh: str) -> str {
+    let claims = Claims { auth: Account { chatgpt_account_id: account.clone() } }
+    let payload = std.enc.base64_str(std.json.encode(claims), .UrlNoPad)
+    std.json.encode(Token {
+        access_token: "HEADER.$payload.SIG"
+        refresh_token: refresh.clone()
+        expires_in: 60
+    })
+}
+
+test "Codex PKCE and callback exchange use the same verifier and redirect" {
+    let reply = r#"{"access_token":"header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiQUNDT1VOVCJ9fQ.sig","refresh_token":"REFRESH","expires_in":60}"#
+    provide { ZeroRandom, std.sys.Clock.Fixed, Endpoint(.Ok(move reply)) } {
+        let login = begin_login()?
+        assert login.url.starts_with("https://auth.openai.com/oauth/authorize?response_type=code&")
+        assert login.url.contains("&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&")
+        assert login.url.contains("&code_challenge=DwBzhbb51LfusnSGBa_hqYSgo7-j8BTQnip4TOnlzRo&code_challenge_method=S256&")
+        assert login.url.contains("&state=AAAAAAAAAAAAAAAAAAAAAA&")
+        assert !login.url.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        let credential = login_with(login, "$REDIRECT?code=A%2BB%26C%3D&state=AAAAAAAAAAAAAAAAAAAAAA&scope=openid")?
+        let .OAuth { refresh, expires, account_id, .. } = credential else { assert false; return }
+        assert refresh == "REFRESH" && expires == 60000 && account_id == "ACCOUNT"
+        let calls = Probe.requests()
+        assert calls.len() == 1
+        assert calls[0].url == "https://auth.openai.com/oauth/token"
+        assert calls[0].headers == ["Content-Type: application/x-www-form-urlencoded"]
+        let expected = "grant_type=authorization_code&code=A%2BB%26C%3D&code_verifier=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        expected.push("&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&client_id=app_EMoamEEZ73f0CkXaXp7hrann")
+        assert calls[0].body == expected
+    }
+}
+
+test "bad callback fails before sending any authorization code" {
+    provide { ZeroRandom, std.sys.Clock.Fixed, Endpoint(.Ok("SECRET")) } {
+        let login = begin_login()?
+        let state = "state=AAAAAAAAAAAAAAAAAAAAAA"
+        for bad in [
+            "SECRET", "http://localhost:1455/auth/callback/other?code=SECRET&$state",
+            "https://other.invalid/?code=SECRET&$state", "$REDIRECT?code=SECRET",
+            "$REDIRECT?code=SECRET&state=wrong", "$REDIRECT?$state", "$REDIRECT?$state&code=",
+            "$REDIRECT?code=SECRET&$state&%73tate=bad", "$REDIRECT?code=SECRET&$state&code=x",
+            "$REDIRECT?code=SECRET&$state#error", "$REDIRECT?error=SECRET&$state&code=x",
+            "$REDIRECT?$state&code=SECRET%xx", "$REDIRECT?$state&code=SECRET%0a"
+        ] {
+            assert (try login_with(login, bad)) is .Err(.InvalidCallback)
+        }
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "refresh rotates both tokens and account and uses Unix milliseconds" {
+    let old = Credential.OAuth { access: "OLD", refresh: "R+&=", expires: 1234, account_id: "BEFORE" }
+    provide { std.sys.Clock.Test, Endpoint(.Ok(fake_token("AFTER", "NEW"))) } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_233_000_000 })
+        assert !old.expired()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        assert old.expired()
+        let updated = refresh_with(old)?
+        assert !updated.expired()
+        let .OAuth { refresh, access, expires, account_id } = updated else { assert false; return }
+        assert expires == 61234 && refresh == "NEW" && access != "OLD" && account_id == "AFTER"
+        let calls = Probe.requests()
+        assert calls.len() == 1 && calls[0].url == "https://auth.openai.com/oauth/token"
+        assert calls[0].body == "grant_type=refresh_token&refresh_token=R%2B%26%3D&client_id=$CLIENT_ID"
+    }
+}
+
+test "refresh rejects malformed token responses without mutating the old record" {
+    let old = Credential.OAuth { access: "SECRET", refresh: "BEFORE", expires: 42, account_id: "ACCOUNT" }
+    let before = encode_credential(old)?
+    let good = fake_token("NEW", "ROTATED")
+    for bad in [
+        "SECRET", fake_token("SECRET\n", "ROTATED"), fake_token("NEW", ""),
+        good.replace("60}", "18446744073709551615}"), good.replace("60}", "0}"),
+        good.replace("refresh_token", "missing"), good.replace("HEADER.", "HEADER.invalid."),
+        r#"{"access_token":"x.e30.y","refresh_token":"SECRET","expires_in":1}"#
+    ] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(bad.clone())) } {
+            assert (try refresh_with(old)) is .Err(.InvalidToken)
+            assert encode_credential(old)? == before
+        }
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.Http { status: 401 })) } {
+        assert (try refresh_with(.ApiKey { key: "KEY" })) is .Err(.WrongCredential)
+        assert Probe.requests().is_empty()
+        assert (try refresh_with(old)) is .Err(.Http { status: 401 })
+        assert Probe.requests().len() == 1
+        assert encode_credential(old)? == before
+    }
+}
