@@ -28,7 +28,7 @@ start               = freeze(epoch, generation, job_id, b, context(H, cp))
 commit(valid reply) = cp ← (b, summary); generation += 1
 ```
 
-- 只在 `Session.next()` 返回 `.Model` 且所有 call 已閉合時取快照。若等待容量，保留該次已取得的 step，不重複呼叫 `next()` 或多算 64 步額度；等待期間仍處理停止與輸入。
+- 只在 `Session.next()` 返回 `.Model` 且所有 call 已閉合時取快照。若等待容量，保留該次已取得的 step，不重複呼叫 `next()` 或提前派送新輸入；等待期間仍處理停止與輸入。
 - 摘要只涵蓋快照。提交時不要求 `H.len() == b`。從 `H[b]` 起的文字、圖片、call、output、steering 一律按原順序保留一次；尚未派送的 queue 不進快照。提交時即使工具還在執行也不改動 pending，下一次合法請求才使用新輸入。
 - 每個 session 最多一項背景工作。核對 epoch、generation、job_id、帳號綁定及 `old_b < b <= H.len()`；切換會話、帳號或模型時取消並使舊工作失效。舊前景請求正常收回，但其 usage 不可覆蓋新 generation 的估算。
 - 再次壓縮時輸入是前次摘要加未壓縮的原文，不重讀整份歷史。若沒有新增訊息，新的輸入只有固定指令及摘要。摘要應保留目標、最新更正、停止狀態、決策、已驗證結果與待辦；明示為歷史資料，不提升為 developer 指令。
@@ -97,8 +97,8 @@ commit(valid reply) = cp ← (b, summary); generation += 1
 背景執行中前景只追加訊息，不反覆改寫 prefix。切換摘要會改變 prefix，下一次請求**可能需要重新建立快取**。背景請求是否命中亦取決於 provider；不能以相同字數推論命中率。以相同工作負載比較啟用前後的前景延遲、等待次數、摘要耗時、輸入成本與 provider 回報的 cached input tokens（若有），不記錄對話內容。
 
 - [ ] **接續品質**：以固定對話樣本比較未壓縮、一次及連續五次壓縮後的下一步。人工核對 60% 等精確限制、最新更正、未解決錯誤與停止條件；不得把提議當授權、把寫入成功當測試通過或重做已完成工作。記錄遺漏與誤述，不只看壓縮率。
-- [ ] **摘要請求隔離**：以假 transport 驗證快照完整、提示只附在背景請求末尾、超限不截斷提交；遇到含指令的工具輸出、空摘要或模型返回 calls 時，不執行工具，無效結果不替換 checkpoint。
-- [ ] 固定假時鐘與假 worker：59% 不啟動、60% 只啟動一次，失敗退避、關閉、設定往返與舊檔預設皆可驗證。
-- [ ] 控制完成順序：摘要早於或晚於前景 reply、零增量、工具執行中、steering、Ctrl+C、`/new`、`/resumes`、過期結果及重複提交。確認每次請求 call/output 閉合、增量無遺失或重複。
-- [ ] 模擬超大工具輸出、圖片 byte 限制、背景鎖競爭、限流與超時；確認前景不因背景錯誤停止，容量不足時可取消等待。
-- [ ] 重啟後比對原始 transcript、有效輸入、journal 游標與舊版會話。執行 `blood check`、`blood build cli.main`、`blood build host.main`、`blood test`。
+- [x] **摘要請求隔離**：以假 transport 驗證快照完整、提示只附在背景請求末尾、超限不截斷提交；遇到含指令的工具輸出、空摘要或模型返回 calls 時，不執行工具，無效結果不替換 checkpoint。
+- [x] 固定假時鐘與假 worker：59% 不啟動、60% 只啟動一次，失敗退避、關閉、設定往返與舊檔預設皆可驗證。
+- [x] 控制完成順序：摘要早於或晚於前景 reply、零增量、工具執行中、steering、Ctrl+C、`/new`、`/resumes`、過期結果及重複提交。確認每次請求 call/output 閉合、增量無遺失或重複。
+- [x] 模擬超大工具輸出、圖片 byte 限制、背景鎖競爭、限流與超時；確認前景不因背景錯誤停止，容量不足時可取消等待。
+- [x] 重啟後比對原始 transcript、有效輸入、journal 游標與舊版會話。執行 `blood check`、`blood build cli.main`、`blood build host.main`、`blood test`。另以 `blood build bd.main`、`python3 scripts/bd-smoke.py` 離線驗證前景與摘要請求交錯完成。

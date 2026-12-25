@@ -131,6 +131,27 @@ test "lock contention, rate limits and timeouts exhaust background retries witho
     }
 }
 
+test "an oversized tool delta cannot be dropped or compacted again after waiting" {
+    provide { std.sys.MemFs } {
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        let _ = app.job.take()
+        let call = ai.Call { name: "read", call_id: "large", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Tool { output: std.text.repeat("x", 900000) })
+        schedule(mut app)
+        assert app.compact.waiting && app.job.is_none()
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert app.transcript.contains("still too large") && !app.session.busy()
+        assert app.job.is_none() && app.compact.active.is_none() && app.compact.serial == 1
+        assert app.session.context()[3] is .Output { call_id: "large", output } && output.len() == 900000
+    }
+}
+
 test "threshold preference validates integer range and defaults old files" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?

@@ -101,7 +101,8 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     if !safe {
         if app.compact.active.is_some() { app.compact.waiting = true; return }
         let reason = if threshold == 0 { "automatic compaction is disabled" }
-            else if !enabled { "compaction failed or is in backoff" }
+            else if app.compact.failures >= 3 { "compaction failed three times; retries exhausted" }
+            else if app.compact.now < app.compact.retry_at { "compaction failed and is in backoff" }
             else if app.compact.waiting { "the remaining context is still too large after compaction" }
             else { "the complete snapshot exceeds the token or 8 MiB request limit" }
         stop(mut app, "Cannot send request: $reason. Use /new to start a fresh conversation.")
