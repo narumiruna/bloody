@@ -8,7 +8,7 @@ priv fn sample_app() -> App {
 }
 
 test "slash commands stay local; cancelled sign-in never exposes credentials or changes the model" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         for command in ["/login", "/settings", "/model", "/unknown"] {
             submit(mut app, command, false)
@@ -37,7 +37,7 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
         submit(mut app, "next", true)
         submit(mut app, "correction", false)
         assert app.screen is .Chat && app.session.queued() == 2
-        receive(mut app, .Error(explain(.Http { status: 401 })))
+        receive(mut app, .Error(.Http { status: 401 }))
         schedule(mut app)
         assert app.job.is_none() && !app.session.busy()
         assert app.transcript.contains("not sent") && app.transcript.contains("correction")
@@ -103,5 +103,25 @@ test "Auto skip and invalid calls continue the same task without extra model tur
             assert input[4] is .Output { call_id: "a", output } && output == "Skipped by model: Not needed"
             assert input[5] is .Output { call_id: "b", output } && output.starts_with("Error:")
         }?
+    }
+}
+
+test "markdown only formats model text, never user input, Bash previews or history" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        let text = "**文字** `echo`"
+        submit(mut app, text, false)
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        let call = ai.Call { name: "bash", call_id: "cmd", arguments: r#"{"command":"**文字** `echo`"}"# }
+        let preview = coding_agent.preview(call, .Yolo)
+        receive(mut app, .Model(ai.Completion { text: text.clone(), usage: .None, calls: [call] }))
+        schedule(mut app)
+        assert app.transcript.contains("  you  $text") && app.transcript.contains("  bd  文字 echo")
+        assert app.transcript.render(120, 10).contains("\x1b[1m文字\x1b[0m")
+        assert preview.contains("**") && preview.contains("`echo`")
+        assert app.transcript.contains("  tool  $preview")
+        assert app.session.history[2] is .Message(m) && m.role is .Assistant && m.content == text
+        assert app.job.take() is .Some(.Tool { .. })
     }
 }

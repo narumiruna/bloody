@@ -1,13 +1,14 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Login, ApiKey, Callback, Models, Settings, Approval }
+priv enum Screen { Chat, Login, ApiKey, Callback, Models, Settings, Approval, Debug }
 
 priv struct App {
     dir: str
     config_path: str
     binding: Option<[u8; 32]> = .None
     settings: Settings
+    debug_warned: bool = false
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     screen: Screen = .Chat
     editor: tui.Editor = tui.Editor.new()

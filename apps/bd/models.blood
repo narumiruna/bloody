@@ -20,14 +20,35 @@ priv fn approval_name(approval: coding_agent.Approval) -> str {
 
 priv fn settings_menu(mut app: App) {
     let approval = "Approval  ·  ${approval_name(app.settings.approval)}"
+    let debug = "Debug mode  ·  ${debug_name(app.settings.debug)}"
     let provider = active_provider(app) ?? {
-        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected", approval], 0)
+        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected", approval, debug], 0)
         return
     }
     let method = if provider.auth() is .OAuth { "OAuth" } else { "API key" }
     let info = "Settings  ·  ${provider.id()}  ·  $method"
     let model = "Model  ·  ${app.settings.model}"
-    choose(mut app, .Settings, info, [model, "Sign in with another method", approval], 0)
+    choose(mut app, .Settings, info, [model, "Sign in with another method", approval, debug], 0)
+}
+
+priv fn debug_name(enabled: bool) -> str { if enabled { "On" } else { "Off" } }
+
+priv fn debug_menu(mut app: App) {
+    choose(mut app, .Debug, "Debug mode · ~/.bd/debug.log", ["Off", "On"], if app.settings.debug { 1 } else { 0 })
+}
+
+priv fn select_debug(mut app: App, enabled: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if (try save_preference(app.dir, .Debug(enabled))) is .Err(e) {
+        line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save debug mode: $e. Check ~/.bd/settings.json." })
+        return
+    }
+    let changed = app.settings.debug != enabled
+    app.settings.debug = enabled
+    line(mut app, "  debug  ", debug_name(enabled))
+    if changed && enabled {
+        app.debug_warned = false
+        log_event(mut app, .Enabled)
+    }
 }
 
 priv fn approval_menu(mut app: App) {
@@ -38,7 +59,7 @@ priv fn approval_menu(mut app: App) {
 }
 
 priv fn select_approval(mut app: App, approval: coding_agent.Approval) needs { std.sys.Fs } {
-    if (try save_approval(app.dir, approval)) is .Err(e) {
+    if (try save_preference(app.dir, .Approval(approval))) is .Err(e) {
         line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save approval: $e. Check ~/.bd/settings.json." })
         return
     }

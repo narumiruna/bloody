@@ -47,7 +47,7 @@ priv fn submit(mut app: App, text: str, follow: bool) {
     line(mut app, label, text)
 }
 
-priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
+priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     app.transcript.follow()
     let screen = app.screen
     app.screen = .Chat
@@ -59,16 +59,18 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
             select_model(mut app, id)
         }
         .Settings => {
-            if index + 1 == app.menu.labels.len() { approval_menu(mut app) }
+            if index + 1 == app.menu.labels.len() { debug_menu(mut app) }
+            else if index + 2 == app.menu.labels.len() { approval_menu(mut app) }
             else if app.binding.is_none() || index == 1 { login_menu(mut app) }
             else { model_menu(mut app) }
         }
         .Approval => select_approval(mut app, if index == 0 { .Yolo } else { .Auto })
+        .Debug => select_debug(mut app, index == 1)
         _ => {}
     }
 }
 
-priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } {
+priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if key is .Eof {
         app.quit = true
         return

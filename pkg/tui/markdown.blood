@@ -1,0 +1,148 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv enum Style { Normal, Tag, Heading, Bold, Italic, Code, Muted, Link }
+
+// Half-open byte offsets in sanitized display text, never in the source.
+@derive(Copy, Eq)
+priv struct Span { start: u64, end: u64, style: Style }
+
+priv struct Display {
+    text: str = ""
+    spans: Vec<Span> = []
+}
+
+priv fn Display.add(mut d: Display, text: str, style: Style) {
+    let start = d.text.len()
+    d.text.push(text)
+    if style != .Normal && !text.is_empty() {
+        d.spans.push(Span { start, end: d.text.len(), style })
+    }
+}
+
+priv fn run_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && s.byte(i) == s.byte(at) { i += 1 }
+    i
+}
+
+// Stop at another opener rather than repeatedly searching the rest of the line.
+priv fn link_end(s: str, at: u64) -> Option<(u64, u64)> {
+    if at > 0 && s.byte(at - 1) == '!' { return .None }
+    let label = at + 1
+    while label < s.len() && s.byte(label) != ']' {
+        if s.byte(label) == '[' || s.byte(label) == '`' { return .None }
+        label += 1
+    }
+    if label == at + 1 || label + 2 >= s.len() || s.byte(label + 1) != '(' { return .None }
+    let url = label + 2
+    let scheme: u64 = if s[url..s.len()].starts_with("https://") { 8 }
+        else if s[url..s.len()].starts_with("http://") { 7 } else { return .None }
+    let end = url + scheme
+    while end < s.len() && s.byte(end) != ')' {
+        let c = s.byte(end)
+        if c == ' ' || c == '(' || c == '[' || c == '`' { return .None }
+        end += 1
+    }
+    if end == url + scheme || end == s.len() { return .None }
+    .Some((label, end))
+}
+
+priv fn Display.inline_text(mut d: Display, s: str, base: Style) {
+    let pending: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '[' && link_end(s, i) is .Some((label, end)) {
+            d.add(s[pending..i], base)
+            d.add(s[i + 1..label], .Link)
+            d.text.push(" ")
+            d.add(s[label + 1..end + 1], base)
+            i = end + 1
+            pending = i
+            continue
+        }
+        if c != '*' && c != '`' { i += 1; continue }
+        let from = run_end(s, i)
+        let n = from - i
+        if n > 2 || (c == '`' && n != 1) { i = from; continue }
+        // Only inspect the next run. Code and links interrupt emphasis; code
+        // itself is opaque. Mismatched runs stay in the pending literal slice.
+        let close = from
+        while close < s.len() && s.byte(close) != c {
+            if c == '*' && (s.byte(close) == '`' || s.byte(close) == '[') { break }
+            close += 1
+        }
+        if close == s.len() {
+            // An unmatched backtick cannot make later emphasis opaque.
+            i = if c == '`' { from } else { close }
+            continue
+        }
+        if s.byte(close) != c { i = close; continue }
+        let end = run_end(s, close)
+        if end - close != n || (c == '*' && (s.byte(from) == ' ' || s.byte(close - 1) == ' ')) {
+            i = close
+            continue
+        }
+        d.add(s[pending..i], base)
+        d.add(s[from..close], if c == '`' { .Code } else if n == 2 { .Bold } else { .Italic })
+        i = end
+        pending = end
+    }
+    d.add(s[pending..s.len()], base)
+}
+
+priv fn Display.block_line(mut d: Display, s: str) {
+    if s.starts_with("#") {
+        let n = run_end(s, 0)
+        if n <= 6 && n < s.len() && s.byte(n) == ' ' {
+            d.inline_text(s[n + 1..s.len()], .Heading)
+            return
+        }
+    }
+    let from: u64 = 0
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
+        d.text.push("• ")
+        from = 2
+    } else if s.starts_with("> ") {
+        d.add("│ ", .Muted)
+        from = 2
+    }
+    // Ordered list numbers already have the desired display form.
+    d.inline_text(s[from..s.len()], .Normal)
+}
+
+priv fn markdown(text: str) -> Display {
+    let lines = plain(text).split("\r\n")
+    let d = Display {}
+    let i: u64 = 0
+    let literal = false
+    let emitted = false
+    while i < lines.len() {
+        if !literal && lines[i].starts_with("```") && !lines[i][3..lines[i].len()].contains("`") {
+            let close = i + 1
+            while close < lines.len() && lines[close] != "```" { close += 1 }
+            if close == lines.len() { literal = true }
+            else {
+                let language = lines[i][3..lines[i].len()].trim()
+                if !language.is_empty() {
+                    if emitted { d.text.push("\r\n") }
+                    d.add(language, .Muted)
+                    emitted = true
+                }
+                for j in i + 1..close {
+                    if emitted { d.text.push("\r\n") }
+                    d.add(lines[j], .Code)
+                    emitted = true
+                }
+                i = close + 1
+                continue
+            }
+        }
+        if emitted { d.text.push("\r\n") }
+        if literal { d.text.push(lines[i]) } else { d.block_line(lines[i]) }
+        emitted = true
+        i += 1
+    }
+    d
+}

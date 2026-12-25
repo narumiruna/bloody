@@ -40,3 +40,56 @@ test "transcript measures graphemes rather than ANSI and keeps control bytes ine
     assert log.render(40, 1) == "␛[2J�text"
     assert log.render(0, 0).is_empty()
 }
+
+priv fn without_styles(text: str) -> str {
+    let out = text.replace(RESET, "")
+    for style in [Style.Heading, Style.Tag, Style.Bold, Style.Italic, Style.Code, Style.Muted, Style.Link] {
+        out = out.replace(sgr(style), "")
+    }
+    out
+}
+
+test "markdown reopens styles on wrapped rows and pages, keeping anchors on append and resize" {
+    let log = Transcript.new()
+    log.push("", "old")
+    log.push_markdown("", "**abcdefghij**\nend")
+    assert log.render(4, 2) == "\x1b[1mij$RESET\r\nend"
+    log.page(true)
+    let page = "\x1b[1mefgh$RESET\x1b[1mij$RESET"
+    assert log.render(4, 2) == page
+    log.push_markdown("", "*next*\nmore\nlast")
+    assert log.render(4, 2) == page
+    assert log.render(3, 2) == "\x1b[1mdef$RESET\x1b[1mghi$RESET"
+    log.show_latest(6)
+    assert log.render(6, 2) == "\x1b[3mnext$RESET\r\nmore"
+    log.follow()
+    assert log.render(6, 2) == "more\r\nlast"
+}
+
+test "markdown and plain paths have identical visible wrapping for code, URLs and graphemes" {
+    let styled = Transcript.new()
+    let raw = Transcript.new()
+    let url = "https://example.org/long/path?query=1234567890"
+    styled.push_markdown("bd ", "# 中文\n- **日** *e\u{301}* `👩‍💻`\n> [URL]($url)\n```js\n  a\n\n**b**\n```")
+    raw.push("bd ", "中文\n• 日 e\u{301} 👩‍💻\n│ URL ($url)\njs\n  a\n\n**b**")
+    assert styled.contains("bd 中文") && !styled.contains("**日**")
+    for cols in 0..32 {
+        assert without_styles(styled.render(cols, 200)) == without_styles(raw.render(cols, 200))
+        assert without_styles(styled.render(cols, 3)) == without_styles(raw.render(cols, 3))
+        styled.page(true)
+        raw.page(true)
+        assert without_styles(styled.render(cols, 3)) == without_styles(raw.render(cols, 3))
+        styled.follow()
+        raw.follow()
+    }
+    assert styled.render(12, 200).contains(url)
+}
+
+test "markdown never splits a cluster at a removed delimiter or spills styles into subsequent text" {
+    let log = Transcript.new()
+    log.push_markdown("", "**e**\u{301} 👩`‍💻`!")
+    log.push_markdown("", "```\n*literal*")
+    log.push_markdown("", "*next*")
+    log.push("", "**plain**")
+    assert log.render(40, 10) == "\x1b[1me\u{301}$RESET 👩‍💻!\r\n```\r\n*literal*\r\n\x1b[3mnext$RESET\r\n**plain**"
+}

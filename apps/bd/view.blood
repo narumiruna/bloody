@@ -20,7 +20,9 @@ priv fn bar(left: str, right: str, cells: u64) -> str {
 }
 
 priv fn header(app: App, cells: u64) -> str {
-    let state = if !app.working.is_empty() { tui.label(app.working, cells) } else { "Ready" }
+    let state = if !app.working.is_empty() { tui.label(app.working, cells) }
+        else if app.debug_warned && app.transcript.is_empty() { LOG_WARNING }
+        else { "Ready" }
     let right = if app.transcript.scrolled() {
         if cells >= 30 + std.text.str_width(state) { "↑ History · PgDn  $state" } else { "↑ PgDn" }
     } else { "● $state" }
