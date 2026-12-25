@@ -7,7 +7,7 @@ priv fn document(raw: str) -> std.json.Cursor from { raw } fails { Error, std.js
     std.json.Cursor.new(raw)
 }
 
-priv fn final_response(doc: std.json.Cursor, deltas: str) -> Completion fails { Error, std.json.Bad } {
+priv fn final_response(doc: std.json.Cursor, streamed: str) -> Completion fails { Error, std.json.Bad } {
     if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
     let status = doc.field("status")?.as_str()?
     if status == "failed" { fail .ResponseFailed }
@@ -28,7 +28,7 @@ priv fn final_response(doc: std.json.Cursor, deltas: str) -> Completion fails { 
         }
     }
     // The final response can repeat all streamed text. Prefer it, never append both.
-    if text.is_empty() { text.push(deltas) }
+    if text.is_empty() { text.push(streamed) }
     if text.is_empty() { fail .InvalidResponse }
     let usage: Option<Usage> = match doc.opt_field("usage")? {
         .Some(value) => .Some(value.decode<Usage>()?)
@@ -38,6 +38,7 @@ priv fn final_response(doc: std.json.Cursor, deltas: str) -> Completion fails { 
 }
 
 priv struct Stream {
+    completed_text: str = ""
     deltas: str = ""
     result: Option<Completion> = .None
     done: bool = false
@@ -61,8 +62,15 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
     if kind == "response.output_text.delta" {
         stream.deltas.push(doc.field("delta")?.as_str()?)
     }
+    if kind == "response.output_text.done" {
+        let text = doc.field("text")?.as_str()?
+        if !text.starts_with(stream.deltas) { fail .InvalidResponse }
+        stream.completed_text.push(text)
+        stream.deltas = ""
+    }
     if kind == "response.completed" || kind == "response.done" {
-        stream.result = .Some(final_response(doc.field("response")?, stream.deltas)?)
+        stream.completed_text.push(stream.deltas)
+        stream.result = .Some(final_response(doc.field("response")?, stream.completed_text)?)
     }
 }
 

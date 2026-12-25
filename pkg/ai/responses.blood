@@ -27,6 +27,8 @@ priv struct Body {
     input: Vec<Input>
     stream: bool
     store: bool = false
+    @std.Json(omit_empty)
+    instructions: str = ""
 }
 
 @derive(std.Json)
@@ -87,6 +89,10 @@ priv fn request(model: Model, credential: Credential, messages: [Message]) -> Re
         }
     }
     let body = Body { model: model.id.clone(), input: [], stream: model.provider is .OpenAICodex }
+    if model.provider is .OpenAICodex {
+        // Keep developer messages in their original positions in the conversation.
+        body.instructions = "Follow the instructions in the conversation."
+    }
     for msg in messages {
         let item = input_message(msg, body.input.len())
         body.input.push(move item)

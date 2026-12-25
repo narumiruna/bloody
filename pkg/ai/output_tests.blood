@@ -15,6 +15,17 @@ test "Codex accepts a completed delta stream without replaying intermediate done
     }
 }
 
+test "Codex prefers complete text parts to partial deltas when the terminal output is empty" {
+    let raw = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你\"}\n\n"
+    raw.push("data: {\"type\":\"response.output_text.done\",\"text\":\"你好\"}\n\n")
+    raw.push("data: {\"type\":\"response.output_text.delta\",\"delta\":\"🌏\"}\n\n")
+    raw.push("data: {\"type\":\"response.output_text.done\",\"text\":\"🌏!\"}\n\n")
+    raw.push(terminal(r#"{"status":"completed","output":[]}"#))
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+        assert reply(.OpenAICodex)?.text == "你好🌏!"
+    }
+}
+
 test "JSON and SSE reject refusal, error, incomplete and malformed responses" {
     let refusal = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"partial"},{"type":"refusal","refusal":"SECRET"}]}]}"#
     let fixtures: Vec<(str, Error)> = [
@@ -51,6 +62,7 @@ test "partial text, errors and DONE are not successful SSE terminal events" {
         ("data: {\"type\":\"error\",\"message\":\"SECRET\"}\n\n", .ResponseFailed),
         ("data: {\"type\":\"response.refusal.delta\",\"delta\":\"SECRET\"}\n\n", .Refused),
         ("data: SECRET\n\n", .InvalidResponse),
+        ("data: {\"type\":\"response.output_text.done\",\"text\":\"contradiction\"}\n\n", .InvalidResponse),
         ("data: {\"type\":\"response.completed\"}\n\n", .InvalidResponse),
         ("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n", .Incomplete)
     ]

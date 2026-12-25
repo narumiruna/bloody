@@ -50,6 +50,7 @@ test "shared model routes only by provider with ordered text history and correct
             let json = std.json.Cursor.new(req.body)
             assert json.field("model")?.as_str()? == "gpt-6.1-sol"
             assert json.field("stream")?.as_bool()? == codex
+            assert json.get_field("instructions")?.is_some() == codex
             assert !json.field("store")?.as_bool()?
             let input = json.field("input")?
             let roles = ["developer", "user", "assistant", "user"]
@@ -74,6 +75,20 @@ test "shared model routes only by provider with ordered text history and correct
             assert !req.body.contains("SECRET-ACCESS") && !req.body.contains("SECRET-KEY")
             assert !req.body.contains("SECRET-REFRESH")
         }
+    }
+}
+
+test "Codex user-only requests include instructions without changing the conversation" {
+    let model = provider("openai-codex")?.model("gpt-6.1-sol")?
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(terminal(RESPONSE))) } {
+        let _ = complete_with(model, oauth(), [Message { role: .User, content: "Hello" }])?
+        let calls = Probe.requests()
+        assert calls.len() == 1
+        let json = std.json.Cursor.new(calls[0].body)
+        assert !json.field("instructions")?.as_str()?.is_empty()
+        let input = json.field("input")?
+        assert input.index(0)?.field("role")?.as_str()? == "user"
+        assert (try input.index(1)).is_err()
     }
 }
 
