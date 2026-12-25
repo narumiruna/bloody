@@ -110,6 +110,20 @@ test "welcome shows the active mode and unsandboxed Bash access before any task"
     assert frame(mut app, 80, 24).contains("Bash approval: Auto.")
 }
 
+test "startup keeps the Bash warning readable on narrow and short terminals" {
+    let app = sample_app()
+    let narrow = frame(mut app, 24, 24)
+    assert narrow.contains("Bash YOLO") && narrow.contains("no prompt") && narrow.contains("sandbox")
+    assert narrow.contains("outside") && narrow.contains("project") && narrow.contains("permissions.")
+    let short = frame(mut app, 40, 5)
+    assert short.contains("Bash YOLO: no prompt or sandbox")
+    assert short.contains("outside the project") && short.contains("with your permissions.")
+    let wide = frame(mut app, 80, 3)
+    assert wide.contains("No user prompts. No sandbox.") && wide.contains("outside the project with your permissions")
+    assert wide.ends_with("\x1b[3G\x1b[?25h")
+    assert frame(mut app, 80, 2).contains("Bash YOLO: no prompt or sandbox. Runs as you outside the project.")
+}
+
 priv fn shell_preview(command: str) -> App {
     let app = sample_app()
     submit(mut app, "task", false)

@@ -45,22 +45,35 @@ priv fn footer(app: App, cells: u64) -> str {
     bar(info, keys, cells)
 }
 
-priv fn welcome(approval: coding_agent.Approval, top: u64, height: u64, cells: u64) -> str {
+priv fn bash_warning(approval: coding_agent.Approval, cells: u64, max_rows: u64) -> Vec<str> {
     let mode = approval_name(approval)
-    let warning: Vec<str> = []
-    if cells >= 55 {
-        if height >= 3 { warning.push("Project files can be changed automatically.") }
-        warning.push("Bash approval: $mode. No user prompts. No sandbox.")
-        if height >= 2 { warning.push("Bash can act outside the project with your permissions.") }
-    } else {
-        warning.push("Bash $mode: no prompt or sandbox")
-        if height >= 3 {
-            warning.push("Can act outside the project")
-            warning.push("with your permissions.")
-        }
-        if height >= 4 { warning.push("Auto-edit: on") }
+    if cells >= 55 && max_rows >= 2 {
+        return [
+            "Bash approval: $mode. No user prompts. No sandbox."
+            "Bash can act outside the project with your permissions."
+        ]
     }
-    let room = height - warning.len()
+    if cells >= 31 && max_rows >= 3 {
+        return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
+    }
+    let text = if max_rows <= 2 { "Bash $mode: no prompt or sandbox. Runs as you outside the project." }
+        else { "Bash $mode: no prompt or sandbox. Can act outside the project with your permissions." }
+    let rows: Vec<str> = []
+    let row = ""
+    for word in text.split(" ") {
+        if !row.is_empty() && row.len() + 1 + word.len() > cells { rows.push(std.mem.take(mut row)) }
+        if !row.is_empty() { row.push(" ") }
+        row.push(word)
+    }
+    rows.push(move row)
+    rows
+}
+
+priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
+    let count = std.num.min(height, warning.len())
+    let room = height - count
+    let show_files = room > 0
+    if show_files { room -= 1 }
     let lines: Vec<str> = []
     let logo = room >= 10 && cells >= 18
     if logo {
@@ -75,7 +88,8 @@ priv fn welcome(approval: coding_agent.Approval, top: u64, height: u64, cells: u
     if room >= 2 { lines.push("What would you like to build?") }
     if room >= 1 { lines.push("/model    /settings    /login") }
     if logo { lines.push("") }
-    for text in move warning { lines.push(move text) }
+    if show_files { lines.push(if cells >= 43 { "Project files can be changed automatically." } else { "Auto-edit: on" }) }
+    for i in 0..count { lines.push(warning[i].clone()) }
     let row = top + (height - lines.len()) / 2
     let out = ""
     for text in lines {
@@ -125,10 +139,17 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         else { std.num.min(available, app.menu.labels.len() + 3) }
     let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
     let height = available - controls - count
+    let warning = if app.transcript.is_empty() { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
+    // Give the startup warning space before the header and footer, never the input.
+    if app.screen is .Chat && count == 0 && height < warning.len() {
+        top = 1
+        if rows - controls < warning.len() { controls = 1 }
+        height = rows - controls
+    }
     let content = app.transcript.render(cols, height)
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
-    if height > 0 && app.transcript.is_empty() { out.push(welcome(app.settings.approval, top, height, cells)) }
+    if height > 0 && !warning.is_empty() { out.push(welcome(warning, top, height, cells)) }
     else { out.push("\x1b[${top};1H$content") }
     let row = rows + 1 - controls
     if !editing {
