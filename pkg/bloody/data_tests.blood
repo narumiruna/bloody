@@ -139,6 +139,23 @@ test "preflight checks the known contents of structured tool arguments" {
     assert codec_error(try compile(src, tools)) == "argument_type"
 }
 
+test "TypeError from JSON group inputs and failed bindings is usable in recovery" {
+    let tools: Vec<Tool> = [Tool { name: "get", input: .None, output: .Json }, Tool { name: "read", input: .Str, output: .Str }]
+    let expected = Event.Waiting([Call { id: 2, name: "read", arg: .Text("TypeError") }])
+    for name in ["all", "any", "race", "allSettled"] {
+        let src = "let v=await Tools.get(); let rec=(await Promise.allSettled([Promise.$name(v)]))[0]; if rec.status==\"rejected\" {return Tools.read(rec.reason)}; 1"
+        let (run, _) = start(compile(src, tools)?)
+        let other = restore(compile(src, tools)?, run.dump()?)?
+        assert run.resume(1, .Ok(.Json("42")))? == expected
+        assert other.resume(1, .Ok(.Json("[1]")))? == Event.Done(.Int(1))
+    }
+    for binding in ["let x:i32=v", "let x:u64=v", "let x=x"] {
+        let src = "let v=await Tools.get(); try { $binding; throw 1 } catch(e) { if e==\"TypeError\" {return Tools.read(e)}; return e }"
+        let (run, _) = start(compile(src, tools)?)
+        assert run.resume(1, .Ok(.Json("\"oops\"")))? == expected
+    }
+}
+
 test "typed comparisons have numeric precision and boolean precedence" {
     let src = r#"[!false, true || false && false, 1 + 2 >= 3, 1 != 2, 3 < 3, "a" <= "b", "1" == 1, true == 1, 3 > 2 == true]"#
     assert result_of(src)? == Event.Done(.Json("[true,true,true,true,false,true,false,false,true]"))

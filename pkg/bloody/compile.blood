@@ -9,7 +9,7 @@ priv enum Hint {
     Plain { kind: Kind }, Text { pc: u64 }, Literal { kind: Kind, index: u64 }
     Future { index: u64 }, Settled { index: u64 }, Aggregate { index: u64 }
     Choice { index: u64, data: bool }, List { index: u64 }
-    Callable, Resolver, Kit, KitField, Integer, Undefined, Never, Dynamic
+    Callable, AsyncCallable, Resolver, Kit, KitField, Integer, Undefined, Never, Dynamic
 }
 
 // An addition of two unknown integers has a numeric result, but neither
@@ -200,6 +200,8 @@ priv fn Parser.atom(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
     let name = p.name()?
     if name == "Tools" { return p.call()? }
     let local = p.lookup(name, start)?
+    // A binding read during its own initialization can throw TypeError.
+    if local.hint == .Dynamic { p.raised.push(.Plain(.Str)) }
     p.program.code.push(.Load(local.slot))
     local.hint
 }
@@ -295,7 +297,7 @@ priv fn Parser.loop_body(mut p: Parser) fails { Fault } {
     if p.name()? != "in" { fail Fault { code: "syntax", at: p.at } }
     let source = p.name()?
     let list = p.lookup(source, p.at)?
-    if !list.hint.accepts(.Strings) && !(p.program.promises && list.hint == .Callable) {
+    if !list.hint.accepts(.Strings) && !(p.program.promises && list.hint is .Callable | .AsyncCallable) {
         fail Fault { code: "type", at: p.at }
     }
     let element = item_hint(mut p, list.hint)
@@ -467,7 +469,10 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
     }
     else if name == "try" {
         let args = p.invoke_args(.Try, 1, MAX_ITEMS)?
-        if args[0] == .Resolver { return future_hint(mut p, .Undefined, .Never) }
+        let called = invocation(mut p, args[0])
+        let result = outcomes(mut p, called.value)
+        let reason = alternatives(mut p, [called.reason, result.reason])
+        return future_hint(mut p, result.value, reason)
     }
     else {
         let kind: Join = if name == "all" { .All } else if name == "allSettled" { .Settled }
@@ -476,7 +481,6 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
         let args = p.invoke_args(.Combine(kind), 1, 1)?
         return group_hint(mut p, kind, args[0])
     }
-    future_hint(mut p, .Dynamic)
 }
 
 priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
@@ -498,7 +502,6 @@ priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
         let method: Method = if name == "map" { .Map } else if name == "filter" { .Filter }
             else if name == "find" { .Find } else { .Reduce }
         let args = p.invoke_args(method, 1, if method is .Reduce { 2 } else { 1 })?
-        if args[0] != .Resolver { p.raised.push(.Dynamic) }
         return array_hint(mut p, receiver, method, args)
     }
     else if name == "trim" { p.invoke(.Trim, 0, 0)?; return .Plain(.Str) }
@@ -508,10 +511,9 @@ priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
     else if name == "contains" { p.invoke(.Contains, 1, 1)?; return .Plain(.I32) }
     else if name == "resolve" || name == "reject" {
         let field = field_hint(mut p, receiver, name)
-        if field != .Resolver { p.raised.push(.Dynamic) }
         p.emit(.Field(move name))
         p.invoke(.Apply, 0, 1)?
-        return if field == .Resolver { .Undefined } else { .Dynamic }
+        return applied_hint(mut p, field)
     } else { fail Fault { code: "unknown_method", at } }
 }
 
@@ -618,7 +620,7 @@ priv fn Parser.primary(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
         let asynchronous = p.word("async")
         if (try p.parameters()) is .Ok(names) {
             p.callback(names, asynchronous)?
-            return .Callable
+            return if asynchronous { .AsyncCallable } else { .Callable }
         }
         p.at = start
         if p.eat("(") {
@@ -659,8 +661,7 @@ priv fn Parser.promise_operand(mut p: Parser, expected: Kind) -> Hint fails { Fa
         else if p.suffix("(") {
             let n = p.arguments(")")?.len()
             p.emit(.Invoke { method: .Apply, count: n })
-            if hint is .Resolver | .KitField { hint = .Undefined }
-            else { p.raised.push(.Dynamic); hint = .Dynamic }
+            hint = applied_hint(mut p, hint)
         } else { break }
     }
     p.depth = p.depth - 1
@@ -690,7 +691,7 @@ priv fn Parser.protected_block(mut p: Parser) fails { Fault } {
         if p.program.catches[pc] == 0 {
             // A built-in type error can reach this handler before an explicit throw.
             if p.program.code[pc] is .Add | .Store(_) | .Next | .Async(.Compare(_)) | .Async(.Index) |
-                .Async(.Field("length")) | .Async(.Invoke { .. }) {
+                .Async(.Field("length")) | .Async(.Invoke { .. }) | .Async(.Bind { expected: .I32, .. }) | .Async(.Bind { expected: .U64, .. }) {
                 errors.push(.Plain(.Str))
             }
             p.program.catches[pc] = handler
@@ -719,7 +720,7 @@ priv fn Parser.named_function(mut p: Parser) -> bool fails { Fault } {
     let asynchronous = p.word("async")
     if !p.word("fn") { p.at = start; return false }
     let name = p.name()?
-    let slot = p.declare(name, .Callable)?
+    let slot = p.declare(name, if asynchronous { .AsyncCallable } else { .Callable })?
     p.emit(.Reserve(slot))
     let params = p.parameters(true)?
     p.space()

@@ -267,7 +267,7 @@ Bloody adds JavaScript-style Promise methods to its script language. It does not
 | `Promise.race(items)` | Uses the first fulfillment **or** rejection. An empty race stays pending. |
 | `Promise.any(items)` | Uses the first fulfillment. If none succeed, rejects with an `AggregateError` whose `errors` are in input order. |
 
-The four group methods accept arrays, tool lists, or strings (one item per Unicode scalar). Plain values count as fulfilled. With empty input, `all` and `allSettled` produce `[]` and `any` rejects with an empty error list. A losing promise is still usable if the script awaits it later.
+The four group methods accept arrays, tool lists, or strings (one item per Unicode scalar). Plain values count as fulfilled. With empty input, `all` and `allSettled` produce `[]` and `any` rejects with an empty error list. A non-iterable input, including a scalar JSON number, rejects the group promise with `"TypeError"`. A losing promise is still usable if the script awaits it later.
 
 Callbacks use `x => x + 1` or `async x => { return await Tools.lookup(x) }`. Use `return` in block bodies. Use `await` at the top level or inside an `async` callback. Access results with `items[0]`, `items.length`, or `items.map((item, i) => ...)`. There are no custom JavaScript objects, thenables, subclasses, or timers.
 

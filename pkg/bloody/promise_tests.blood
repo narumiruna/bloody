@@ -161,6 +161,53 @@ test "nested alternatives, aggregate errors and throws preserve known fields" {
     assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
 }
 
+test "only callable Promise.try targets can fulfill" {
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    for expr in ["await Promise.any([Promise.try(1),kit])", "await Promise.any([Promise.try(undefined),kit])",
+                 "await Promise.resolve(kit).then((await Promise.allSettled([Promise.try(1)]))[0].reason)"] {
+        let bad = "${prefix}let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+    }
+    let valid = "let {resolve}=await Promise.any([Promise.try(()=>({resolve:2})),Promise.reject(3)]); Tools.lookup(resolve)"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "absent callback invocations do not introduce arbitrary caught values" {
+    for op in ["[].map(x=>x)", "[].filter(x=>true)", "[].find(x=>true)", "[].reduce((x,y)=>x,0)",
+               "[1].reduce((x,y)=>y)", "1()", "({resolve:1}).resolve()", "[1].map(1)"] {
+        let body = "try { $op; throw kit } catch(k) { let {resolve}=k; return Tools.lookup(resolve) }; 1"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $body"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+    }
+    let valid = "try { [1].map(x=>{throw {resolve:2}}); throw Promise.withResolvers() } catch(k) {return Tools.lookup(k.resolve)}"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+priv fn projection_script(n: u64) -> str {
+    let row = "[${std.text.repeat("{resolve:kit.resolve},", n)}]"
+    "let rows=[$row,$row]; for row in rows { for k in row { let {resolve}=k; await Tools.lookup(resolve) } }; 1"
+}
+
+test "resolver field projections span 66 records" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${projection_script(33)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "data field projections span 66 records" {
+    let _ = compile("let kit={resolve:2}; ${projection_script(33)}", lookup_tools())?
+}
+
+test "resolver field projections span two full collections" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${projection_script(MAX_ITEMS)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "data field projections span two full collections" {
+    let _ = compile("let kit={resolve:2}; ${projection_script(MAX_ITEMS)}", lookup_tools())?
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)

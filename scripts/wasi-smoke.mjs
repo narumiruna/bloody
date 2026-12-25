@@ -144,6 +144,7 @@ function smoke(workers) {
     'await Promise.resolve(Promise.withResolvers()).then(Promise.withResolvers().resolve(1))',
     '(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason',
     'await Promise.any([Promise.reject(0),Promise.withResolvers()])',
+    'await Promise.any([Promise.try(1),Promise.withResolvers()])',
     'await Promise.resolve(Promise.withResolvers()).then("a".split(",")[0])',
     '(await Promise.allSettled([Promise.any([Promise.reject(Promise.withResolvers())])]))[0].reason.errors[0]',
     'await Promise.race([{resolve:Promise.withResolvers().resolve},{resolve:Promise.withResolvers().resolve}])',
@@ -181,6 +182,18 @@ function smoke(workers) {
       waiting([{ id: 1, name: 'get', arg: null }])],
     [reply(1, 2), done([3, 3])],
   );
+
+  const recoveryTools = [{ name: 'get', input: 'none', output: 'json' }, { name: 'read', input: 'str', output: 'str' }];
+  for (const source of [
+    'let v=await Tools.get(); let r=(await Promise.allSettled([Promise.all(v)]))[0]; Tools.read(r.reason)',
+    'let v=await Tools.get(); try {let x=x; throw 1} catch(e) {return Tools.read(e)}',
+  ]) {
+    replace(
+      [{ op: 'start', source, tools: recoveryTools }, waiting([{ id: 1, name: 'get', arg: null }])],
+      [reply(1, 42), waiting([{ id: 2, name: 'read', arg: 'TypeError' }])],
+      [reply(2, 'recovered'), done('recovered')],
+    );
+  }
 
   const scalar = example('lookup');
   const first = { status: 'call', ...lookup(1, 7) };

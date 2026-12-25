@@ -45,7 +45,6 @@ priv fn alternatives(mut p: Parser, items: Vec<Hint>) -> Hint {
                 if !choices.contains(value) { choices.push(value) }
             }
         } else if !choices.contains(item) { choices.push(item) }
-        if choices.len() > MAX_ITEMS + 1 { return .Dynamic }
     }
     if choices.is_empty() { return .Never }
     if choices.len() == 1 { return choices[0] }
@@ -174,6 +173,29 @@ priv fn index_hint(mut p: Parser, receiver: Hint, key: Hint, start: u64) -> Hint
     .Dynamic
 }
 
+// A failed invocation throws TypeError. Promise.try turns the same failure
+// into a rejection. Only user functions may produce arbitrary thrown values.
+priv fn invocation(mut p: Parser, target: Hint, sync: bool = false) -> Outcomes {
+    if target is .Choice { index, .. } {
+        let paths: Vec<Outcomes> = []
+        for option in p.shapes[index].items.clone() { paths.push(invocation(mut p, option, sync)) }
+        return combine_outcomes(mut p, paths)
+    }
+    if target is .Callable | .Dynamic { return Outcomes { value: .Dynamic, reason: .Dynamic } }
+    if target == .AsyncCallable && !sync {
+        return Outcomes { value: future_hint(mut p, .Dynamic), reason: .Never }
+    }
+    if target == .Resolver { return Outcomes { value: .Undefined, reason: .Never } }
+    if target == .KitField { return Outcomes { value: .Undefined, reason: .Plain(.Str) } }
+    Outcomes { value: .Never, reason: .Plain(.Str) }
+}
+
+priv fn applied_hint(mut p: Parser, target: Hint, sync: bool = false) -> Hint {
+    let result = invocation(mut p, target, sync)
+    if result.reason != .Never { p.raised.push(result.reason) }
+    if result.value == .Never { .Dynamic } else { result.value }
+}
+
 priv fn reaction_hint(mut p: Parser, handler: Hint, input: Outcomes, cleanup: bool) -> Outcomes {
     if handler is .Choice { index, .. } {
         let paths: Vec<Outcomes> = []
@@ -181,7 +203,11 @@ priv fn reaction_hint(mut p: Parser, handler: Hint, input: Outcomes, cleanup: bo
         return combine_outcomes(mut p, paths)
     }
     if handler == .Resolver && !cleanup { return Outcomes { value: .Undefined, reason: .Never } }
-    if handler is .Callable | .KitField | .Dynamic {
+    if handler == .KitField && !cleanup {
+        let value = alternatives(mut p, [input.value, .Undefined])
+        return Outcomes { value, reason: input.reason }
+    }
+    if handler is .Callable | .AsyncCallable | .Dynamic {
         return Outcomes { value: if cleanup { input.value } else { .Dynamic }, reason: .Dynamic }
     }
     input
@@ -215,13 +241,45 @@ priv fn aggregate_hint(mut p: Parser, errors: Hint) -> Hint {
     .Aggregate(index)
 }
 
+// Direct projections keep each distinct source hint. Before an operation
+// creates new arrays, bound its fan-out by combining wide collections into
+// one element summary. Do not drop fields just because two lists together
+// contain more alternatives than a single literal can hold.
+priv fn array_sources(mut p: Parser, index: u64) -> Vec<Hint> {
+    let options = p.shapes[index].items.clone()
+    if options.len() <= MAX_ITEMS { return move options }
+    let items: Vec<Hint> = []
+    let sources: Vec<Hint> = []
+    for option in options {
+        if option is .Literal { kind: .Array, .. } | .List | .Plain(.Array) | .Plain(.Strings) {
+            items.push(item_hint(mut p, option))
+        } else {
+            let other: Hint = match option {
+                .Text(_) | .Plain(.Str) => .Plain(.Str)
+                .Plain(.Json) => .Plain(.Json)
+                _ => .Undefined
+            }
+            if !sources.contains(other) { sources.push(other) }
+        }
+    }
+    if !items.is_empty() {
+        let item = alternatives(mut p, items)
+        sources.push(if item == .Never { literal_hint(mut p, .Array, []) } else { list_hint(mut p, item) })
+    }
+    move sources
+}
+
 // Preserve positions for all/allSettled and AggregateError.errors. A race
 // or any can only fulfill with one of the possible successful inputs.
 priv fn group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
     if source is .Choice { index, .. } {
-        let choices: Vec<Hint> = []
-        for option in p.shapes[index].items.clone() { choices.push(group_hint(mut p, kind, option)) }
-        return alternatives(mut p, choices)
+        let paths: Vec<Outcomes> = []
+        for option in array_sources(mut p, index) {
+            let group = group_hint(mut p, kind, option)
+            paths.push(outcomes(mut p, group))
+        }
+        let combined = combine_outcomes(mut p, paths)
+        return future_hint(mut p, combined.value, combined.reason)
     }
     let .Literal { kind: .Array, index } = source else {
         if !(source is .List | .Plain(.Array) | .Plain(.Strings) | .Plain(.Str) | .Text(_) | .Plain(.Json) | .Dynamic) {
@@ -229,15 +287,19 @@ priv fn group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
         }
         let item = item_hint(mut p, source)
         let result = outcomes(mut p, item)
-        if kind == .Race { return future_hint(mut p, result.value, result.reason) }
+        let value = result.value
+        let reason = result.reason
         if kind == .Any {
             let errors = list_hint(mut p, result.reason)
-            let reason = aggregate_hint(mut p, errors)
-            return future_hint(mut p, result.value, reason)
-        }
-        let entry = if kind == .Settled { settlement_hint(mut p, result) } else { result.value }
-        let list = list_hint(mut p, entry)
-        return future_hint(mut p, list, if kind == .Settled { .Never } else { result.reason })
+            reason = aggregate_hint(mut p, errors)
+        } else if kind == .Settled {
+            let entry = settlement_hint(mut p, result)
+            value = list_hint(mut p, entry)
+            reason = .Never
+        } else if kind == .All { value = list_hint(mut p, result.value) }
+        // The input itself can be non-iterable, even for allSettled.
+        if source is .Plain(.Json) | .Dynamic { reason = alternatives(mut p, [reason, .Plain(.Str)]) }
+        return future_hint(mut p, value, reason)
     }
     let values: Vec<Hint> = []
     let reasons: Vec<Hint> = []
@@ -264,19 +326,27 @@ priv fn group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
 priv fn array_hint(mut p: Parser, receiver: Hint, method: Method, args: Vec<Hint>) -> Hint {
     if receiver is .Choice { index, .. } {
         let choices: Vec<Hint> = []
-        for option in p.shapes[index].items.clone() { choices.push(array_hint(mut p, option, method, args)) }
+        for option in array_sources(mut p, index) { choices.push(array_hint(mut p, option, method, args)) }
         return alternatives(mut p, choices)
     }
-    let callback = if args[0] == .Resolver { Hint.Undefined } else { Hint.Dynamic }
+    if !(receiver is .Literal { kind: .Array, .. } | .List | .Plain(.Array) | .Plain(.Strings) | .Plain(.Json) | .Dynamic) {
+        return .Never
+    }
     if receiver is .Literal { kind: .Array, index } {
         let count = p.shapes[index].items.len()
-        if method is .Map { return literal_hint(mut p, .Array, [callback for _ in 0..count]) }
-        if method is .Reduce {
-            if count == 0 { return if args.len() == 2 { args[1] } else { .Dynamic } }
-            if count == 1 && args.len() == 1 { return p.shapes[index].items[0] }
-            return callback
+        if count == 0 {
+            if method is .Find { return .Undefined }
+            if method is .Reduce { return if args.len() == 2 { args[1] } else { .Dynamic } }
+            return receiver
+        }
+        if method is .Reduce && count == 1 && args.len() == 1 { return p.shapes[index].items[0] }
+        if method is .Reduce { return applied_hint(mut p, args[0], true) }
+        if method is .Map {
+            let callback = applied_hint(mut p, args[0])
+            return literal_hint(mut p, .Array, [callback for _ in 0..count])
         }
     }
+    let callback = applied_hint(mut p, args[0], !(method is .Map))
     if method is .Map { return list_hint(mut p, callback) }
     let item = item_hint(mut p, receiver)
     if method is .Find { return alternatives(mut p, [item, .Undefined]) }
