@@ -35,9 +35,9 @@ pub fn Session.result(mut s: Session, move output: str) {
     s.history.push(.Output { call_id: move call.call_id, output })
 }
 
-pub fn Session.image_result(mut s: Session, move image: ai.Image) {
+pub fn Session.image_result(mut s: Session, move output: str, move image: ai.Image) {
     let .Some(call) = s.pending.pop_front() else { return }
-    s.history.push(.ImageOutput { call_id: move call.call_id, image })
+    s.history.push(.ImageOutput { call_id: move call.call_id, output, image })
 }
 
 priv fn skip_pending(mut s: Session, reason: str) {

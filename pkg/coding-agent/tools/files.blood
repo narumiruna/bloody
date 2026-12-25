@@ -82,9 +82,10 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.File
     if image_format(bytes) is .Some(format) {
         if name != "read" { return "Error: expected UTF-8 text." }
         // Reserve space for base64 expansion and history in the 8 MiB request.
-        if bytes.len() > 4 * 1024 * 1024 { return "Error: image exceeds 4 MiB." }
+        if (bytes.len() + 2) / 3 * 4 > 4608 * 1024 { return "Error: image exceeds 4.5 MiB after base64 encoding." }
         image = .Some(ai.Image { format, data: std.bytes.Bytes.into_vec(move bytes) })
-        return "Read image."
+        let path = args.get_view("path") ?? return INVALID
+        return "Read image file $path [${format.mime()}]"
     }
     let text = bytes.to_str() ?? return "Error: expected UTF-8 text or a supported image."
     if name == "read" {

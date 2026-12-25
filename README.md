@@ -359,7 +359,7 @@ At startup, `bd` shows the active mode. While idle, use **/settings → Approval
 
 A saved change applies to the next request without clearing the conversation. Esc cancels the selection. An invalid call returns an error without running the command. Model requests include conversation history and tool results. The agent does not install or restart itself. Review the diff before rebuilding.
 
-- `read` reads regular UTF-8 files inside the starting directory without asking. `write` creates or replaces a file, including missing parent directories. `edit` requires exactly one match and checks for file changes before publishing the result. Avoid simultaneous edits: the check and replacement are not one atomic operation. File tools reject links, `..`, and the bd configuration directory. Reads and edits are limited to 8 MiB.
+- `read` reads UTF-8 files and images inside the starting directory without asking. PNG, JPEG, WebP and non-animated GIF files up to 4.5 MiB after base64 encoding are sent to the model as images, not text. The 8 MiB request limit includes base64 encoding and conversation history. `write` creates or replaces a file, including missing parent directories. `edit` requires exactly one match and checks for file changes before publishing the result. Avoid simultaneous edits: the check and replacement are not one atomic operation. File tools reject links, `..`, and the bd configuration directory. Text reads and edits are limited to 8 MiB.
 - `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 256 KiB show the beginning and end. Large output alone does not stop the command.
 
 `~/.bd/settings.json` remembers the provider, model, `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
@@ -451,7 +451,7 @@ tool.types.insert("apply", .Boolean)
 
 `ai.validate_call` returns a string map. For a boolean parameter, it accepts only JSON `true` or `false` (not quoted strings) and returns the corresponding text `"true"` or `"false"`.
 
-A reply can contain text, calls, or both. Keep assistant text in the history and append each `.Call` with one matching `.Output { call_id, output }`. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](pkg/agent/loop.blood) and [the coding tools](pkg/coding-agent/tools.blood).
+A reply can contain text, calls, or both. Keep assistant text in the history and append each `.Call` with one matching `.Output { call_id, output }` or `.ImageOutput { call_id, output, image }`. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](pkg/agent/loop.blood) and [the coding tools](pkg/coding-agent/tools.blood).
 
 ## Run the CLI on WASI
 

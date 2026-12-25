@@ -132,3 +132,24 @@ test "native tools preserve ordered history, correlated results and provider rou
         }
     }
 }
+
+test "image tool results are content parts correlated with the call on both providers" {
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            let model = p.model("gpt-6.1-sol")?
+            let credential = if p == .OpenAICodex { oauth() } else { key() }
+            let image = Image { format: .Png, data: [137, 80, 78, 71] }
+            let result = Item.ImageOutput { call_id: "call_1", output: "screenshot", image }
+            assert (try request(model, credential, [result.clone()], [])) is .Err(.InvalidResponse)
+            let (req, _) = request(model, credential, [.Call(read_call()), result], functions())?
+            let answer = std.json.Cursor.new(req.body).field("input")?.index(1)?
+            assert answer.field("type")?.as_str()? == "function_call_output"
+            assert answer.field("call_id")?.as_str()? == "call_1"
+            let parts = answer.field("output")?
+            assert parts.index(0)?.field("text")?.as_str()? == "screenshot"
+            let part = parts.index(1)?
+            assert part.field("type")?.as_str()? == "input_image"
+            assert part.field("image_url")?.as_str()? == "data:image/png;base64,iVBORw=="
+        }
+    }
+}

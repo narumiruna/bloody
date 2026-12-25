@@ -9,7 +9,7 @@ priv enum Job {
 priv enum Reply {
     Model(ai.Completion)
     Tool { summary: str, output: str }
-    Image { summary: str, image: ai.Image }
+    Image { summary: str, output: str, image: ai.Image }
     Skipped(str)
     Login(ai.Credential)
     Storage(StorageError)
@@ -61,7 +61,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
         .Tool { call, approval } => {
             let image: Option<ai.Image> = .None
             let output = approval.execute_with_image(call, project, dir, mut image)
-            if move image is .Some(data) { return .Image { summary: summary(call, approval), image: move data } }
+            if move image is .Some(data) { return .Image { summary: summary(call, approval), output, image: move data } }
             if call.name == "bash" && output.starts_with("Skipped by model: ") { .Skipped(move output) }
             else { .Tool { summary: summary(call, approval), output } }
         }
@@ -102,9 +102,9 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
             app.session.result(move output)
             .Skipped
         }
-        .Image { summary, image } => {
+        .Image { summary, output, image } => {
             app.transcript.push_compact("  ✓ $summary")
-            app.session.image_result(move image)
+            app.session.image_result(move output, move image)
             .Ok
         }
         .Tool { summary, output } => {

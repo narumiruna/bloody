@@ -74,16 +74,20 @@ priv enum ContentPart {
     OutputText { text: str, annotations: Vec<str> }
 }
 
-priv fn image_part(image: Image, mut image_budget: u64) -> ContentPart fails { Error } {
-    if image.data.is_empty() { fail .InvalidImage }
-    if image.data.len() > image_budget / 4 * 3 { fail .RequestTooLarge }
-    image_budget -= (image.data.len() + 2) / 3 * 4
-    let mime = match image.format {
+pub fn ImageFormat.mime(format: ImageFormat) -> str {
+    match format {
         .Png => "image/png"
         .Jpeg => "image/jpeg"
         .Webp => "image/webp"
         .Gif => "image/gif"
     }
+}
+
+priv fn image_part(image: Image, mut image_budget: u64) -> ContentPart fails { Error } {
+    if image.data.is_empty() { fail .InvalidImage }
+    if image.data.len() > image_budget / 4 * 3 { fail .RequestTooLarge }
+    image_budget -= (image.data.len() + 2) / 3 * 4
+    let mime = image.format.mime()
     let url = "data:$mime;base64,${std.enc.base64_str(image.data, .Standard)}"
     .InputImage { image_url: move url, detail: "auto" }
 }
@@ -157,9 +161,11 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
                 if !pending.remove(call_id) { fail .InvalidResponse }
                 .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(output) }
             }
-            .ImageOutput { call_id, image } => {
+            .ImageOutput { call_id, output, image } => {
                 if !pending.remove(call_id) { fail .InvalidResponse }
-                let parts: Vec<ContentPart> = [image_part(image, mut image_budget)?]
+                let parts: Vec<ContentPart> = [
+                    .InputText { text: output.clone() }, image_part(image, mut image_budget)?
+                ]
                 .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(parts) }
             }
         }

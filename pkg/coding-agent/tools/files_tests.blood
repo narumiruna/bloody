@@ -91,3 +91,20 @@ test "read and edit reject directories, invalid UTF-8 and oversized files; read 
         }?
     }
 }
+
+test "read identifies image signatures and rejects oversized images without truncating" {
+    assert image_format([255, 216, 255]) is .Some(.Jpeg)
+    assert image_format("RIFF0000WEBP") is .Some(.Webp)
+    assert image_format("GIF87a") is .Some(.Gif)
+    assert image_format("GIF89a") is .Some(.Gif)
+    assert image_format("RIFF0000WAVE").is_none()
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image-limit") { root =>
+            let args = r#"{"path":"file.png"}"#
+            std.sys.write_text("$root/file.png", "text")?
+            assert run(root, "read", args) == "text"
+            std.sys.write_text("$root/file.png", "GIF89a${std.text.repeat("a", 4 * 1024 * 1024)}")?
+            assert run(root, "read", args).starts_with("Error: image exceeds")
+        }?
+    }
+}

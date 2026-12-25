@@ -24,7 +24,7 @@ pub enum Item {
     Message(Message)
     Call(Call)
     Output { call_id: str, output: str }
-    ImageOutput { call_id: str, image: Image }
+    ImageOutput { call_id: str, output: str, image: Image }
 }
 
 @derive(std.Json)

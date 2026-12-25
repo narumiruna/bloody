@@ -181,3 +181,27 @@ test "chat arrows recall only submitted messages and restore the draft and curso
         assert app.editor.text.is_empty()
     }
 }
+
+test "read passes original image bytes through the worker to the next model request" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let bytes: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 255]
+            std.sys.Fs.write("$root/screenshot", bytes)?
+            let app = sample_app()
+            submit(mut app, "inspect screenshot", false)
+            schedule(mut app)
+            let _ = app.job.take()
+            let call = ai.Call { name: "read", call_id: "pic", arguments: r#"{"path":"screenshot"}"# }
+            receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+            schedule(mut app)
+            let .Some(job) = app.job.take() else { assert false; return }
+            assert receive(mut app, work(job, project, "$root/.bd")) is .Ok
+            schedule(mut app)
+            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            assert input[3] is .ImageOutput { call_id: "pic", output, image } &&
+                output == "Read image file screenshot [image/png]" && image.format == .Png && image.data == bytes
+        }?
+    }
+}
