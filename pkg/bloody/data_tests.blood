@@ -43,6 +43,138 @@ test "objects keep data keys, escapes and null distinct from a missing field" {
     assert (try compile("{${std.text.repeat("a:1,", 65)}}", [])).is_err()
 }
 
+test "object values can start with a type name and field access stops at a newline" {
+    for name in ["i32Count", "u64Count", "i32", "u64"] {
+        assert result_of("let $name=1; {count:$name}")? == Event.Done(.Json("{\"count\":1}"))
+    }
+    assert result_of("let x={v:1}.v\n(x+1)")? == Event.Done(.Int(2))
+    assert result_of("let x={map:1}.map \r\n (x+1)")? == Event.Done(.Int(2))
+    assert result_of("[1].map (x => x+1)")? == Event.Done(.Json("[2]"))
+    let (run, call) = start(compile("let i32Count: i32 = 1; Tools.lookup(i32Count)", lookup_tools())?)
+    assert !run.is_async() && call is .ToolCall
+}
+
+test "saved instruction positions from the previous extended compiler cannot resume" {
+    let tools = lookup_tools()
+    let src = "let x=[1].map\n(n=>n); await Tools.lookup(1); x"
+    let (run, _) = start(compile(src, tools)?)
+    let previous = digest("${digest(src)}${std.json.encode(tools)}")
+    let old = run.dump()?.replace(run.program.key, previous)
+    assert codec_error(try restore(compile(src, tools)?, old)) == "snapshot"
+
+    let s = open_session(7, tools)?
+    let idle = s.save()?
+    let prior = idle.replace(idle[3..67], digest("7:0:${std.json.encode(tools)}"))
+    assert codec_error(try load_session(7, 0, tools, prior)) == "snapshot"
+    assert s.eval(1, src)? is .Waiting
+    let active = s.waiting(1)?
+    let previous_turn = digest("${digest(prior)}:${digest(src)}")
+    let stale = active.dump()?.replace(active.program.key, previous_turn)
+    let other = open_session(7, tools)?
+    assert codec_error(try other.restore_turn(1, src, stale)) == "snapshot"
+    assert !other.busy() && other.turn() == 0
+}
+
+test "field hints depend on the receiver, not the spelling of JSON keys" {
+    let src = "let n=(await Tools.list()).length; n=n+1; n"
+    let (run, call) = start(compile(src, files())?)
+    assert call == Event.Waiting([Call { id: 1, name: "list", arg: .None }])
+    assert run.resume(1, .Ok(.Strings(["a","b"])))? == Event.Done(.Int(3))
+    assert result_of(r#"let n=[1]["length"]; n=n+1; n"#)? == Event.Done(.Int(2))
+    assert result_of(r#"let n="abc".length; n=n+1; n"#)? == Event.Done(.Int(4))
+    assert result_of("let {promise}={promise:2}; promise+1")? == Event.Done(.Int(3))
+    for field in ["promise", "resolve", "reject", "length"] {
+        let source = "let obj=await Tools.search({}); Tools.read(obj.$field)"
+        let tools = search_tools()
+        tools.push(Tool { name: "read", input: .Str, output: .Str })
+        let (worker, _) = start(compile(source, tools)?)
+        let next = worker.resume(1, .Ok(.Json("{\"$field\":\"x\"}")))?
+        assert next == Event.Waiting([Call { id: 2, name: "read", arg: .Text("x") }])
+    }
+}
+
+test "generic JSON integers can be added in either operand position without coercion" {
+    let tools: Vec<Tool> = [Tool { name: "get", input: .None, output: .Json }]
+    for expr in ["n+1", "1+n"] {
+        let source = "let n=await Tools.get(); $expr"
+        let (run, _) = start(compile(source, tools)?)
+        let saved = run.dump()?
+        assert run.resume(1, .Ok(.Json("2")))? == Event.Done(.Int(3))
+        let overflow = restore(compile(source, tools)?, saved)?
+        assert overflow.resume(1, .Ok(.Json("2147483647")))? == Event.Failed("overflow")
+        let invalid = restore(compile(source, tools)?, saved)?
+        assert invalid.resume(1, .Ok(.Json("\"2\"")))? == Event.Failed("unhandled_rejection")
+        let decimal = restore(compile(source, tools)?, saved)?
+        assert decimal.resume(1, .Ok(.Json("2.0")))? == Event.Failed("unhandled_rejection")
+    }
+    let (wide, _) = start(compile("let x:u64=1; let n=await Tools.get(); [n+x,x+n]", tools)?)
+    assert wide.resume(1, .Ok(.Json("9007199254740993")))? == Event.Done(.Json("[9007199254740994,9007199254740994]"))
+}
+
+test "nested sums of generic JSON integers keep their width open in both operand orders" {
+    let tools: Vec<Tool> = [Tool { name: "get", input: .None, output: .Json }]
+    let source = "let n=await Tools.get(); let x:u64=1; let sum=n+n; sum=sum+x; [(n+n)+x,x+(n+n),sum]"
+    let (run, _) = start(compile(source, tools)?)
+    assert run.resume(1, .Ok(.Json("3000000000")))? == Event.Done(.Json("[6000000001,6000000001,6000000001]"))
+    tools.push(Tool { name: "read", input: .Str, output: .Str })
+    assert codec_error(try compile("let n=await Tools.get(); Tools.read(n+n)", tools)) == "argument_type"
+}
+
+test "projected number replies keep integer widths without coercing decimals" {
+    let tools = lookup_tools()
+    tools.push(Tool { name: "get", input: .None, output: .Number })
+    tools.push(Tool { name: "count", input: .U64, output: .U64 })
+    let arg = "(await Promise.all([Tools.get()]))[0]"
+    let src = "Tools.lookup($arg)"
+    let (run, _) = start(compile(src, tools)?)
+    let other = restore(compile(src, tools)?, run.dump()?)?
+    assert run.resume(1, .Ok(.Json("2")))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(2) }])
+    assert other.resume(1, .Ok(.Json("2.5")))? == Event.Failed("argument_type")
+    assert other.call_id() == 1
+    let (wide, _) = start(compile("Tools.count($arg)", tools)?)
+    assert wide.resume(1, .Ok(.Json("3000000000")))? == Event.Waiting([Call { id: 2, name: "count", arg: .Count(3000000000) }])
+    let (sum, _) = start(compile("[await Tools.get()][0]+1", tools)?)
+    assert sum.resume(1, .Ok(.Json("2")))? == Event.Done(.Int(3))
+    assert codec_error(try compile("Tools.lookup([2.5][0])", tools)) == "argument_type"
+    assert codec_error(try compile("[2.5][0]+1", tools)) == "type"
+}
+
+test "preflight checks the known contents of structured tool arguments" {
+    for kind in [Kind.Json, Kind.Object, Kind.Array, Kind.Strings] {
+        let tools = lookup_tools()
+        tools.push(Tool { name: "send", input: kind, output: .Json })
+        let wrapped = kind == .Object || kind == .Json
+        for item in ["kit.resolve", "kit.promise", "kit", "undefined", "()=>1"] {
+            let payload = if wrapped { "{v:[$item]}" } else { "[$item]" }
+            let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); let {resolve}={resolve:$payload}; Tools.send(resolve)"
+            assert codec_error(try compile(src, tools)) == "argument_type"
+        }
+        let good = if wrapped { r#"{v:["ok"]}"# } else { r#"["ok"]"# }
+        let (_, event) = start(compile("let {resolve}={resolve:$good}; Tools.send(resolve)", tools)?)
+        assert event is .Waiting
+    }
+    let tools = search_tools()
+    let src = "let a={v:Promise.withResolvers().resolve}; let b=[a,a]; let c=[b,b]; Tools.search({rows:[c,c]})"
+    assert codec_error(try compile(src, tools)) == "argument_type"
+}
+
+test "TypeError from JSON group inputs and failed bindings is usable in recovery" {
+    let tools: Vec<Tool> = [Tool { name: "get", input: .None, output: .Json }, Tool { name: "read", input: .Str, output: .Str }]
+    let expected = Event.Waiting([Call { id: 2, name: "read", arg: .Text("TypeError") }])
+    for name in ["all", "any", "race", "allSettled"] {
+        let src = "let v=await Tools.get(); let rec=(await Promise.allSettled([Promise.$name(v)]))[0]; if rec.status==\"rejected\" {return Tools.read(rec.reason)}; 1"
+        let (run, _) = start(compile(src, tools)?)
+        let other = restore(compile(src, tools)?, run.dump()?)?
+        assert run.resume(1, .Ok(.Json("42")))? == expected
+        assert other.resume(1, .Ok(.Json("[1]")))? == Event.Done(.Int(1))
+    }
+    for binding in ["let x:i32=v", "let x:u64=v", "let x=x"] {
+        let src = "let v=await Tools.get(); try { $binding; throw 1 } catch(e) { if e==\"TypeError\" {return Tools.read(e)}; return e }"
+        let (run, _) = start(compile(src, tools)?)
+        assert run.resume(1, .Ok(.Json("\"oops\"")))? == expected
+    }
+}
+
 test "typed comparisons have numeric precision and boolean precedence" {
     let src = r#"[!false, true || false && false, 1 + 2 >= 3, 1 != 2, 3 < 3, "a" <= "b", "1" == 1, true == 1, 3 > 2 == true]"#
     assert result_of(src)? == Event.Done(.Json("[true,true,true,true,false,true,false,false,true]"))
@@ -83,7 +215,9 @@ test "two JSON tools can resume in reverse order and only authorized data crosse
     assert (try compile("Tools.get()", tools)).is_err()
     assert (try compile("Tools.get(true)", tools)).is_err()
     for arg in ["{x: () => 1}", "{x: Promise.resolve(1)}", "{x: undefined}"] {
-        let (bad, failure) = start(compile("Tools.search($arg)", search_tools())?)
+        assert codec_error(try compile("Tools.search($arg)", search_tools())) == "argument_type"
+        let src = "let send=x=>Tools.search(x); send($arg)"
+        let (bad, failure) = start(compile(src, search_tools())?)
         assert failure == Event.Failed("argument_type") && bad.call_id() == 0
     }
 }

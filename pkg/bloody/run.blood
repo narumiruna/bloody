@@ -148,7 +148,9 @@ pub fn start(move program: Program, limits: Limits = Limits {}) -> (Run, Event) 
     let run = Run { program, machine: Machine { state: State { limits } } }
     if !valid_limits(limits) { return (move run, .Failed("limits")) }
     if run.is_async() {
-        let event = async_turn(mut run, 0, .None)
+        let event = try { async_start(mut run)? } catch {
+            Fault { code, .. } => Event.Failed(code.clone())
+        }
         return (move run, move event)
     }
     // A synchronous result is a decimal integer. Keep the B1 budget and wire format.
@@ -172,7 +174,7 @@ priv fn pending(p: Program, s: State) -> Kind fails { Fault } {
 pub fn Run.resume(mut r: Run, id: u64, move reply: Reply) -> Event fails { Fault } {
     if !r.accepts(id) { fail Fault { code: "stale_reply" } }
     r.waiting = false
-    if r.is_async() { return async_turn(mut r, id, .Some(move reply)) }
+    if r.is_async() { return async_turn(mut r, .Resume { id, reply: move reply }) }
     match move reply {
         .Error => .Failed("tool_error")
         .Cancel => .Failed("cancelled")

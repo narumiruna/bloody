@@ -13,6 +13,384 @@ test "self references and known Promise shapes cannot escape validation" {
     }
 }
 
+test "preflight rejects resolver fields before any earlier tool can run" {
+    for value in ["Promise.withResolvers().promise", "Promise.withResolvers().resolve", "Promise.withResolvers().reject",
+                  r#"Promise.withResolvers()["promise"]"#, "(await Promise.resolve(Promise.withResolvers())).promise"] {
+        let source = "await Tools.lookup(1); Tools.lookup($value)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    for field in ["kit.promise", "kit[key]"] {
+        let source = "let kit=Promise.withResolvers(); let key=\"promise\"; await Tools.lookup(1); Tools.lookup($field)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let awaited = r#"let kit=Promise.withResolvers(); let key="promise"; kit.resolve(2); (await kit[key])+1"#
+    assert result_of(awaited)? == Event.Done(.Int(3))
+}
+
+test "pass-through chains retain resolver hints but real handlers can replace the value" {
+    for chain in ["then()", "catch()", "finally()", "then(null)", "then(undefined).catch(1)", "finally(() => 1)",
+                  "then(await Promise.resolve())", "catch(await Promise.resolve(undefined))",
+                  "then(await Promise.resolve(undefined).then().finally())", "then(null, () => 2)", "catch(() => 2)"] {
+        let source = "await Tools.lookup(1); let {resolve}=await Promise.resolve(Promise.withResolvers()).$chain; Tools.lookup(resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    let bad = "await Tools.lookup(1); Tools.lookup(await Tools.list().catch(await Promise.resolve(undefined)))"
+    assert codec_error(try compile(bad, tools)) == "argument_type"
+    for changed in ["then(() => 2)", "then(await Promise.resolve(() => 2))", "finally(() => {throw 3}).catch(() => 2)"] {
+        let source = "let n=await Promise.resolve(Promise.withResolvers()).$changed; Tools.lookup(n)"
+        let (_, call) = start(compile(source, lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+}
+
+test "literal fields and indices preserve handles without reserving ordinary JSON keys" {
+    for expr in ["{resolve: Promise.withResolvers().resolve}", "[Promise.withResolvers()][0]",
+                 "{x: Promise.withResolvers()}.x", r#"{x: [0,Promise.withResolvers()]}["x"][1]"#,
+                 "(await Promise.resolve([Promise.withResolvers()]).then().then())[0]"] {
+        let source = "await Tools.lookup(1); let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let prefix = r#"let key="k"; let a={k:[Promise.withResolvers()]}; let b=await Promise.resolve(a).then(); "#
+    for arg in ["b[key][0].reject", "b.k[0].promise", r#"b.k[0]["resolve"]"#] {
+        assert codec_error(try compile("${prefix}await Tools.lookup(1); Tools.lookup($arg)", lookup_tools())) == "argument_type"
+    }
+    for expr in ["{resolve:2}", "[{resolve:2}][0]", "await Promise.resolve({resolve:2}).finally()"] {
+        let (_, call) = start(compile("let {resolve}=$expr; Tools.lookup(resolve)", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let dynamic = "let i=0; i=i+1; Tools.lookup([Promise.withResolvers().resolve,2][i])"
+    let (_, call) = start(compile(dynamic, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "known array items keep resolver types across loops and Promise groups" {
+    for expr in ["xs[i]", "(await Promise.all(xs))[0]", "(await Promise.allSettled(xs))[0].value",
+                 "await Promise.race(xs)", "await Promise.any(xs)"] {
+        let src = "let xs=[Promise.withResolvers()]; let i=await Tools.lookup(1); let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+    }
+    let looped = "await Tools.lookup(1); let xs=[Promise.withResolvers()]; for k in xs { let {resolve}=k; Tools.lookup(resolve) }; 1"
+    assert codec_error(try compile(looped, lookup_tools())) == "argument_type"
+    let good = "let xs=[Promise.withResolvers(), Promise.resolve({resolve:2})]; let {resolve}=(await Promise.all(xs))[1]; Tools.lookup(resolve)"
+    let (_, call) = start(compile(good, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "missing fields and intrinsic resolver results cannot replace a fulfillment" {
+    for value in ["[].missing", "Promise.withResolvers().resolve(1)", "Promise.withResolvers().reject()",
+                  "resolve(1)", "await Promise.try(resolve)", "await Promise.resolve().then(resolve)"] {
+        let source = "await Tools.lookup(1); let resolve=Promise.withResolvers().resolve; let kit=await Promise.resolve(Promise.withResolvers()).then($value); Tools.lookup(kit.resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let valid = "let box={resolve:()=>n=>2}; let n=await Promise.resolve(1).then(box.resolve()); Tools.lookup(n)"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "Promise groups distinguish known reasons from possible fulfillments" {
+    for expr in ["(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason",
+                 "(await Promise.allSettled([Promise.reject(Promise.withResolvers()).then()]))[0].reason",
+                 "await Promise.any([Promise.reject(0),Promise.withResolvers()])"] {
+        let source = "await Tools.lookup(1); let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    for expr in ["(await Promise.allSettled([Promise.reject({resolve:2})]))[0].reason",
+                 "await Promise.any([Promise.reject(Promise.withResolvers()),{resolve:2}])",
+                 "await Promise.reject(Promise.withResolvers()).catch(() => ({resolve:2}))"] {
+        let (_, call) = start(compile("let {resolve}=$expr; Tools.lookup(resolve)", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+}
+
+test "equivalent literal fields survive iteration, selection and races" {
+    let prefix = "await Tools.lookup(1); let xs=[{resolve:Promise.withResolvers().resolve},{resolve:Promise.withResolvers().resolve}]; "
+    for tail in ["for k in xs { let {resolve}=k; Tools.lookup(resolve) }; 1",
+                 "let {resolve}=await Promise.race(xs); Tools.lookup(resolve)",
+                 "Tools.lookup(xs.find(x=>true).resolve)", "Tools.lookup(xs.filter(x=>true)[0].resolve)",
+                 "Tools.lookup([xs[0]].reduce((x,y)=>x).resolve)"] {
+        assert codec_error(try compile("$prefix$tail", lookup_tools())) == "argument_type"
+    }
+    let different = "let xs=[{resolve:2},{resolve:Promise.withResolvers().resolve}]; let {resolve}=await Promise.race(xs); Tools.lookup(resolve)"
+    let (_, call) = start(compile(different, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "non-callable text and reduction results preserve Promise fulfillment" {
+    for handler in [r#""a".split(",")[0]"#, r#"await Promise.race("a")"#, "[1].reduce(kit.resolve,0)"] {
+        let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); let {resolve}=await Promise.resolve(kit).then($handler); Tools.lookup(resolve)"
+        assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+    }
+}
+
+test "missing array entries are not definite resolver handlers" {
+    for entry in ["fs[i]", "fs.filter(x=>false)[0]"] {
+        let src = "let i=await Tools.lookup(1); let fs=[Promise.withResolvers().resolve]; Tools.lookup(await Promise.resolve(2).then($entry))"
+        let (run, _) = start(compile(src, lookup_tools())?)
+        let saved = run.dump()?
+        let other = restore(compile(src, lookup_tools())?, saved)?
+        assert run.resume(1, .Ok(.Int(1)))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(2) }])
+        if entry == "fs[i]" {
+            assert other.resume(1, .Ok(.Int(0)))? == Event.Failed("argument_type")
+            assert other.call_id() == 1
+        }
+    }
+}
+
+test "nested alternatives, aggregate errors and throws preserve known fields" {
+    let empty = "let xs=[]; for x in xs { await Tools.lookup(x) }; 1"
+    let (_, done) = start(compile(empty, lookup_tools())?)
+    assert done == Event.Done(.Int(1))
+    for tail in ["let batches=[[kit],[kit]]; for xs in batches { for k in xs { let {resolve}=k; await Tools.lookup(resolve) } }; 1",
+                 "let {resolve}=(await Promise.all(await Promise.race([[kit],[kit]])))[0]; Tools.lookup(resolve)",
+                 "let {resolve}=(await Promise.allSettled([Promise.any([Promise.reject(kit)])]))[0].reason.errors[0]; Tools.lookup(resolve)",
+                 "let {resolve}=(await Promise.allSettled([Promise.race([Promise.reject(kit),1])]))[0].reason; Tools.lookup(resolve)",
+                 "try {throw kit} catch(k) {let {resolve}=k; await Tools.lookup(resolve)}; 1",
+                 "try {await Promise.reject(kit)} catch(k) {let {resolve}=k; await Tools.lookup(resolve)}; 1"] {
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $tail"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (run, _) = start(compile("await Tools.lookup(1); let kit={resolve:2}; $tail", lookup_tools())?)
+        assert run.resume(1, .Ok(.Int(2)))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(2) }])
+    }
+    let fault = r#"try {"x".split(1); throw Promise.withResolvers()} catch(k) {return Tools.read(k)}"#
+    let (_, request) = start(compile(fault, files())?)
+    assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+    let dynamic = "let f=()=>{throw {resolve:2}}; try {f(); throw Promise.withResolvers()} catch(k) {return Tools.lookup(k.resolve)}"
+    let (_, call) = start(compile(dynamic, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "only callable Promise.try targets can fulfill" {
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    for expr in ["await Promise.any([Promise.try(1),kit])", "await Promise.any([Promise.try(undefined),kit])",
+                 "await Promise.resolve(kit).then((await Promise.allSettled([Promise.try(1)]))[0].reason)"] {
+        let bad = "${prefix}let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+    }
+    let valid = "let {resolve}=await Promise.any([Promise.try(()=>({resolve:2})),Promise.reject(3)]); Tools.lookup(resolve)"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "absent callback invocations do not introduce arbitrary caught values" {
+    for op in ["[].map(x=>x)", "[].filter(x=>true)", "[].find(x=>true)", "[].reduce((x,y)=>x,0)",
+               "[1].reduce((x,y)=>y)", "1()", "({resolve:1}).resolve()", "[1].map(1)"] {
+        let body = "try { $op; throw kit } catch(k) { let {resolve}=k; return Tools.lookup(resolve) }; 1"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $body"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+    }
+    let valid = "try { [1].map(x=>{throw {resolve:2}}); throw Promise.withResolvers() } catch(k) {return Tools.lookup(k.resolve)}"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+priv fn projection_script(n: u64) -> str {
+    let row = "[${std.text.repeat("{resolve:kit.resolve},", n)}]"
+    "let rows=[$row,$row]; for row in rows { for k in row { let {resolve}=k; await Tools.lookup(resolve) } }; 1"
+}
+
+test "resolver field projections span 66 records" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${projection_script(33)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "data field projections span 66 records" {
+    let _ = compile("let kit={resolve:2}; ${projection_script(33)}", lookup_tools())?
+}
+
+test "resolver field projections span two full collections" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${projection_script(MAX_ITEMS)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "data field projections span two full collections" {
+    let _ = compile("let kit={resolve:2}; ${projection_script(MAX_ITEMS)}", lookup_tools())?
+}
+
+test "rejected awaits cannot add arbitrary normal values to an outer throw" {
+    for statement in ["throw await Promise.reject(kit)", "throw await Promise.reject(kit).then()",
+                      "await Promise.reject(kit); throw {resolve:2}"] {
+        let body = "try {$statement} catch(k) { let {resolve}=k; return Tools.lookup(resolve) }; 1"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $body"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (_, call) = start(compile("let kit={resolve:2}; $body", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let valid = "try {false && await Promise.reject(1); throw {resolve:2}} catch(k) {return Tools.lookup(k.resolve)}"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "only reachable throws contribute values to a catch" {
+    for body in ["let xs=[]; for x in xs {throw x}; throw kit",
+                 "try {throw kit} catch(k) {throw k}; throw {resolve:3}",
+                 "false && await Promise.reject({resolve:3}); throw kit",
+                 "true || await Promise.reject({resolve:3}); throw kit",
+                 "if false {throw {resolve:3}}; throw kit",
+                 "if true {throw kit}; throw {resolve:3}"] {
+        let src = "try {$body} catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $src"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (_, call) = start(compile("let kit={resolve:2}; $src", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let skipped = "let xs=[]; for x in xs {Tools.missing(x)}; 1"
+    assert codec_error(try compile(skipped, [])) == "unknown_tool"
+}
+
+test "nonthrowing intrinsics do not invent TypeErrors in a catch" {
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    let handler = "catch(e) {let {resolve}={resolve:e}; return Tools.read(resolve)}"
+    for expression in ["await Promise.reject(kit.resolve)", "Promise.withResolvers().resolve",
+                        "await Promise.resolve(kit.resolve).then()", "(await Promise.all([kit.resolve]))[0]"] {
+        let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); try {throw $expression} $handler"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    let (_, request) = start(compile("try {throw \"a\".split(1)} $handler", tools)?)
+    assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+}
+
+test "empty reductions throw only the built-in error unless seeded" {
+    let handler = "catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1"
+    for reducer in ["kit.resolve", "x=>x"] {
+        let src = "let kit=Promise.withResolvers(); try {throw [].reduce($reducer)} $handler"
+        assert codec_error(try compile("await Tools.lookup(1); $src", lookup_tools())) == "argument_type"
+    }
+    let (_, call) = start(compile("try {throw [].reduce(x=>x,{resolve:2})} $handler", lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "string names and nonempty settlement records cannot provide tool data" {
+    let tools = lookup_tools()
+    tools.push(Tool { name: "send", input: .Json, output: .Json })
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    for key in [r#""TypeError".name"#, r#""other".name"#, r#""other".trim().name"#] {
+        let src = "${prefix}let {resolve}=await Promise.any([kit,$key]); Tools.lookup(resolve)"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    for input in [r#""a""#, r#""中""#, r#""a".split(",")"#] {
+        let src = "${prefix}let {resolve}={resolve:await Promise.allSettled($input)}; Tools.send(resolve)"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    for valid in [r#"await Promise.allSettled("")"#, r#"[(await Promise.allSettled("a"))[0].value]"#] {
+        let (_, request) = start(compile("Tools.send($valid)", tools)?)
+        assert request is .Waiting
+    }
+    assert result_of(r#"(await Promise.allSettled("中")).length"#)? == Event.Done(.Int(1))
+}
+
+test "throwing length access preserves TypeError recovery" {
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    for access in ["null.length", r#"null["length"]"#, "undefined.length", "Promise.withResolvers().length"] {
+        for expr in ["$access+1", "Tools.lookup($access)"] {
+            let src = "try {return $expr} catch(e) {return Tools.read(e)}"
+            let (run, request) = start(compile(src, tools)?)
+            assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+            assert run.resume(1, .Ok(.Text("ok")))? == Event.Done(.Text("ok"))
+        }
+    }
+    assert result_of("{}.length == undefined")? == Event.Done(.Json("true"))
+}
+
+test "even wide integer literals are definite array misses" {
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    for index in ["64", "3000000000", "18446744073709551615"] {
+        let body = "let {resolve}=await Promise.resolve(kit).then([x=>2][$index]); Tools.lookup(resolve)"
+        assert codec_error(try compile("$prefix$body", lookup_tools())) == "argument_type"
+    }
+    let src = "let i=3000000000; i=0; Tools.lookup(await Promise.resolve(1).then([x=>2][i]))"
+    let (_, call) = start(compile(src, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "catch inputs reflect all possible operand types" {
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    let handler = "catch(e){let {resolve}={resolve:e}; return Tools.read(resolve)}"
+    for op in ["let x:i32=await Promise.race([1,2])", "(await Promise.race([1,2]))<3",
+               r#"(await Promise.race(["a","b"])).trim()"#, "1+(await Promise.race([1,2]))",
+               "let xs=await Promise.race([[kit],[kit]]); for x in xs {}"] {
+        let src = "${prefix}try {$op; throw kit.resolve} $handler"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    let mixed = r#"let x:i32=await Promise.race(["foo",2])"#
+    let (_, call) = start(compile("try {$mixed; throw 1} $handler", tools)?)
+    assert call == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+}
+
+test "definite faults and nonempty loops exclude unreachable recovery data" {
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    let handler = "catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1"
+    for op in ["let x=x", r#"1<"s""#, r#"let x:i32=await Promise.race(["a","b"])"#,
+               "let xs=await Promise.race([[kit],[kit]]); for k in xs {throw k}"] {
+        let src = "${prefix}try {$op; throw {resolve:2}} $handler"
+        assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+    }
+    let looped = "let xs=await Promise.race([[],[Promise.withResolvers()]]); for k in xs {throw k}"
+    for op in ["let x=1", looped] {
+        let (_, call) = start(compile("try {$op; throw {resolve:2}} $handler", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+}
+
+test "settlement lists from a nonempty separator always have a control record" {
+    let tools = files()
+    tools.push(Tool { name: "send", input: .Json, output: .Json })
+    let read = r#"let a=await Tools.read("q"); "#
+    for source in [r#"a.split(",")"#, r#"await Promise.all(a.split(","))"#, r#"a.split(await Promise.race([",","|"]))"#] {
+        let src = "${read}let {resolve}={resolve:await Promise.allSettled($source)}; Tools.send(resolve)"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    let script = r#"let a=await Tools.read("q"); Tools.send(await Promise.allSettled(a.split("")))"#
+    let (run, _) = start(compile(script, tools)?)
+    let other = restore(compile(script, tools)?, run.dump()?)?
+    assert run.resume(1, .Ok(.Text("")))? == Event.Waiting([Call { id: 2, name: "send", arg: .Json("[]") }])
+    assert other.resume(1, .Ok(.Text("x")))? == Event.Failed("argument_type")
+    assert other.call_id() == 1
+}
+
+test "subscripts distinguish alternative keys, missing values and throwing receivers" {
+    for expr in ["(await Promise.race([[kit],null]))[0]", r#"[kit][await Promise.race([0,"missing"])]"#,
+                 r#"[kit,{resolve:3}][await Promise.race([0,"missing"])]"#,
+                 r#"await Promise.resolve(kit).then([][await Promise.race(["a","b"])])"#] {
+        let body = "let {resolve}=$expr; Tools.lookup(resolve)"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $body"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (_, call) = start(compile("let kit={resolve:2}; $body", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let recovery = "try {return (await Promise.race([null,[2]]))[0]} catch(e) {return Tools.read(e)}"
+    let (_, request) = start(compile(recovery, files())?)
+    assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+    assert result_of("let i=0; i=i+1; [1,2][i]")? == Event.Done(.Int(2))
+}
+
+priv fn positional_script(n: u64, index: u64) -> str {
+    let row = "[${std.text.repeat("[kit,{resolve:3}],", n)}]"
+    let body = "let {resolve}=(await Promise.all(xs))[$index]; return Tools.lookup(resolve)"
+    "let rows=[$row,$row]; for row in rows { for xs in row { $body } }; 1"
+}
+
+test "positional resolver projections at the single collection boundary" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${positional_script(32,0)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "positional resolver projections beyond the single collection boundary" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${positional_script(33,0)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "the adjacent data column remains usable in wide projections" {
+    let src = "let kit=Promise.withResolvers(); ${positional_script(33,1)}"
+    let (_, call) = start(compile(src, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(3) }])
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)
@@ -207,7 +585,12 @@ test "a callback can recover from a tool error but cannot dispatch a bad dynamic
     let (run, _) = start(compile("Tools.lookup(1).catch(() => 6).then(x => Tools.lookup(x))", lookup_tools())?)
     assert run.resume(1, .Error)? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(6) }])
     assert run.resume(2, .Ok(.Int(12)))? == Event.Done(.Int(12))
-    let (bad, _) = start(compile("Tools.lookup(1).then(x => Tools.lookup([x][9]))", lookup_tools())?)
+    let known = "Tools.lookup(1).then(x => Tools.lookup([x][9]))"
+    assert codec_error(try compile(known, lookup_tools())) == "argument_type"
+    let dynamic = "Tools.lookup(1).then(x => Tools.lookup([x][x]))"
+    let (valid, _) = start(compile(dynamic, lookup_tools())?)
+    assert valid.resume(1, .Ok(.Int(0)))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(0) }])
+    let (bad, _) = start(compile(dynamic, lookup_tools())?)
     assert bad.resume(1, .Ok(.Int(1)))? == Event.Failed("argument_type")
     assert bad.call_id() == 1 && bad.pending_ids().is_empty()
 }

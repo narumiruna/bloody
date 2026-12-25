@@ -45,7 +45,7 @@ pub fn Session.close(mut s: Session) fails { Fault } {
 }
 
 priv fn Session.identity(s: Session) -> str {
-    digest("${s.id}:${s.turn}:${std.json.encode(s.tools)}")
+    digest("$EXTENDED_COMPILER:${s.id}:${s.turn}:${std.json.encode(s.tools)}")
 }
 
 pub fn Session.save(s: Session) -> str fails { Fault } {
@@ -155,9 +155,9 @@ priv fn Session.transition(mut s: Session, move run: Run, move event: Event) -> 
 pub fn Session.eval(mut s: Session, turn: u64, src: str, limits: Limits = Limits {}) -> Event fails { Fault } {
     let p = s.prepare(turn, src)?
     let run = s.begin(move p, limits)?
+    let event = async_start(mut run)?
     s.source = src.clone()
     s.turn = turn
-    let event = async_turn(mut run, 0, .None)
     s.transition(move run, move event)
 }
 

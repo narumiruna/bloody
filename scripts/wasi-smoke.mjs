@@ -132,6 +132,87 @@ function smoke(workers) {
   const done = value => ({ status: 'done', value });
   const failed = code => ({ status: 'failed', code });
 
+  both([start('let i32Count=1; {count:i32Count}'), done({ count: 1 })]);
+  both([start('let x={v:1}.v\n(x+1)'), done(2)]);
+  both([start('await Tools.lookup(1); Tools.lookup(Promise.withResolvers().promise)'), failed('argument_type')]);
+  for (const expr of [
+    'await Promise.resolve(Promise.withResolvers()).then(await Promise.resolve())',
+    'await Promise.resolve(Promise.withResolvers()).catch(await Promise.resolve(undefined))',
+    '{resolve: Promise.withResolvers().resolve}',
+    '[Promise.withResolvers()][0]',
+    '(await Promise.race([[Promise.withResolvers()],null]))[0]',
+    '[Promise.withResolvers()][await Promise.race([0,"missing"])]',
+    'await Promise.resolve(Promise.withResolvers()).then([].missing)',
+    'await Promise.resolve(Promise.withResolvers()).then(Promise.withResolvers().resolve(1))',
+    '(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason',
+    'await Promise.any([Promise.reject(0),Promise.withResolvers()])',
+    'await Promise.any([Promise.try(1),Promise.withResolvers()])',
+    'await Promise.any([Promise.withResolvers(),"TypeError".name])',
+    'await Promise.resolve(Promise.withResolvers()).then([x=>2][3000000000])',
+    'await Promise.resolve(Promise.withResolvers()).then("a".split(",")[0])',
+    '(await Promise.allSettled([Promise.any([Promise.reject(Promise.withResolvers())])]))[0].reason.errors[0]',
+    'await Promise.race([{resolve:Promise.withResolvers().resolve},{resolve:Promise.withResolvers().resolve}])',
+  ]) {
+    const program = start(`await Tools.lookup(1); let {resolve}=${expr}; Tools.lookup(resolve)`);
+    both([{ ...program, op: 'check' }, failed('argument_type')], [program, failed('argument_type')]);
+  }
+  both([{
+    op: 'start', source: 'await Tools.lookup(1); let {resolve}={resolve:{v:Promise.withResolvers().resolve}}; Tools.send(resolve)',
+    tools: [{ name: 'lookup', input: 'i32', output: 'i32' }, { name: 'send', input: 'json', output: 'json' }],
+  }, failed('argument_type')]);
+  replace(
+    [start('let i=await Tools.lookup(1); let fs=[Promise.withResolvers().resolve]; Tools.lookup(await Promise.resolve(2).then(fs[i]))'), waiting([lookup(1, 1)])],
+    [reply(1, 1), waiting([lookup(2, 2)])],
+    [reply(2, 4), done(4)],
+  );
+  replace(
+    [start('let {resolve}={resolve:2}; Tools.lookup(resolve)'), waiting([lookup(1, 2)])],
+    [reply(1, 4), done(4)],
+  );
+  replace(
+    [{ op: 'start', source: 'let n=(await Tools.list()).length; n=n+1; n', allow: ['list'] },
+      waiting([{ id: 1, name: 'list', arg: null }])],
+    [reply(1, ['a', 'b']), done(3)],
+  );
+
+  const list = Array(63).fill('');
+  both(
+    [{ op: 'start', source: `let a=await Tools.list(); [${'a,'.repeat(16)}]`, allow: ['list'] },
+      waiting([{ id: 1, name: 'list', arg: null }])],
+    [reply(1, list), done(Array(16).fill(list))],
+  );
+  both(
+    [{ op: 'start', source: 'let n=await Tools.get(); [n+1,1+n]', tools: [{ name: 'get', input: 'none', output: 'json' }] },
+      waiting([{ id: 1, name: 'get', arg: null }])],
+    [reply(1, 2), done([3, 3])],
+  );
+
+  both([start('await Tools.lookup(1); let kit=Promise.withResolvers(); try {throw await Promise.reject(kit)} catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1'), failed('argument_type')]);
+  both([start('await Tools.lookup(1); let kit=Promise.withResolvers(); try {false && await Promise.reject({resolve:3}); throw kit} catch(k) {let {resolve}=k; return Tools.lookup(resolve)}'), failed('argument_type')]);
+  both([{
+    op: 'start', source: 'await Tools.lookup(1); Tools.send(await Promise.allSettled("a"))',
+    tools: [{ name: 'lookup', input: 'i32', output: 'i32' }, { name: 'send', input: 'json', output: 'json' }],
+  }, failed('argument_type')]);
+  replace(
+    [{ op: 'start', source: 'Tools.lookup((await Promise.all([Tools.get()]))[0])',
+      tools: [{ name: 'get', input: 'none', output: 'number' }, { name: 'lookup', input: 'i32', output: 'i32' }] },
+    waiting([{ id: 1, name: 'get', arg: null }])],
+    [reply(1, 2), waiting([lookup(2, 2)])],
+    [reply(2, 4), done(4)],
+  );
+  const recoveryTools = [{ name: 'get', input: 'none', output: 'json' }, { name: 'read', input: 'str', output: 'str' }];
+  for (const source of [
+    'let v=await Tools.get(); let r=(await Promise.allSettled([Promise.all(v)]))[0]; Tools.read(r.reason)',
+    'let v=await Tools.get(); try {let x=x; throw 1} catch(e) {return Tools.read(e)}',
+    'await Tools.get(); try {return null.length+1} catch(e) {return Tools.read(e)}',
+  ]) {
+    replace(
+      [{ op: 'start', source, tools: recoveryTools }, waiting([{ id: 1, name: 'get', arg: null }])],
+      [reply(1, 42), waiting([{ id: 2, name: 'read', arg: 'TypeError' }])],
+      [reply(2, 'recovered'), done('recovered')],
+    );
+  }
+
   const scalar = example('lookup');
   const first = { status: 'call', ...lookup(1, 7) };
   replace([start(scalar), first], [reply(1, 20), { status: 'call', ...lookup(2, 21) }], [reply(2, 24), done(44)]);
@@ -179,6 +260,8 @@ function smoke(workers) {
   const session = 7;
   const open = { op: 'open', session, allow };
   const idle = { status: 'idle' };
+  const retry = { op: 'eval', session, turn: 1, source: '1' };
+  both([open, idle], [{ ...retry, limits: { bytes: 8 } }, failed('memory_limit')], [retry, done(1)]);
   const source = 'x = x + await Tools.lookup(x); x';
   const turn = { session, turn: 2 };
   const sessions = both(

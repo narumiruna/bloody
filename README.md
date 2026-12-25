@@ -193,7 +193,7 @@ For a replacement during turn 2, save the idle state **before** starting turn 2.
 
 In Blood, use [`open_session` or `load_session`](pkg/bloody/session.blood), then `s.eval(turn, source)?`, `s.waiting(turn)?.dump()?`, `s.resume(turn, id, reply)?` and `s.save()?`. To continue a suspended turn, load the previous checkpoint and call `s.restore_turn(turn, source, snapshot)?`.
 
-- Only successful turns commit. A preflight or initialization error leaves the turn number unchanged. Once execution starts, failure or cancellation consumes that number but discards changes to bindings. This cannot undo external effects.
+- Only successful turns commit. A preflight or initialization error (`Fault` in Blood) leaves the turn number unchanged. For example, if the byte budget cannot cover the root promise or its frame, retry the same turn with a larger budget. Once execution starts, failure (`Event.Failed`) or cancellation consumes that number but discards changes to bindings. This cannot undo external effects.
 - Persist top-level data, undefined and directly bound functions, including named async functions. Resolve promises before storing their values. Handles, settlement records, escaping local closures and uninitialized declarations cannot be committed (`session_value`). Up to 64 top-level bindings and 16 KiB of saved state are allowed, including source fragments that introduce bindings. A rejected commit keeps the previous bindings.
 - Limits apply per turn. Retained values count toward its managed-byte budget. Restore continues the original counters. The host must enforce an overall deadline, storage and lifetime quotas, recheck authorization and keep a fresh ledger keyed by session, turn and call ID across replacements. Never reuse session IDs or let the script supply checkpoints. Use a new session if the catalog changes.
 
@@ -205,7 +205,7 @@ Run `./host snapshots` for the median of 11 warm-worker trials per mode. Save in
 
 ### What the host must protect
 
-- **Snapshot integrity.** Restore only trusted snapshots from the same runtime build. The checksum in `B1` (synchronous), `P1` (Promise), `J1` (extended), `S1` (idle session), or `T1` (session turn) detects corruption, not forgery. Keep credentials and resource handles out of script data. There is no snapshot migration or replay fallback.
+- **Snapshot integrity.** Restore only trusted snapshots from the same runtime build. The checksum in `B1` (synchronous), `P1` (Promise), `J1` (extended), `S1` (idle session), or `T1` (session turn) detects corruption, not forgery. Keep credentials and resource handles out of script data. There is no snapshot migration or replay fallback. The field-access parser fix changes instruction positions. This build rejects earlier Promise, extended and session checkpoints. If the source still compiles, a mismatched compiler identity returns `snapshot`. Otherwise, restore can report the preflight error first. Finish or cancel those runs on the original worker build.
 - **Call identity.** Store the run ID, pending call IDs, source, signatures, deadline, and snapshot together. Keep the original until the next transition succeeds. Reject stale snapshots and recheck permissions before restore, dispatch, and resume.
 - **External effects.** Keep a call log. If a tool might already have completed, check its outcome before retrying. Bloody does not retry calls or guarantee exactly-once tool execution.
 
@@ -213,7 +213,7 @@ The example host keeps state in memory. It survives worker restarts, not a crash
 
 ## Script reference
 
-Use ASCII identifiers and separate statements with a newline or semicolon. End a synchronous script with a numeric expression.
+Use ASCII identifiers and separate statements with a newline or semicolon. Keep the opening `(` of a call or `[` of a subscript on the same line as its receiver. End a synchronous script with a numeric expression.
 
 | Supported | Rules |
 | --- | --- |
@@ -225,11 +225,11 @@ Use ASCII identifiers and separate statements with a newline or semicolon. End a
 
 ### Data expressions
 
-- Object literals use identifier or JSON string keys. Access fields with `obj.key` or `obj["key"]`. Keys are unique after decoding and retain insertion order. A missing key is `undefined`, distinct from `null`. A key named `map`, `length`, or `then` is data; calling a built-in method requires parentheses.
+- Object literals use identifier or JSON string keys. Access fields with `obj.key` or `obj["key"]`. Keys are unique after decoding and retain insertion order. A missing key is `undefined`, distinct from `null`. Keys such as `map`, `length`, `then`, and `promise` are ordinary object data. On lists and strings, `length` is an `i32` count of entries or UTF-8 bytes. Calling a built-in method requires parentheses.
 - Use `true`, `false`, `!`, `+`, `< <= > >=`, `== !=`, `&&`, and `||` in that precedence order. Logical operators short-circuit and return booleans. Equality does not coerce text to numbers. Containers compare by identity. Only numbers with numbers and strings with strings support ordering. Use `if condition { ... } else { ... }`. Preflight checks tool references even in skipped branches.
 - `filter` and `find` call a synchronous predicate with `(value, index, array)`. Return a boolean. `find` stops at the first match and returns undefined on a miss. `reduce` calls `(accumulator, value, index, array)` in order, starting with the supplied initial value or the first element. Reducing an empty array without an initial value is a type error. These callbacks cannot issue tools or return promises. For asynchronous work use `await Promise.all(items.map(...))` first.
-- JSON integer tokens range from `-9223372036854775808` through `18446744073709551615`. Decimal and exponent forms retain their spelling for output and compare by decimal digits, not rounded floats. They must pass the finite `f64` range check and use an exponent between −10,000 and 10,000. Numeric tokens are at most 1,024 bytes. Addition is still checked `i32` or `u64` arithmetic, not decimal arithmetic.
-- Each structured tool document is limited to 16 KiB, 1,024 expanded values, 32 container levels, 64 entries per container, and 1,024 UTF-8 bytes per decoded key or string. Repeated references count at each occurrence. The snapshot and total managed-byte limits are separate.
+- JSON integer tokens range from `-9223372036854775808` through `18446744073709551615`. Decimal and exponent forms retain their spelling for output and compare by decimal digits, not rounded floats. They must pass the finite `f64` range check and use an exponent between −10,000 and 10,000. Numeric tokens are at most 1,024 bytes. Addition is checked `i32` or `u64` arithmetic. A `json` or `number` reply can appear on either side of `+` if both operands have the same integer type. The worker checks the decoded integer width before passing a reply to an `i32` or `u64` tool. Strings and decimals are not converted.
+- Each structured tool document is limited to 16 KiB, 1,024 expanded values, 32 container levels, 64 entries per container, and 1,024 UTF-8 bytes per decoded key or string. Repeated references count at each occurrence. The 1,024-value limit (`node_limit`) applies to tool arguments and replies, not final results. Final results charge every emitted byte, including repeated lists, against `output`. The snapshot and total managed-byte limits are separate.
 
 ### Functions, errors and text
 
@@ -267,7 +267,7 @@ Bloody adds JavaScript-style Promise methods to its script language. It does not
 | `Promise.race(items)` | Uses the first fulfillment **or** rejection. An empty race stays pending. |
 | `Promise.any(items)` | Uses the first fulfillment. If none succeed, rejects with an `AggregateError` whose `errors` are in input order. |
 
-The four group methods accept arrays, tool lists, or strings (one item per Unicode scalar). Plain values count as fulfilled. With empty input, `all` and `allSettled` produce `[]` and `any` rejects with an empty error list. A losing promise is still usable if the script awaits it later.
+The four group methods accept arrays, tool lists, or strings (one item per Unicode scalar). Plain values count as fulfilled. With empty input, `all` and `allSettled` produce `[]` and `any` rejects with an empty error list. A non-iterable input, including a scalar JSON number, rejects the group promise with `"TypeError"`. A losing promise is still usable if the script awaits it later.
 
 Callbacks use `x => x + 1` or `async x => { return await Tools.lookup(x) }`. Use `return` in block bodies. Use `await` at the top level or inside an `async` callback. Access results with `items[0]`, `items.length`, or `items.map((item, i) => ...)`. There are no custom JavaScript objects, thenables, subclasses, or timers.
 
@@ -277,7 +277,7 @@ Ready callbacks run in first-in, first-out order before a worker pauses. Blood's
 
 The CLI reports `failed` with a `code` and an `at` byte offset (`0` when not applicable).
 
-- `syntax`, `unknown_tool`, or a statically known `argument_type` error: validation failed before dispatch, even inside an unused callback. Arguments whose type depends on a callback result are checked before issuing that call.
+- `syntax`, `unknown_tool`, or a statically known `argument_type` error: validation failed before dispatch, even inside an unused callback. Preflight checks known fields and elements of literal arguments. It distinguishes a missing object field from an operation that throws. For example, `{}.length` is `undefined`, but `null.length` raises a catchable `TypeError`. It rejects resolver handles, including those nested in JSON payloads or read from known `Promise.allSettled` rejection reasons. A field named `resolve` can still hold ordinary JSON data. If a callback result or a computed index determines the argument type, the worker checks the argument before issuing that call.
 - `stale_reply`: the ID does not match a pending call, or the run has ended. A mismatched ID leaves the pending call intact.
 - In Promise mode, `error: true` rejects that tool promise with `"tool_error"`. Use `.catch` or `allSettled` to handle it. A rejection without an observer when the ready queue drains ends the run with `tool_error`, `aggregate_error`, or `unhandled_rejection`.
 - `reply_type`, `cancelled`, `overflow`, a synchronous `tool_error`, or an exhausted run budget: the run has ended. Do not send another reply.
