@@ -22,7 +22,7 @@ priv fn protected(stat: std.sys.Stat, ids: [std.sys.FileId]) -> bool {
     false
 }
 
-priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) -> str
+priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str, mut image: Option<ai.Image>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = args.get("path") ?? return INVALID
     if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.ends_with("/") || path.ends_with("/.") {
@@ -53,10 +53,18 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) 
         if stat.kind != .Dir || protected(stat, ids) { return NOT_REGULAR }
     }
     let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
-    apply_file(name, args, file, ids)?
+    apply_file(name, args, file, ids, mut image)?
 }
 
-priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
+    if data.len() >= 8 && data[..8] == [137, 80, 78, 71, 13, 10, 26, 10] { return .Some(.Png) }
+    if data.len() >= 3 && data[..3] == [255, 216, 255] { return .Some(.Jpeg) }
+    if data.len() >= 12 && data[..4] == b"RIFF" && data[8..12] == b"WEBP" { return .Some(.Webp) }
+    if data.len() >= 6 && (data[..6] == b"GIF87a" || data[..6] == b"GIF89a") { return .Some(.Gif) }
+    .None
+}
+
+priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], mut image: Option<ai.Image>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if name != "write" || std.sys.Fs.exists(file)? {
         let stat = std.sys.Fs.lstat(file)?
         if stat.kind != .File || stat.nlink != 1 || protected(stat, ids) { return NOT_REGULAR }
@@ -70,7 +78,15 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.File
     defer std.sys.Fs.close_quiet(move fd)
     let snapshot = std.sys.Fs.stat_fd(fd)?
     if snapshot.kind != .File || snapshot.nlink != 1 || protected(snapshot, ids) { return NOT_REGULAR }
-    let text = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?.to_str() ?? return "Error: expected UTF-8 text."
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?
+    if image_format(bytes) is .Some(format) {
+        if name != "read" { return "Error: expected UTF-8 text." }
+        // Reserve space for base64 expansion and history in the 8 MiB request.
+        if bytes.len() > 4 * 1024 * 1024 { return "Error: image exceeds 4 MiB." }
+        image = .Some(ai.Image { format, data: std.bytes.Bytes.into_vec(move bytes) })
+        return "Read image."
+    }
+    let text = bytes.to_str() ?? return "Error: expected UTF-8 text or a supported image."
     if name == "read" {
         // Keep a successful read distinct from a tool error in the terminal.
         if text.starts_with("Error:") { return bounded("File contents:\n$text") }

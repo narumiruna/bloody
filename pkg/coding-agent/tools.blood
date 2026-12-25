@@ -26,7 +26,7 @@ pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
     [
         ai.Tool {
             name: "read"
-            description: "Read a UTF-8 project file at path (up to 8 MiB)."
+            description: "Read project text (UTF-8, up to 8 MiB) or an image (PNG, JPEG, WebP, static GIF, up to 4 MiB)."
             parameters: ["path"]
         }
         ai.Tool {
@@ -86,6 +86,13 @@ pub fn execute(call: ai.Call, project: std.os.Fd, config_dir: str, approved: boo
 
 pub fn Approval.execute(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str) -> str
     needs { std.sys.Fs, std.sys.Process } {
+    let image: Option<ai.Image> = .None
+    approval.execute_with_image(call, project, config_dir, mut image)
+}
+
+pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
+    mut image: Option<ai.Image>) -> str needs { std.sys.Fs, std.sys.Process } {
+    image = .None
     let args = arguments(call, approval) ?? return INVALID
     let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
@@ -99,7 +106,7 @@ pub fn Approval.execute(approval: Approval, call: ai.Call, project: std.os.Fd, c
         let command = args.get_view("command") ?? return INVALID
         return bash(command, anchor, 600_000_000_000)
     }
-    try { file_tool(call.name, args, anchor, config_dir)? } catch {
+    try { file_tool(call.name, args, anchor, config_dir, mut image)? } catch {
         std.sys.IoError { kind, .. } => match kind {
             .NotFound => "Error: file or parent directory not found."
             .Denied => "Error: permission denied."

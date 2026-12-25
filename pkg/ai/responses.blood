@@ -58,7 +58,12 @@ priv enum Input {
         status: str
     }
     FunctionCall { call_id: str, name: str, arguments: str }
-    FunctionCallOutput { call_id: str, output: str }
+    FunctionCallOutput {
+        call_id: str
+        // Responses accepts a JSON string or a list of content parts.
+        @std.Json(raw: true)
+        output: str
+    }
 }
 
 @derive(std.Json)
@@ -67,6 +72,20 @@ priv enum ContentPart {
     InputText { text: str }
     InputImage { image_url: str, detail: str }
     OutputText { text: str, annotations: Vec<str> }
+}
+
+priv fn image_part(image: Image, mut image_budget: u64) -> ContentPart fails { Error } {
+    if image.data.is_empty() { fail .InvalidImage }
+    if image.data.len() > image_budget / 4 * 3 { fail .RequestTooLarge }
+    image_budget -= (image.data.len() + 2) / 3 * 4
+    let mime = match image.format {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Webp => "image/webp"
+        .Gif => "image/gif"
+    }
+    let url = "data:$mime;base64,${std.enc.base64_str(image.data, .Standard)}"
+    .InputImage { image_url: move url, detail: "auto" }
 }
 
 priv fn input_message(msg: Message, index: u64, mut image_budget: u64) -> Input fails { Error } {
@@ -84,17 +103,7 @@ priv fn input_message(msg: Message, index: u64, mut image_budget: u64) -> Input 
         content.push(.InputText { text: msg.content.clone() })
     }
     for image in msg.images {
-        if image.data.is_empty() { fail .InvalidImage }
-        if image.data.len() > image_budget / 4 * 3 { fail .RequestTooLarge }
-        image_budget -= (image.data.len() + 2) / 3 * 4
-        let mime = match image.format {
-            .Png => "image/png"
-            .Jpeg => "image/jpeg"
-            .Webp => "image/webp"
-            .Gif => "image/gif"
-        }
-        let url = "data:$mime;base64,${std.enc.base64_str(image.data, .Standard)}"
-        content.push(.InputImage { image_url: move url, detail: "auto" })
+        content.push(image_part(image, mut image_budget)?)
     }
     .Message { role: msg.role, content, id: "", status: "" }
 }
@@ -146,7 +155,12 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
             }
             .Output { call_id, output } => {
                 if !pending.remove(call_id) { fail .InvalidResponse }
-                .FunctionCallOutput { call_id: call_id.clone(), output: output.clone() }
+                .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(output) }
+            }
+            .ImageOutput { call_id, image } => {
+                if !pending.remove(call_id) { fail .InvalidResponse }
+                let parts: Vec<ContentPart> = [image_part(image, mut image_budget)?]
+                .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(parts) }
             }
         }
         body.input.push(move entry)
