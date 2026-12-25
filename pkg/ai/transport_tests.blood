@@ -1,12 +1,13 @@
 namespace ai
 
 test "curl receives secrets and quoted text only on stdin" {
-    let cmd = curl_command()
     let request = Request {
         url: "https://example.invalid/"
         headers: ["Authorization: Bearer KEY", "chatgpt-account-id: ACCOUNT"]
         body: "PROMPT \"x\"\\\nTOKEN"
     }
+    let cmd = curl_command(request.timeout_s)
+    assert cmd.timeout_ns == 125_000_000_000
     assert cmd.args[0] == "-q" && cmd.env is .Some(_)
     assert !cmd.args.contains("--location") && !cmd.args.contains("-L")
     for arg in cmd.args {

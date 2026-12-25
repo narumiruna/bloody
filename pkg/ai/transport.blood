@@ -4,6 +4,7 @@ priv struct Request {
     url: str
     headers: Vec<str>
     body: str
+    timeout_s: u64 = 120
 }
 
 priv service Transport {
@@ -16,19 +17,19 @@ priv layer Curl: Transport needs { std.sys.Process } {
     fn post(request: Request) -> str fails { Error } {
         let input = curl_config(request)
         if input.len() > LIMIT { fail .RequestTooLarge }
-        run_curl(curl_command(), input, LIMIT)?
+        run_curl(curl_command(request.timeout_s), input, LIMIT)?
     }
 }
 
-priv fn curl_command() -> std.sys.Command {
+priv fn curl_command(timeout_s: u64) -> std.sys.Command {
     // -q must be first. Do not inherit proxy, CA bundle or TLS key log settings.
     let cmd = std.sys.argv_command([
         "/usr/bin/curl", "-q", "--silent", "--proto", "=https", "--globoff",
-        "--max-time", "120", "--max-filesize", "$LIMIT",
+        "--connect-timeout", "120", "--max-time", "$timeout_s", "--max-filesize", "$LIMIT",
         "--write-out", "%{http_code}", "--config", "-"
     ])
     cmd.env = .Some([])
-    cmd.timeout_ns = 125_000_000_000
+    cmd.timeout_ns = (timeout_s + 5) * 1_000_000_000
     cmd
 }
 

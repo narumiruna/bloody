@@ -174,7 +174,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
     if !pending.is_empty() { fail .InvalidResponse }
     for tool in tools { body.tools.push(function(tool)) }
     if !tools.is_empty() { body.parallel_tool_calls = .Some(false) }
-    (Request { url, headers, body: std.json.encode(body) }, previous)
+    (Request { url, headers, body: std.json.encode(body), timeout_s: 600 }, previous)
 }
 
 priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> Completion

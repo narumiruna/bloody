@@ -36,6 +36,9 @@ test "shared model routes only by provider with ordered text history and correct
             let calls = Probe.requests()
             assert calls.len() == 1
             let req = calls[0]
+            let cmd = curl_command(req.timeout_s)
+            assert cmd.args.contains("600")
+            assert cmd.timeout_ns == 605_000_000_000
             if codex {
                 assert req.url == "https://chatgpt.com/backend-api/codex/responses"
                 assert req.headers == [
