@@ -29,9 +29,9 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels == ["/model", "/settings", "/login"]
+        assert app.suggestions.labels == ["/model", "/settings", "/login", "/new"]
         on_key(mut app, .Up)
-        assert frame(mut app, 50, 4).contains("→ /login")
+        assert frame(mut app, 50, 4).contains("→ /new")
         on_key(mut app, .Down)
         on_key(mut app, .Down)
         on_key(mut app, .Tab)
@@ -233,7 +233,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     app.editor.apply(.Text("/"))
     complete(mut app)
     let slash = frame(mut app, 40, 12)
-    assert slash.contains("\x1b[7;1H\x1b[38;2;54;57;70m─") && slash.contains("\x1b[8;1H")
+    assert slash.contains("\x1b[6;1H\x1b[38;2;54;57;70m─") && slash.contains("\x1b[7;1H")
 }
 
 test "running preview is literal across pages and cancellation removes only that entry" {

@@ -27,6 +27,27 @@ test "slash commands stay local; cancelled sign-in never exposes credentials or 
     }
 }
 
+test "/new clears the conversation and recall history but keeps the account and model" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "first", false)
+        submit(mut app, "/new", false)
+        assert app.session.busy() && app.transcript.contains("first")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
+        schedule(mut app)
+        assert app.session.history.len() > 1
+        on_key(mut app, .Text("/n"))
+        on_key(mut app, .Enter)
+        assert app.session.history.len() == 1 && !app.session.busy()
+        assert app.transcript.is_empty() && app.job.is_none()
+        assert app.binding.is_some() && app.settings.model == "gpt-5.4"
+        on_key(mut app, .Up)
+        assert app.editor.text.is_empty()
+    }
+}
+
 test "busy commands do not alter model, steers and follow-ups are cancelled on failure" {
     provide { std.sys.MemFs } {
         let app = sample_app()

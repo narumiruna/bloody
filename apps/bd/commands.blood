@@ -10,7 +10,7 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
-    for name in ["/model", "/settings", "/login"] {
+    for name in ["/model", "/settings", "/login", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
 }
@@ -20,14 +20,19 @@ priv fn submit(mut app: App, text: str, follow: bool) {
     app.transcript.follow()
     if text.starts_with("/") {
         if app.session.busy() {
-            line(mut app, "  ! ", "Finish the task or press Ctrl+C before changing settings.")
+            line(mut app, "  ! ", "Finish the task or press Ctrl+C before using slash commands.")
             return
         }
         match text {
+            "/new" => {
+                app.session = agent.Session.new(coding_agent.prompt())
+                app.transcript = tui.Transcript.new()
+                app.sent.clear()
+            }
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /settings")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /settings  /new")
         }
         return
     }
