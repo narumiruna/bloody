@@ -260,6 +260,19 @@ def run(t):
     auth.write_text(json.dumps(records))
     t.start()
     t.expect("openai-codex / ")
+    t.send("interrupt refresh\r")
+    raw, data = t.request()
+    assert "oauth/token" in raw and "dummy-refresh" in data
+    t.send(b"\x03")
+    t.expect("Stopped.")
+    t.send("/settings\r")
+    t.expect("No account connected")
+    t.close()
+    assert "openai-codex" not in json.loads(auth.read_text())
+
+    auth.write_text(json.dumps(records))
+    t.start()
+    t.expect("openai-codex / ")
     t.send("refresh\r")
     raw, data = t.request()
     assert "oauth/token" in raw and "dummy-refresh" in data

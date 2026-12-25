@@ -30,9 +30,17 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
         while !app.quit && !app.working.is_empty() {
             if replies.try_recv() is .Ok(reply) {
                 receive(mut app, move reply)
-                break
+                return
             }
             input(mut app, mut terminal, true)?
+        }
+    }
+    // A cancelled refresh may have retired its token before the worker stopped.
+    if !app.quit && job is .Model { .. } {
+        let saved = saved_identity(app.dir, app.settings.provider) ?? .None
+        if saved != app.binding {
+            app.binding = .None
+            line(mut app, "  ! ", "Use /login to sign in again.")
         }
     }
 }
