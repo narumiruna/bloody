@@ -1,0 +1,30 @@
+namespace agent
+
+pub fn Session.submit(mut s: Session, move text: str, follow_up: bool) -> Submission {
+    if !s.running {
+        message(mut s, .User, move text)
+        s.running = true
+        s.needs_reply = true
+        s.steps = 0
+        return .Start
+    }
+    if follow_up {
+        s.followups.push_back(move text)
+        return .FollowUp
+    }
+    s.steering.push(move text)
+    .Steer
+}
+
+pub fn Session.queued(s: Session) -> u64 { s.steering.len() + s.followups.len() }
+
+/// Stop the task and return the inputs that were never dispatched.
+pub fn Session.stop(mut s: Session) -> Vec<str> {
+    skip_pending(mut s, "Task stopped. Do not retry.")
+    if s.running { message(mut s, .Developer, "The previous task stopped. Wait for a new user request.") }
+    s.running = false
+    s.needs_reply = false
+    let dropped = std.mem.take(mut s.steering)
+    while s.followups.pop_front() is .Some(text) { dropped.push(move text) }
+    dropped
+}

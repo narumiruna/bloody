@@ -1,0 +1,4 @@
+Package {
+    name: "tui"
+    caps: [.Stdio, .Tty, .Scheduler]
+}

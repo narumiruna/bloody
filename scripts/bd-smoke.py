@@ -1,0 +1,237 @@
+"""Linux PTY smoke test: run a built bd with no network, private HOME and scripted curl."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import subprocess
+import tempfile
+import termios
+import time
+from urllib.parse import parse_qs, urlsplit
+
+
+# The script runs at /usr/bin/curl only in the test's mount namespace. A reply
+# arrives when the driver below has inspected the request and advanced the UI.
+CURL = """#!/bin/bash
+set -eu
+/usr/bin/cat > /mock/incoming
+/usr/bin/mv /mock/incoming /mock/request
+until [ -e /mock/reply ]; do /usr/bin/sleep .02; done
+/usr/bin/cat /mock/reply
+/usr/bin/rm /mock/reply
+"""
+UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+class Terminal:
+    def __init__(self, root):
+        self.root = root
+        self.master, self.slave = pty.openpty()
+        termios.tcsetwinsize(self.slave, (24, 110))
+        self.before = termios.tcgetattr(self.slave)
+        self.transcript = b""
+        self.pending = b""
+
+    def start(self, cwd="/mock/project"):
+        self.pending = b""
+        self.proc = subprocess.Popen(
+            [
+                "bwrap", "--unshare-net", "--die-with-parent", "--clearenv",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                "--bind", self.root, "/mock", "--ro-bind", self.root / "curl", "/usr/bin/curl",
+                "--setenv", "HOME", "/mock/home", "--setenv", "PATH", "/mock/home/.local/bin:/usr/bin",
+                "--chdir", cwd, "bd",
+            ],
+            stdin=self.slave, stdout=self.slave, stderr=self.slave,
+        )
+
+    def send(self, keys):
+        os.write(self.master, keys if isinstance(keys, bytes) else keys.encode())
+
+    def expect(self, text):
+        deadline = time.monotonic() + 6
+        while text.encode() not in ANSI.sub(b"", self.pending):
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"missing terminal output: {text}, exit: {self.proc.poll()}")
+            if select.select([self.master], [], [], 0.1)[0]:
+                data = os.read(self.master, 65536)
+                self.pending += data
+                self.transcript += data
+        self.pending = ANSI.sub(b"", self.pending).split(text.encode(), 1)[1]
+
+    def close(self):
+        self.send(b"\x04")
+        assert self.proc.wait(timeout=4) == 0
+        assert termios.tcgetattr(self.slave) == self.before
+
+    def request(self):
+        path = self.root / "request"
+        for _ in range(300):
+            if path.exists():
+                raw = path.read_text()
+                path.unlink()
+                data = next(s for s in raw.splitlines() if s.startswith("data-raw = "))
+                return raw, json.loads(data.split(" = ", 1)[1])
+            time.sleep(0.02)
+        raise AssertionError("missing mock request")
+
+    def respond(self, data, status=200):
+        path = self.root / "outgoing"
+        path.write_text(data + str(status))
+        path.rename(self.root / "reply")
+
+
+def message(text):
+    return {"type": "message", "content": [{"type": "output_text", "text": text}]}
+
+
+def call(name, uid, **args):
+    return {"type": "function_call", "status": "completed", "name": name,
+            "call_id": uid, "arguments": json.dumps(args)}
+
+
+def result(*items):
+    return json.dumps({"status": "completed", "output": items})
+
+
+def run(t):
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/settings\r")
+    t.expect("No account connected")
+    t.send(ESC)
+    t.expect("/login to sign in")
+    t.send("/login\r")
+    t.expect("→ Sign in with an account")
+    t.send(DOWN)
+    t.expect("→ Sign in with an API key")
+    t.send(ENTER)
+    t.expect("API key (hidden)")
+    t.send("sk-dummy-private")
+    t.expect("••••••")
+    t.send(ENTER)
+    t.expect("Key saved")
+    t.send("/settings\r")
+    t.expect("→ Model")
+    t.send(ENTER)
+    t.expect("Select model")
+    t.send(UP + ENTER)
+    t.expect("model  gpt-5.4")
+    t.send("/model\r")
+    t.expect("→ gpt-5.4")
+    t.send(DOWN + ESC)
+    t.expect("openai / gpt-5.4 ")
+    t.close()
+    home = t.root / "home" / ".bd"
+    assert home.stat().st_mode & 0o777 == 0o700
+    for file in ("settings.json", "auth.json"):
+        assert (home / file).stat().st_mode & 0o777 == 0o600
+    assert json.loads((home / "settings.json").read_text()) == {"provider": "openai", "model": "gpt-5.4"}
+    assert not (t.root / "request").exists()
+
+    t.start("/mock/another-project")
+    t.expect("openai / gpt-5.4 ")
+    t.send("你好x\x7f\r")
+    raw, data = t.request()
+    assert "Bearer sk-dummy-private" in raw
+    req = json.loads(data)
+    assert req["model"] == "gpt-5.4" and "sk-dummy-private" not in data
+    assert req["input"][-1]["content"][0]["text"] == "你好"
+    assert {f["name"] for f in req["tools"]} == {"read", "edit", "bash", "write"}
+    t.send("next\x1b\r")
+    t.expect("queued  next")
+    t.send("change\r")
+    t.expect("steer  change")
+    t.respond(result(call("bash", "skip", command="touch skipped")))
+    history = json.loads(t.request()[1])["input"]
+    assert history[-2]["call_id"] == "skip" and "Skipped" in history[-2]["output"]
+    assert history[-1]["content"][0]["text"] == "change"
+    t.respond(result(call("write", "write", path="note.txt", content="before")))
+    t.expect("→ Deny")
+    t.send(DOWN + ENTER)
+    assert "Wrote" in json.loads(t.request()[1])["input"][-1]["output"]
+    t.respond(result(call("edit", "edit", path="note.txt", old_text="before", new_text="after")))
+    t.expect("→ Deny")
+    t.send(DOWN + ENTER)
+    assert "Edited" in json.loads(t.request()[1])["input"][-1]["output"]
+    t.respond(result(call("read", "read", path="note.txt")))
+    assert json.loads(t.request()[1])["input"][-1]["output"] == "after"
+    t.respond(result(call("bash", "test", command="grep after note.txt")))
+    t.expect("Run unsandboxed shell command?")
+    t.send(DOWN + ENTER)
+    assert json.loads(t.request()[1])["input"][-1]["output"] == "Exit status: 0\nafter\n"
+    t.respond(result(call("bash", "deny", command="touch denied")))
+    t.expect("Run unsandboxed shell command?")
+    t.send(ENTER)
+    assert "denied" in json.loads(t.request()[1])["input"][-1]["output"]
+    t.respond(result(message("Tests passed")))
+    t.expect("Tests passed")
+    assert json.loads(t.request()[1])["input"][-1]["content"][0]["text"] == "next"
+    t.respond("{}", 403)
+    t.expect("choose another model")
+    assert not any((t.root / "another-project" / name).exists() for name in ("skipped", "denied"))
+
+    saved = (home / "auth.json").read_bytes()
+    t.send("/login\r\r")
+    t.expect("Paste redirect URL")
+    t.send("http://localhost:1455/auth/callback?code=failed-code&state=wrong\r")
+    t.expect("Invalid redirect URL")
+    assert (home / "auth.json").read_bytes() == saved
+    assert not (t.root / "request").exists()
+    t.send("/login\r\r")
+    t.expect("Paste redirect URL")
+    url = re.findall(rb"https://auth.openai.com/[^\r\n]+", t.transcript)[-1].decode()
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    t.send(f"http://localhost:1455/auth/callback?code=dummy-code&state={state}\r")
+    raw, data = t.request()
+    assert "oauth/token" in raw and "code=dummy-code" in data
+    claims = b'{"https://api.openai.com/auth":{"chatgpt_account_id":"dummy"}}'
+    token = base64.urlsafe_b64encode(claims).decode().rstrip("=")
+    t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
+    t.expect("Signed in with OpenAI")
+    t.send("check\r")
+    raw, data = t.request()
+    assert "ChatGPT-Account-Id: dummy" in raw and "sk-dummy-private" not in raw
+    assert len(json.loads(data)["input"]) == 2
+    t.respond('data: {"type":"response.completed","response":' + result(message("Codex ready")) + '}\n\n')
+    t.expect("Codex ready")
+    t.send("cancel this request\r")
+    t.request()
+    t.send("not now\x1b\r")
+    t.expect("queued  not now")
+    t.send(b"\x03")
+    t.expect("not sent  not now")
+    t.send("/settings\r")
+    t.expect("Settings  ·  openai-codex")
+    t.close()
+    for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code", b"/auth/callback?code"):
+        assert secret not in t.transcript
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "project").mkdir()
+        (root / "another-project").mkdir()
+        bindir = root / "home" / ".local" / "bin"
+        bindir.mkdir(parents=True)
+        subprocess.run(["install", "-m", "755", "./bd", bindir / "bd"], check=True)
+        (root / "curl").write_text(CURL)
+        (root / "curl").chmod(0o700)
+        terminal = Terminal(root)
+        try:
+            run(terminal)
+        finally:
+            if terminal.proc.poll() is None:
+                terminal.proc.kill()
+                terminal.proc.wait()
+            os.close(terminal.master)
+            os.close(terminal.slave)
+    print("bd PTY: login, settings, model, queues, all tools, approvals and terminal restoration passed")

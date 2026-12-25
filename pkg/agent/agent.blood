@@ -1,0 +1,25 @@
+namespace agent
+
+/// Only the owner of the conversation advances the loop. Workers receive a
+/// snapshot of the history or a single call, never the mutable session.
+pub struct Session {
+    pub history: Vec<ai.Item> = []
+    priv pending: std.VecDeque<ai.Call> = std.VecDeque.new()
+    priv steering: Vec<str> = []
+    priv followups: std.VecDeque<str> = std.VecDeque.new()
+    priv running: bool = false
+    priv needs_reply: bool = false
+    priv steps: u64 = 0
+}
+
+pub fn Session.new(instructions: str) -> Session {
+    let s = Session {}
+    message(mut s, .Developer, instructions.clone())
+    s
+}
+
+pub fn Session.busy(s: Session) -> bool { s.running }
+
+priv fn message(mut s: Session, role: ai.Role, move content: str) {
+    s.history.push(.Message(ai.Message { role, content }))
+}

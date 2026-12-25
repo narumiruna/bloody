@@ -1,0 +1,50 @@
+namespace tui
+
+pub linear struct Terminal {
+    priv fd: std.os.Fd
+    priv mode: std.sys.TtyMode
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = []
+    priv keyboard: Keyboard = Keyboard {}
+}
+
+pub fn Terminal.open() -> Terminal needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let fd = std.os.from_raw(0)
+    errdefer { let _ = std.os.into_raw(move fd) }
+    let mode = std.sys.Tty.raw_mode(fd)?
+    errdefer { let _ = try std.sys.Tty.restore(fd, mode) }
+    std.sys.Stdio.write_out("\x1b[?2004h")?
+    Terminal { fd, mode, poll }
+}
+
+pub fn Terminal.close(move t: Terminal) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let Terminal { fd, mode, poll, .. } = move t
+    let restored = try std.sys.Tty.restore(fd, mode)
+    let closed = try std.sys.Poll.close(mut poll)
+    let _ = std.os.into_raw(move fd)
+    let reset = try std.sys.Stdio.write_out("\r\x1b[J\x1b[0m\x1b[?2004l\x1b[?25h")
+    if restored.is_err() || closed.is_err() || reset.is_err() {
+        std.sys.Stdio.eprintln("Terminal cleanup failed. Run reset if needed.")
+    }
+}
+
+pub fn Terminal.size(t: Terminal) -> (u64, u64) needs { std.sys.Tty } {
+    let size = std.sys.Tty.winsize(t.fd) ?? return (80, 24)
+    if size.cols == 0 || size.rows == 0 { return (80, 24) }
+    (size.cols.to_u64(), size.rows.to_u64())
+}
+
+pub fn Terminal.read(mut t: Terminal, busy: bool) -> Vec<Key>
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let timeout: Option<u64> = if busy || t.keyboard.pending_escape() { .Some(40_000_000) } else { .None }
+    if std.sys.Poll.wait(mut t.poll, mut t.events, timeout)? == 0 {
+        if t.keyboard.pending_escape() { return t.keyboard.feed([]) }
+        return []
+    }
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut buf)? == 0 { return [.Eof] }
+    t.keyboard.feed(buf.view_of())
+}

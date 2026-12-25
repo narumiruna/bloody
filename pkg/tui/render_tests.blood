@@ -1,0 +1,52 @@
+namespace tui
+
+test "plain emits raw CRLF and neutralizes ANSI, C1 and bidi controls" {
+    assert plain("line\r\n中\nthird\rlast\t!") == "line\r\n中\r\nthird\r\nlast    !"
+    assert plain("\x1b]52;c;payload\x07\x1b[2J\u{9b}2J\u{7f}\u{202e}abc") ==
+        "␛]52;c;payload�␛[2J�2J��abc"
+    assert plain("👨‍💻 cafe\u{301}") == "👨‍💻 cafe\u{301}"
+}
+
+test "editor draws one status row below the line and returns to the grapheme caret" {
+    let e = Editor { text: "界e\u{301}!" }
+    e.apply(.Left)
+    let rendered = e.render("Signed out · /login", false, 40)
+    assert rendered.starts_with("\r\x1b[J")
+    assert rendered.contains("→ ${RESET}界e\u{301}!\r\n")
+    assert rendered.contains("${MUTED}Signed out · /login")
+    assert rendered.ends_with("\r\x1b[1A\x1b[6G\x1b[?25h")
+}
+
+test "editor scrolls horizontally, never wraps or breaks a wide grapheme" {
+    let e = Editor { text: "long界👩‍💻" }
+    let end = e.render("status", false, 7)
+    assert end.contains("界👩‍💻\r\n")
+    assert end.contains("\x1b[7G")
+    e.apply(.Home)
+    assert e.render("", false, 7).contains("long\r\n")
+    e.apply(.Right)
+    assert e.render("", false, 7).contains("\x1b[4G")
+    e.apply(.End)
+    assert e.render("", false, 6).contains("👩‍💻\r\n")
+    e.apply(.Left)
+    assert e.render("", false, 6).contains("👩‍💻\r\n")
+    for n in 0..5 {
+        let tiny = e.render("界", false, n)
+        assert tiny.split("\r\n").len() == 2
+        assert !tiny.contains("👩‍💻")
+    }
+}
+
+test "editor neutralizes pasted controls and masks credentials without exposing length" {
+    let e = Editor { text: "secret\n\x1b[2J\r\nkey" }
+    let shown = e.render("login\n\x1b[6n", false, 60)
+    assert shown.contains("secret↵␛[2J↵key")
+    assert shown.contains("login↵␛[6n")
+    assert shown.split("\r\n").len() == 2
+    let hidden = e.render("Login", true, 60)
+    assert hidden.contains("••••••") && !hidden.contains("secret") && !hidden.contains("key")
+    e.apply(.Home)
+    assert e.render("Login", true, 60) == hidden
+    let short = Editor { text: "z" }
+    assert short.render("Login", true, 60) == hidden
+}

@@ -21,6 +21,7 @@ jobs:
       - run: blood check
       - run: blood build cli.main
       - run: blood build host.main
+      - run: blood build bd.main
       - run: blood test
         env:
           BLOOD_NO_VERDICT_CACHE: '1'

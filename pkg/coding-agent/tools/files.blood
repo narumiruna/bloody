@@ -1,0 +1,66 @@
+namespace coding_agent
+
+priv const FILE_LIMIT: u64 = 1024 * 1024
+priv const NOT_REGULAR: str = "Error: expected a regular project file without links."
+
+priv fn file_tool(name: str, args: Map<str, str>, root: str, config_dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = args.get("path") ?? return INVALID
+    if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.ends_with("/") || path.ends_with("/.") {
+        return "Error: invalid file path."
+    }
+    if path.split_views("/").contains("..") { return "Error: use a path without '..'." }
+    let full = std.path.normalize(std.path.join(root, path))
+    if !std.path.is_under_in(.Posix, full, root) || full == config_dir || std.path.is_under_in(.Posix, full, config_dir) {
+        return "Error: path outside the project or in the protected bd directory."
+    }
+
+    // On Linux, use the open directory to look up just one component at a time.
+    // A symlink swapped in for an earlier component cannot redirect later operations.
+    let parts = std.path.relative(root, full).split("/")
+    let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move dir)
+    for i in 0..parts.len() - 1 {
+        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[i]}"
+        if name == "write" && !std.sys.Fs.exists(parent)? { std.sys.Fs.create_dir(parent)? }
+        let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
+        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
+        if std.sys.Fs.stat_fd(dir)?.kind != .Dir { return NOT_REGULAR }
+    }
+    let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
+    apply_file(name, args, file)?
+}
+
+priv fn apply_file(name: str, args: Map<str, str>, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if name != "write" || std.sys.Fs.exists(file)? {
+        let stat = std.sys.Fs.lstat(file)?
+        if stat.kind != .File || stat.nlink > 1 { return NOT_REGULAR }
+    }
+    if name == "write" {
+        let content = args.get_view("content") ?? return INVALID
+        std.sys.write_text(file, content)?
+        return "Wrote ${content.len()} bytes."
+    }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.nlink > 1 { return NOT_REGULAR }
+    let text = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?.to_str() ?? return "Error: expected UTF-8 text."
+    if name == "read" {
+        // Keep a successful read distinct from a tool error in the terminal.
+        if text.starts_with("Error:") { return bounded("File contents:\n$text") }
+        return bounded(move text)
+    }
+    edit_file(file, text, args)?
+}
+
+priv fn edit_file(file: str, text: str, args: Map<str, str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = args.get_view("old_text") ?? return INVALID
+    let new = args.get_view("new_text") ?? return INVALID
+    if old.is_empty() { return "Error: old_text must not be empty." }
+    let start = text.find(old) ?? return "Error: old_text not found."
+    // Search from the next byte, not the end of the match: matches can overlap.
+    if text.find_sub_in(start + 1, text.len(), old).is_some() { return "Error: old_text is ambiguous; include more context." }
+    if text.len() - old.len() + new.len() > FILE_LIMIT { return "Error: edit would exceed 1 MiB." }
+    std.sys.write_text(file, "${text[0..start]}$new${text[start + old.len()..text.len()]}")?
+    "Edited one match."
+}

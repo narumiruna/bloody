@@ -1,0 +1,91 @@
+namespace bd
+
+priv enum Job {
+    Model { model: ai.Model, input: Vec<ai.Item> }
+    Tool { call: ai.Call, approved: bool }
+    Login { login: ai.Login, callback: str }
+}
+
+priv enum Reply {
+    Model(ai.Completion)
+    Tool(str)
+    Login(ai.Credential)
+    Error(str)
+}
+
+priv fn explain(e: ai.Error) -> str {
+    match e {
+        .Http { status: 401 } | .Expired | .WrongCredential | .InvalidCredential =>
+            "Authentication failed. Use /login to sign in again."
+        .Http { status: 403 } | .Http { status: 404 } | .UnknownModel =>
+            "Check account access or choose another model with /model."
+        .InvalidCallback => "Invalid redirect URL. Start again with /login."
+        _ => "OpenAI request failed: $e"
+    }
+}
+
+priv fn work(job: Job, root: str, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    match job {
+        .Model { model, input } => {
+            let credential = try { current_credential(dir, model.provider)? } catch {
+                e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")
+            }
+            match try ai.respond(model, credential, input, coding_agent.tools()) {
+                .Ok(reply) => .Model(move reply)
+                .Err(e) => .Error(explain(e))
+            }
+        }
+        .Tool { call, approved } => .Tool(coding_agent.execute(call, root, dir, approved))
+        .Login { login, callback } => match try ai.finish_login(login, callback) {
+            .Ok(credential) => .Login(move credential)
+            .Err(e) => .Error(explain(e))
+        }
+    }
+}
+
+priv fn receive(mut app: App, move reply: Reply) needs { std.sys.Fs } {
+    app.working = ""
+    match move reply {
+        .Error(reason) => stop(mut app, reason)
+        .Login(credential) => signed_in(mut app, credential)
+        .Model(response) => {
+            if !response.text.is_empty() { line(mut app, "  bd  ", response.text) }
+            app.session.reply(move response)
+        }
+        .Tool(output) => {
+            if output.starts_with("Error:") { line(mut app, "  ! ", output) }
+            else { line(mut app, "  ✓ ", "Completed") }
+            app.session.result(move output)
+        }
+    }
+}
+
+priv fn schedule(mut app: App) {
+    if app.job.is_some() || app.screen != .Chat || !app.session.busy() { return }
+    match app.session.next() {
+        .Idle => {}
+        .Limit => stop(mut app, "Stopped at the 64-request limit.")
+        .Model => {
+            let provider = ai.provider(app.settings.provider) ?? {
+                stop(mut app, "Use /login to sign in.")
+                return
+            }
+            let model = provider.model(app.settings.model) ?? {
+                stop(mut app, "Unknown model. Use /model to select another.")
+                return
+            }
+            app.job = .Some(.Model { model, input: app.session.history.clone() })
+        }
+        .Tool(call) => {
+            let preview = coding_agent.preview(call)
+            line(mut app, "  tool  ", preview)
+            if call.name == "read" || preview.starts_with("Error:") {
+                app.job = .Some(.Tool { call, approved: false })
+                return
+            }
+            let title = if call.name == "bash" { "Run unsandboxed shell command?" } else { "Allow file change?" }
+            app.pending = .Some(move call)
+            choose(mut app, .Allow, title, ["Deny", "Allow once"], 0)
+        }
+    }
+}

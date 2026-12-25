@@ -1,0 +1,74 @@
+namespace coding_agent
+
+priv fn call(name: str, args: str) -> ai.Call {
+    ai.Call { call_id: "test", name: name.clone(), arguments: args.clone() }
+}
+
+priv fn run(root: str, name: str, args: str, approved: bool = true) -> str needs { std.sys.Fs, std.sys.Process } {
+    execute(call(name, args), root, "$root/.bd", approved)
+}
+
+test "approval preview shows complete validated arguments and escapes terminal controls" {
+    let cmd = call("bash", r#"{"command":"echo \u0061\n\r\u001b\u007f\u202e"}"#)
+    assert preview(cmd) == r#"bash command="echo a\n\r\u001b\u007f\u202e""#
+    let edit = call("edit", r#"{"path":"a\tb","old_text":"before","new_text":"after\n"}"#)
+    assert preview(edit) == r#"edit path="a\tb" old_text="before" new_text="after\n""#
+    assert preview(call("write", r#"{"path":"p","content":"full text"}"#)) == r#"write path="p" content="full text""#
+}
+
+test "denied and malformed calls never run" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-deny") { root =>
+            std.sys.write_text("$root/f", "original")?
+            assert run(root, "write", r#"{"path":"f","content":"changed"}"#, false).starts_with("Error: ")
+            assert run(root, "edit", r#"{"path":"f","old_text":"original","new_text":"changed"}"#, false).starts_with("Error: ")
+            assert run(root, "bash", r#"{"command":"> f"}"#, false).starts_with("Error: ")
+            for bad in [
+                call("other", r#"{"command":"> f"}"#)
+                call("write", r#"{"path":"f"}"#)
+                call("write", r#"{"path":"f","content":23}"#)
+                call("bash", r#"{"command":"> f","extra":""}"#)
+                call("bash", r#"{"command":"> f","command":"> f"}"#)
+                call("bash", r#"{"command":"> f"} trailing"#)
+            ] {
+                assert preview(bad).starts_with("Error: ")
+                assert execute(bad, root, "$root/.bd", true).starts_with("Error: ")
+            }
+            assert run(root, "bash", r#"{"command":"> f\u0000"}"#).starts_with("Error: ")
+            assert run(root, "write", r#"{"path":"f\u0000","content":""}"#).starts_with("Error: ")
+            assert run(root, "read", r#"{"path":"f"}"#, false) == "original"
+        }?
+    }
+}
+
+test "file tools create parents, preserve UTF-8 and edit exactly one match" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-files") { root =>
+            let path = "$root/src/a/f"
+            std.sys.write_text("$root/other", "untouched")?
+            assert run(root, "read", r#"{"path":"src/a/f"}"#, false).starts_with("Error: ")
+            assert !std.sys.Fs.exists("$root/src")?
+            assert run(root, "write", r#"{"path":"src/a/f","content":"A 🌏 BC\n"}"#).starts_with("Wrote")
+            assert std.sys.Fs.read_text(path)? == "A 🌏 BC\n"
+            assert run(root, "read", r#"{"path":"./src/a/f"}"#, false) == "A 🌏 BC\n"
+            assert run(root, "edit", r#"{"path":"src/a/f","old_text":"🌏","new_text":"世界"}"#).starts_with("Edited")
+            assert std.sys.Fs.read_text(path)? == "A 世界 BC\n"
+            assert run(root, "write", r#"{"path":"src/a/f","content":""}"#).starts_with("Wrote")
+            assert std.sys.Fs.read_text(path)? == ""
+            assert std.sys.Fs.read_text("$root/other")? == "untouched"
+        }?
+    }
+}
+
+test "empty, missing, multiple and overlapping edit matches leave the file intact" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-edit") { root =>
+            std.sys.write_text("$root/f", "x aaa x")?
+            for old in ["", "absent", "x", "aa"] {
+                let args = "{\"path\":\"f\",\"old_text\":\"$old\",\"new_text\":\"new\"}"
+                assert run(root, "edit", args).starts_with("Error: ")
+                assert std.sys.Fs.read_text("$root/f")? == "x aaa x"
+            }
+        }?
+    }
+}

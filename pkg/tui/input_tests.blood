@@ -1,0 +1,46 @@
+namespace tui
+
+test "keyboard keeps partial UTF-8 scalars, groups text and recovers from malformed bytes" {
+    let k = Keyboard.new()
+    let bytes: [u8] = "abc界🌍"
+    assert k.feed(bytes[0..5]) == [Key.Text("abc")]
+    assert k.feed(bytes[5..8]) == [Key.Text("界")]
+    assert k.feed(bytes[8..10]) == [Key.Text("🌍")]
+    let bad: Vec<u8> = [240, 159, 13, 255, 97]
+    assert k.feed(bad) == [Key.Text("�"), .Enter, .Text("�a")]
+}
+
+test "keyboard distinguishes isolated Esc, Alt Enter, CSI and application keys across reads" {
+    let k = Keyboard {}
+    assert k.feed("\x1b").is_empty() && k.pending_escape()
+    assert k.feed("") == [Key.Escape]
+    assert !k.pending_escape() && k.feed("").is_empty()
+    assert k.feed("\x1b").is_empty()
+    assert k.feed("\r\n\x1b[") == [Key.AltEnter]
+    assert !k.pending_escape()
+    assert k.feed("A\x1bOB\x1b[C\x1b[D") == [Key.Up, .Down, .Right, .Left]
+    assert k.feed("\x1bOH\x1b[4~\x1b[3") == [Key.Home, .End]
+    assert k.feed("~\x1b[13;3u\x1b[27;3;13~") == [Key.Delete, .AltEnter, .AltEnter]
+    assert k.feed("\x1b[99~x\x1b\x1b") == [Key.Text("x"), .Escape]
+    assert k.feed("") == [Key.Escape]
+}
+
+test "keyboard maps line editing and control keys, with just one Enter for CRLF" {
+    let k = Keyboard {}
+    let bytes: Vec<u8> = [1, 5, 8, 127, 21, 3, 4, 13]
+    assert k.feed(bytes) == [Key.Home, .End, .Backspace, .Backspace, .Clear, .Interrupt, .Eof, .Enter]
+    assert k.feed("\n\n") == [Key.Enter]
+}
+
+test "bracketed paste stays one literal text event even with fake keys and split delimiters" {
+    let body = "漢字\r\n/login\n\u{3}\u{4}\x1b[B\x1b\r\x1b[201!"
+    let input = "\x1b[200~$body\x1b[201~"
+    let bytes: [u8] = input
+    let k = Keyboard {}
+    for i in 0..bytes.len() - 1 {
+        assert k.feed(bytes[i..i + 1]).is_empty()
+        if i > 0 { assert !k.pending_escape() }
+    }
+    assert k.feed("~\r") == [Key.Text(body.clone()), .Enter]
+    assert k.feed("a\x1b[200~b\n\x1b[201~c") == [Key.Text("a"), .Text("b\n"), .Text("c")]
+}

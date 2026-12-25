@@ -1,0 +1,121 @@
+namespace tui
+
+@derive(Eq)
+pub enum Key {
+    Text(str), Backspace, Delete, Enter, AltEnter, Escape, Up, Down, Left, Right,
+    Home, End, Clear, Interrupt, Eof
+}
+
+priv const PASTE_END: str = "\x1b[201~"
+
+pub struct Keyboard {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv escape: str = ""
+    priv paste: bool = false
+    priv after_cr: bool = false
+}
+
+pub fn Keyboard.new() -> Keyboard { Keyboard {} }
+
+/// Only an isolated Esc needs a timeout. A partial CSI or paste waits for more bytes.
+pub fn Keyboard.pending_escape(k: Keyboard) -> bool { k.escape == "\x1b" }
+
+priv fn sequence(code: str) -> Option<Key> {
+    match code {
+        "\x1b[A" | "\x1bOA" => .Some(.Up)
+        "\x1b[B" | "\x1bOB" => .Some(.Down)
+        "\x1b[C" | "\x1bOC" => .Some(.Right)
+        "\x1b[D" | "\x1bOD" => .Some(.Left)
+        "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~" => .Some(.Home)
+        "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~" => .Some(.End)
+        "\x1b[3~" => .Some(.Delete)
+        "\x1b[13;3u" | "\x1b[27;3;13~" => .Some(.AltEnter)
+        _ => .None
+    }
+}
+
+priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> bool {
+    if k.pending_escape() {
+        if b == '[' || b == 'O' {
+            std.text.push_byte(mut k.escape, b)
+            return true
+        }
+        k.escape = ""
+        if b == 13 || b == 10 {
+            keys.push(.AltEnter)
+            k.after_cr = b == 13
+            return true
+        }
+        keys.push(.Escape)
+        return false
+    }
+    // Consume unsupported sequences through their final byte, not as editable text.
+    if b < 32 || b > 126 {
+        k.escape = ""
+        return false
+    }
+    if k.escape.len() < 32 { std.text.push_byte(mut k.escape, b) }
+    if b >= 64 {
+        if k.escape == "\x1b[200~" { k.paste = true }
+        else if sequence(k.escape) is .Some(key) { keys.push(move key) }
+        k.escape = ""
+    }
+    true
+}
+
+priv fn Keyboard.flush_text(mut k: Keyboard, mut keys: Vec<Key>, partial: bool) {
+    if k.buffer.is_empty() { return }
+    let bytes = k.buffer.view_of()
+    let end = if partial { std.bytes.utf8_safe_prefix_len(bytes, bytes.len()) } else { bytes.len() }
+    if end == 0 { return }
+    keys.push(.Text(std.text.from_utf8_lossy(bytes[0..end])))
+    if end == bytes.len() { k.buffer.clear() }
+    else {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[end..bytes.len()])
+        k.buffer = move rest
+    }
+}
+
+/// Pass an empty slice after the Esc timeout. Paste is one text event, never keystrokes.
+pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    if bytes.is_empty() && k.pending_escape() {
+        k.escape = ""
+        return [.Escape]
+    }
+    for b in bytes {
+        if k.paste {
+            k.buffer.push_byte(b)
+            if b == '~' && std.bytes.ends_with(k.buffer, PASTE_END) {
+                k.buffer.truncate(k.buffer.len() - PASTE_END.len())
+                k.paste = false
+                k.flush_text(mut keys, false)
+            }
+            continue
+        }
+        let skip = k.after_cr && b == 10
+        k.after_cr = false
+        if skip { continue }
+        if !k.escape.is_empty() && k.consume_escape(b, mut keys) { continue }
+        if b >= 32 && b != 127 {
+            k.buffer.push_byte(b)
+            continue
+        }
+        k.flush_text(mut keys, false)
+        k.after_cr = b == 13
+        match b {
+            1 => keys.push(.Home)
+            3 => keys.push(.Interrupt)
+            4 => keys.push(.Eof)
+            5 => keys.push(.End)
+            8 | 127 => keys.push(.Backspace)
+            10 | 13 => keys.push(.Enter)
+            21 => keys.push(.Clear)
+            27 => k.escape = "\x1b"
+            _ => {}
+        }
+    }
+    if !k.paste { k.flush_text(mut keys, true) }
+    keys
+}

@@ -1,0 +1,91 @@
+namespace bd
+
+priv fn submit(mut app: App, text: str, follow: bool) {
+    if text.is_empty() { return }
+    if text.starts_with("/") {
+        if app.session.busy() {
+            line(mut app, "  ! ", "Finish the task or press Ctrl+C before changing settings.")
+            return
+        }
+        match text {
+            "/login" => login_menu(mut app)
+            "/model" => model_menu(mut app)
+            "/settings" => settings_menu(mut app)
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /settings")
+        }
+        return
+    }
+    if app.settings.provider.is_empty() {
+        line(mut app, "  ! ", "Use /login to sign in first.")
+        return
+    }
+    if text.starts_with("http://localhost:1455/") || text.starts_with("sk-") {
+        line(mut app, "  ! ", "Not sent. Enter credentials only in /login.")
+        return
+    }
+    let label = match app.session.submit(text.clone(), follow) {
+        .Start => "  you  "
+        .Steer => "  steer  "
+        .FollowUp => "  queued  "
+    }
+    line(mut app, label, text)
+}
+
+priv fn confirm_tool(mut app: App, approved: bool) {
+    let .Some(call) = app.pending.take() else { return }
+    app.job = .Some(.Tool { call, approved })
+}
+
+priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
+    let screen = app.screen
+    app.screen = .Chat
+    let index = app.menu.index
+    match screen {
+        .Login => begin_login(mut app, index)
+        .Models => {
+            let id = app.menu.labels[index].clone()
+            select_model(mut app, id)
+        }
+        .Settings => {
+            if app.settings.provider.is_empty() || index == 1 { login_menu(mut app) }
+            else { model_menu(mut app) }
+        }
+        .Allow => confirm_tool(mut app, index == 1)
+        _ => {}
+    }
+}
+
+priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } {
+    if key is .Eof {
+        app.quit = true
+        return
+    }
+    if key is .Interrupt {
+        if app.session.busy() || !app.working.is_empty() {
+            stop(mut app, "Stopped. Already completed actions are not undone.")
+        } else if app.screen is .Chat && app.editor.text.is_empty() {
+            app.quit = true
+        }
+        app.login = .None
+        app.screen = .Chat
+        let _ = app.editor.take()
+        return
+    }
+    if !app.working.is_empty() && !app.session.busy() { return }
+    if key is .Escape {
+        if app.screen is .Allow { confirm_tool(mut app, false) }
+        if app.screen is .ApiKey || app.screen is .Callback { let _ = app.editor.take() }
+        app.screen = .Chat
+        app.login = .None
+        return
+    }
+    if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
+        if key is .Enter || key is .AltEnter {
+            let text = app.editor.take().trim()
+            if app.screen is .Chat { submit(mut app, text, key is .AltEnter) }
+            else { submit_secret(mut app, text) }
+        } else { app.editor.apply(key) }
+    } else if key is .Enter {
+        select(mut app)
+    } else { app.menu.apply(key) }
+}

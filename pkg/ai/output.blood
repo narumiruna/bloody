@@ -14,8 +14,16 @@ priv fn part_text(part: std.json.Cursor) -> str fails { Error, std.json.Bad } {
     part.field("text")?.as_str()?
 }
 
-priv fn message_parts(item: std.json.Cursor) -> Vec<str> fails { Error, std.json.Bad } {
-    if item.field("type")?.as_str()? != "message" { return [] }
+priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added: bool) -> Vec<str> fails { Error, std.json.Bad } {
+    let tag = item.field("type")?.as_str()?
+    if tag == "function_call" {
+        call_item(mut stream, index, item, added)?
+        return []
+    }
+    if stream.calls.contains(index) { fail .InvalidResponse }
+    let _ = stream.non_calls.insert(index)
+    if tag == "refusal" { fail .Refused }
+    if tag != "message" || added { return [] }
     if item.str_or("status", "completed")? != "completed" { fail .Incomplete }
     let parts = item.field("content")?
     let text: Vec<str> = []
@@ -23,7 +31,7 @@ priv fn message_parts(item: std.json.Cursor) -> Vec<str> fails { Error, std.json
     text
 }
 
-priv fn final_response(doc: std.json.Cursor, stream: Stream) -> Completion fails { Error, std.json.Bad } {
+priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion fails { Error, std.json.Bad } {
     if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
     let status = doc.field("status")?.as_str()?
     if status == "failed" { fail .ResponseFailed }
@@ -33,8 +41,10 @@ priv fn final_response(doc: std.json.Cursor, stream: Stream) -> Completion fails
     if doc.opt_field("output")? is .Some(output) {
         let items = output
         let index: u64 = 0
+        let call_count: u64 = 0
         while items.next_elem()? is .Some(item) {
-            let parts = message_parts(item)?
+            let parts = output_item(mut stream, index, item, false)?
+            if stream.calls.contains(index) { call_count += 1 }
             for i in 0..parts.len() {
                 let pos = Position { output: index, content: i }
                 if stream.indexed && stream.parts.get_view(pos) is .Some(seen) {
@@ -45,18 +55,20 @@ priv fn final_response(doc: std.json.Cursor, stream: Stream) -> Completion fails
             }
             index += 1
         }
+        if index > 0 && call_count != stream.calls.len() { fail .InvalidResponse }
     }
     // Without indexes, deltas may span several terminal parts.
     if text.is_empty() { text = streamed_text(stream)? }
     else if stream.indexed {
         if matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
-    if text.is_empty() { fail .InvalidResponse }
+    let calls = finished_calls(mut stream)?
+    if text.is_empty() && calls.is_empty() { fail .InvalidResponse }
     let usage: Option<Usage> = match doc.opt_field("usage")? {
         .Some(value) => .Some(value.decode<Usage>()?)
         .None => .None
     }
-    Completion { text, usage }
+    Completion { text, usage, calls }
 }
 
 @derive(Copy, Eq, Hash, Ord)
@@ -66,6 +78,9 @@ priv struct Part { text: str = "", complete: bool = false }
 
 priv struct Stream {
     parts: Map<Position, Part> = Map.new()
+    calls: Map<u64, PendingCall> = Map.new()
+    call_indexes: Map<str, u64> = Map.new()
+    non_calls: Set<u64> = Set.new()
     output: u64 = 0
     content: u64 = 0
     indexed: bool = false
@@ -85,14 +100,30 @@ priv fn finish_part(mut stream: Stream, pos: Position, text: str) fails { Error 
     stream.parts.insert(pos, Part { text: text.clone(), complete: true })
 }
 
-priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
-    if doc.opt_field("output_index")?.is_some() || doc.opt_field("content_index")?.is_some() {
-        stream.indexed = true
-    }
-    let output = doc.u64_or("output_index", stream.output)?
+priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    let index = doc.opt_u64("output_index")?
+    if index.is_some() || doc.opt_field("content_index")?.is_some() { stream.indexed = true }
+    let output = index ?? stream.output
     if output == std.u64.MAX { fail .InvalidResponse }
-    if kind == "response.output_item.done" {
-        let parts = message_parts(doc.field("item")?)?
+    let arguments = kind.starts_with("response.function_call_arguments.")
+    // Without an index a call after text starts a new item, unless this is a
+    // repeated snapshot of a call we already saw.
+    if index.is_none() && (arguments || kind.starts_with("response.output_item.")) {
+        let id = if arguments { doc.opt_str("call_id")? } else { doc.field("item")?.opt_str("call_id")? }
+        if arguments || id.is_some() {
+            if stream.non_calls.contains(output) { output += 1 }
+            if id is .Some(key) { output = stream.call_indexes.lookup(key) ?? output }
+            if output == std.u64.MAX { fail .InvalidResponse }
+        }
+    }
+    if arguments {
+        update_arguments(mut stream, output, doc, kind == "response.function_call_arguments.delta")?
+        return
+    }
+    if kind == "response.output_item.done" || kind == "response.output_item.added" {
+        let added = kind == "response.output_item.added"
+        let parts = output_item(mut stream, output, doc.field("item")?, added)?
+        if added { return }
         for i in 0..parts.len() {
             finish_part(mut stream, Position { output, content: i }, parts[i])?
         }
@@ -102,6 +133,8 @@ priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails {
         stream.text_done = false
         return
     }
+    if stream.calls.contains(output) { fail .InvalidResponse }
+    let _ = stream.non_calls.insert(output)
     // Unindexed streams report parts consecutively. A content snapshot can
     // immediately follow a text snapshot for the same part.
     if stream.text_done && kind != "response.content_part.done" { stream.content += 1 }
@@ -157,13 +190,16 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
     if kind == "error" || kind == "response.failed" || doc.opt_field("error")?.is_some() { fail .ResponseFailed }
     if kind == "response.incomplete" || kind == "response.cancelled" { fail .Incomplete }
     if kind.starts_with("response.refusal.") { fail .Refused }
+    if kind == "response.content_part.added" && doc.field("part")?.field("type")?.as_str()? == "refusal" { fail .Refused }
     if stream.result.is_some() { fail .InvalidResponse }
     if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
-       kind == "response.content_part.done" || kind == "response.output_item.done" {
-        update_text(mut stream, doc, kind)?
+       kind == "response.content_part.done" || kind == "response.output_item.done" || kind == "response.output_item.added" ||
+       kind == "response.function_call_arguments.delta" || kind == "response.function_call_arguments.done" {
+        update_output(mut stream, doc, kind)?
     }
     if kind == "response.completed" || kind == "response.done" {
-        stream.result = .Some(final_response(doc.field("response")?, stream)?)
+        let result = final_response(doc.field("response")?, mut stream)?
+        stream.result = .Some(move result)
     }
 }
 

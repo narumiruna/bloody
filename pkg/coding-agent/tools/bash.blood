@@ -1,0 +1,43 @@
+namespace coding_agent
+
+priv fn bash_error(kind: std.sys.IoKind) -> str {
+    if kind is .TimedOut { "Error: bash timed out." }
+    else { "Error: bash process I/O failed." }
+}
+
+priv fn bash_output(header: str, out: [u8]) -> str {
+    bounded("$header\n${std.text.from_utf8_lossy(out)}")
+}
+
+priv fn bash(command: str, root: str, timeout_ns: u64) -> str needs { std.sys.Process } {
+    if command.is_empty() || command.contains("\u{0}") { return INVALID }
+    let cmd = std.sys.argv_command(["/bin/bash", "-c", "--", command.clone()])
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = timeout_ns
+    let options = std.sys.SpawnOptions.piped() // Own process group; abort kills the group and reaps the child.
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return bash_error(e.kind) }
+    let out = std.bytes.Bytes.new()
+    try {
+        while child.read_stdout_some(mut out)? > 0 {
+            if out.len() > OUTPUT_LIMIT {
+                child.abort()
+                return bash_output("Error: bash exceeded 64 KiB of output.", out)
+            }
+        }
+    } catch {
+        e => {
+            child.abort()
+            return bash_output(bash_error(e.kind), out)
+        }
+    }
+    let status = try { child.wait()? } catch { e => return bash_output(bash_error(e.kind), out) }
+    let header = match status {
+        .Code(0) => "Exit status: 0"
+        .Code(code) => "Error: exit status: $code"
+        .Signal(number) => "Error: killed by signal $number"
+        .Unknown => "Error: unknown exit status"
+    }
+    bash_output(header, out)
+}

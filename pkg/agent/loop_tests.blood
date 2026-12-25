@@ -1,0 +1,92 @@
+namespace agent
+
+priv fn call(id: str) -> ai.Call {
+    ai.Call { call_id: id.clone(), name: "test", arguments: "{}" }
+}
+
+priv fn calls(move items: Vec<ai.Call>) -> ai.Completion {
+    ai.Completion { text: "", calls: items, usage: .None }
+}
+
+priv fn done() -> ai.Completion { ai.Completion { text: "Done", usage: .None } }
+
+test "each tool result reaches the next model turn once, including a failed test" {
+    let s = Session.new("instructions")
+    assert s.next() is .Idle
+    assert s.submit("fix", false) == .Start
+    assert s.next() is .Model
+    s.reply(calls([call("read"), call("edit")]))
+    assert s.next() is .Tool(c) && c.call_id == "read"
+    s.result("source")
+    assert s.next() is .Tool(c) && c.call_id == "edit"
+    s.result("saved")
+    assert s.next() is .Model
+    s.reply(calls([call("check")]))
+    assert s.next() is .Tool(c) && c.call_id == "check"
+    s.result("Error: exit status: 1")
+    assert s.next() is .Model
+    assert s.history[7] is .Output { call_id, output } && call_id == "check" && output.contains("Error:")
+    s.reply(calls([call("fix"), call("retest")]))
+    assert s.next() is .Tool(c) && c.call_id == "fix"
+    s.result("corrected")
+    assert s.next() is .Tool(c) && c.call_id == "retest"
+    s.result("passed")
+    assert s.next() is .Model
+    s.reply(done())
+    assert s.next() is .Idle && !s.busy()
+    assert s.history.len() == 13
+}
+
+test "a steer during a model request supersedes the returned calls before dispatch" {
+    let s = Session.new("instructions")
+    let _ = s.submit("write", false)
+    assert s.next() is .Model
+    assert s.submit("explain", false) == .Steer
+    s.reply(calls([call("write")]))
+    assert s.next() is .Model
+    assert s.history[3] is .Output { call_id, output } && call_id == "write" && output.contains("Skipped")
+    assert s.history[4] is .Message(m) && m.content == "explain"
+}
+
+test "steer during a tool skips later calls, then follow-ups run FIFO" {
+    let s = Session.new("instructions")
+    let _ = s.submit("start", false)
+    assert s.next() is .Model
+    s.reply(calls([call("one"), call("two")]))
+    assert s.next() is .Tool(c) && c.call_id == "one"
+    assert s.submit("first", true) == .FollowUp
+    assert s.submit("second", true) == .FollowUp
+    assert s.submit("change", false) == .Steer
+    s.result("finished")
+    assert s.next() is .Model
+    assert s.history[4] is .Output { call_id, output } && call_id == "one" && output == "finished"
+    assert s.history[5] is .Output { call_id, output } && call_id == "two" && output.contains("Skipped")
+    assert s.history[6] is .Message(m) && m.content == "change"
+    assert s.queued() == 2
+    s.reply(done())
+    assert s.next() is .Model && s.history[8] is .Message(m) && m.content == "first"
+    s.reply(done())
+    assert s.next() is .Model && s.history[10] is .Message(m) && m.content == "second"
+    s.reply(done())
+    assert s.next() is .Idle
+}
+
+test "stop closes pending calls and never starts queued inputs after an error or cancellation" {
+    let s = Session.new("instructions")
+    let _ = s.submit("start", false)
+    assert s.next() is .Model
+    s.reply(calls([call("cancelled")]))
+    let _ = s.submit("later", true)
+    let _ = s.submit("change", false)
+    assert s.stop() == ["change", "later"]
+    assert s.history[3] is .Output { call_id, .. } && call_id == "cancelled"
+    assert s.next() is .Idle && s.queued() == 0
+    assert s.submit("new task", false) == .Start
+    for _ in 0..64 {
+        assert s.next() is .Model
+        s.reply(calls([call("tool")]))
+        assert s.next() is .Tool(_)
+        s.result("output")
+    }
+    assert s.next() is .Limit
+}

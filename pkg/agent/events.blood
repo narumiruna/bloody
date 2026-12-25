@@ -1,0 +1,6 @@
+namespace agent
+
+@derive(Copy, Eq)
+pub enum Submission { Start, Steer, FollowUp }
+
+pub enum Step { Idle, Model, Tool(ai.Call), Limit }

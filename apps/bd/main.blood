@@ -1,0 +1,91 @@
+namespace bd
+
+priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let keys = terminal.read(busy)?
+    if keys.is_empty() { return }
+    for key in keys {
+        let hidden = app.screen is .ApiKey || app.screen is .Callback
+        on_key(mut app, key)
+        if app.quit || app.job.is_some() || (busy && app.working.is_empty()) || (hidden && app.screen is .Chat) { return }
+    }
+    if busy { render(mut app, terminal)? }
+}
+
+priv fn run_job(mut app: App, mut terminal: tui.Terminal, job: Job)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
+            std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    app.working = match job {
+        .Model { .. } => "Thinking"
+        .Tool { call, .. } => "Running ${call.name}"
+        .Login { .. } => "Signing in"
+    }
+    render(mut app, terminal)?
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer std.sync.Channel.release(move replies)
+    let root = app.root.clone()
+    let dir = app.dir.clone()
+    scope {
+        let worker = fork { let _ = replies.try_send(work(job, root, dir)) }
+        defer worker.cancel()
+        while !app.quit && !app.working.is_empty() {
+            if replies.try_recv() is .Ok(reply) {
+                receive(mut app, move reply)
+                break
+            }
+            input(mut app, mut terminal, true)?
+        }
+    }
+}
+
+priv fn run(mut app: App) needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
+    std.sys.Process, std.sys.Clock, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let terminal = tui.Terminal.open()?
+    defer terminal.close()
+    let root = app.root.clone()
+    line(mut app, "bd  ", root)
+    while !app.quit {
+        schedule(mut app)
+        if app.job.take() is .Some(job) {
+            run_job(mut app, mut terminal, job)?
+        } else {
+            render(mut app, terminal)?
+            input(mut app, mut terminal, false)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("bd requires an interactive terminal.")
+            return 1
+        }
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+            std.sys.Stdio.eprintln("Set HOME to use ~/.bd.")
+            return 1
+        }
+        try {
+            let dir = open_dir(home)?
+            let settings = load_settings(dir)?
+            let app = App { root: std.sys.Fs.resolve(".")?, dir, settings }
+            run(mut app)?
+            0
+        } catch {
+            StorageError.UnsafePermissions => {
+                std.sys.Stdio.eprintln("Check ~/.bd permissions: directory 0700, files 0600, no symlinks.")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bd: could not open the project or terminal.")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("Check ~/.bd: $e")
+                1
+            }
+        }
+    }
+}

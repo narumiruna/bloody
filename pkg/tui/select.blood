@@ -1,0 +1,65 @@
+namespace tui
+
+pub struct Menu {
+    pub title: str
+    pub labels: Vec<str>
+    pub index: u64 = 0
+}
+
+pub fn Menu.apply(mut m: Menu, key: Key) {
+    if m.labels.is_empty() { return }
+    let last = m.labels.len() - 1
+    match key {
+        .Up => m.index = if m.index == 0 || m.index > last { last } else { m.index - 1 }
+        .Down => m.index = if m.index >= last { 0 } else { m.index + 1 }
+        _ => {}
+    }
+}
+
+pub fn Menu.render(m: Menu, cols: u64, rows: u64) -> str {
+    let out = "$CLEAR_BELOW\x1b[?25l"
+    if rows == 0 { return out }
+    let cells = room(cols)
+    let below: u64 = 0
+    if rows >= 2 || m.labels.is_empty() {
+        let title = label(m.title, cells)
+        out.push("\x1b[1m$LAVENDER$title$RESET")
+        if m.labels.is_empty() { return out }
+        out.push("\r\n")
+        below += 1
+        if rows >= 5 {
+            out.push("\r\n")
+            below += 1
+        }
+    }
+
+    // Keep the selection in view; sacrifice spacing and hints before the current item.
+    let footer: u64 = if rows >= 3 { 1 } else { 0 }
+    let count = std.num.min(m.labels.len(), rows - below - footer)
+    let selected = std.num.min(m.index, m.labels.len() - 1)
+    let center = if selected > count / 2 { selected - count / 2 } else { 0 }
+    let start = std.num.min(center, m.labels.len() - count)
+    let marker = prefix("→ ", cells)
+    let indent = prefix("  ", cells)
+    let width = cells - std.text.str_width(marker)
+    for i in start..start + count {
+        if i > start {
+            out.push("\r\n")
+            below += 1
+        }
+        let name = label(m.labels[i], width)
+        if i == selected { out.push("$LAVENDER$marker$name$RESET") }
+        else { out.push("$indent$name") }
+    }
+    if footer > 0 {
+        let hints = "↑↓ move   Enter select   Esc cancel"
+        if cells < std.text.str_width(hints) { hints = "↑↓ Enter Esc" }
+        out.push("\r\n$MUTED")
+        out.push(prefix(hints, cells))
+        out.push(RESET)
+        below += 1
+    }
+    out.push("\r")
+    if below > 0 { out.push("\x1b[${below}A") }
+    out
+}

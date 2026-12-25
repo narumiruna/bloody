@@ -1,0 +1,112 @@
+namespace ai
+
+priv const CALL_ITEM: str = r#"{"type":"function_call","status":"completed","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"}"#
+priv const MESSAGE_ITEM: str = r#"{"type":"message","content":[{"type":"output_text","text":"Inspecting"}]}"#
+
+priv fn completed(items: str) -> str { "{\"status\":\"completed\",\"output\":[$items]}" }
+
+priv fn item_done(index: u64, item: str) -> str {
+    sse("{\"type\":\"response.output_item.done\",\"output_index\":$index,\"item\":$item}")
+}
+
+priv fn tool_reply(p: Provider, input: [Item]) -> Completion needs { std.sys.Clock, Transport } fails { Error } {
+    let credential = if p is .OpenAI { key() } else { oauth() }
+    respond_with(p.model("gpt-6.1-sol")?, credential, input, functions())?
+}
+
+test "JSON and Codex accept tool-only or mixed results and keep invalid arguments for dispatch" {
+    for p in providers() {
+        for items in [CALL_ITEM, "$MESSAGE_ITEM,$CALL_ITEM"] {
+            let json = completed(items)
+            let raw = if p is .OpenAI { json.clone() } else { terminal(json) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = tool_reply(p, [])?
+                assert result.calls == [read_call()]
+                if items == CALL_ITEM {
+                    assert result.text.is_empty()
+                    assert (try reply(p)) is .Err(.InvalidResponse)
+                } else {
+                    assert result.text == "Inspecting"
+                    assert reply(p)?.calls.is_empty()
+                }
+            }
+        }
+        for bad in [CALL_ITEM.replace("read", "unknown"), CALL_ITEM.replace("path", "extra")] {
+            let raw = if p is .OpenAI { completed(bad) } else { terminal(completed(bad)) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = tool_reply(p, [])?
+                assert result.calls[0].call_id == "call_1"
+                assert (try validate_call(functions(), result.calls[0])).is_err()
+            }
+        }
+    }
+}
+
+test "JSON and Codex reject duplicate, replayed, malformed and unfinished calls even with text" {
+    let prior: Vec<Item> = [.Call(read_call()), .Output { call_id: "call_1", output: "done" }]
+    for p in providers() {
+        let json = completed(CALL_ITEM)
+        let raw = if p is .OpenAI { json.clone() } else { terminal(json) }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+            assert (try tool_reply(p, prior)) is .Err(.InvalidResponse)
+        }
+        for bad in [
+            "$CALL_ITEM,$CALL_ITEM", CALL_ITEM.replace("call_1", ""), CALL_ITEM.replace("read", ""),
+            CALL_ITEM.replace("completed", "in_progress"), CALL_ITEM.replace("arguments", "missing"),
+            CALL_ITEM.replace("call_id", "missing"), CALL_ITEM.replace("name", "missing"),
+            r#"{"type":"function_call","call_id":"c","name":"read","arguments":{}}"#,
+            r#"{"type":"function_call","call_id":"c","name":"read","arguments":""}"#,
+            "$CALL_ITEM,${MESSAGE_ITEM.replace("output_text", "refusal")}"
+        ] {
+            let doc = completed("$MESSAGE_ITEM,$bad")
+            let body = if p is .OpenAI { doc.clone() } else { terminal(doc) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move body)) } {
+                assert (try tool_reply(p, [])).is_err()
+            }
+        }
+    }
+}
+
+test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
+    let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
+    let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
+    let args = sse(r#"{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":1,"arguments":"{\"path\":\"a\"}"}"#)
+    let item = item_done(1, CALL_ITEM)
+    let message = item_done(0, MESSAGE_ITEM)
+    let full = terminal(completed("$MESSAGE_ITEM,$CALL_ITEM"))
+    let empty = terminal(completed(""))
+    for tail in ["$item$item$empty", "$item$full", full.clone()] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$message$added$delta$args$tail")) } {
+            let result = tool_reply(.OpenAICodex, [])?
+            assert result.calls == [read_call()] && result.text == "Inspecting"
+        }
+    }
+    for tail in [
+        "$added$empty", "$added$delta$args$empty", "$delta$empty", "$args$empty",
+        "$added${delta.replace("fc_1", "fc_2")}$item$empty", "$args${item.replace("path", "x")}$empty",
+        "$item${item.replace("read", "write")}$empty", "$item${full.replace("call_1", "c_2")}",
+        "$item${full.replace("path", "x")}", "$item${terminal(completed(MESSAGE_ITEM))}",
+        "$item${item_done(1, MESSAGE_ITEM)}$empty", "$item${item_done(2, CALL_ITEM)}$empty",
+        "$item${sse(r#"{"type":"response.refusal.delta"}"#)}$empty", "$item${sse(r#"{"type":"response.failed"}"#)}",
+        "$item${sse(r#"{"type":"response.incomplete"}"#)}", "$item$empty${sse(r#"{"type":"error"}"#)}", item.clone()
+    ] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$message$tail")) } {
+            assert (try tool_reply(.OpenAICodex, [])).is_err()
+        }
+    }
+}
+
+test "Codex returns completed call items in output order without needing terminal copies" {
+    let second = CALL_ITEM.replace("call_1", "call_2").replace("fc_1", "fc_2")
+    let raw = "${item_done(1, second)}${item_done(0, CALL_ITEM)}${terminal(completed(""))}"
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+        let result = tool_reply(.OpenAICodex, [])?
+        assert result.text.is_empty() && result.calls.len() == 2
+        assert result.calls[0] == read_call() && result.calls[1].call_id == "call_2"
+    }
+    let unindexed = sse("{\"type\":\"response.output_item.done\",\"item\":$CALL_ITEM}")
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$DELTAS$unindexed$unindexed${terminal(completed(""))}")) } {
+        let mixed = tool_reply(.OpenAICodex, [])?
+        assert mixed.text == "你好🌏!" && mixed.calls == [read_call()]
+    }
+}

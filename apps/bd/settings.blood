@@ -1,0 +1,193 @@
+namespace bd
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Settings {
+    provider: str = ""
+    model: str = ""
+}
+
+@derive(Copy, Show)
+priv enum StorageError {
+    UnsafePermissions
+    InvalidSettings
+    InvalidAuth
+    LoginRequired
+    StorageUnavailable
+}
+
+priv const STORAGE_LIMIT: u64 = 1024 * 1024
+
+priv fn check_dir(st: std.sys.Stat) fails { StorageError } {
+    if st.kind != .Dir || (st.mode & 0o7777) != 0o700 { fail .UnsafePermissions }
+}
+
+priv fn open_dir(home: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    if !std.path.is_abs(home) { fail .StorageUnavailable }
+    let root = std.sys.Fs.resolve(home) ?? fail .StorageUnavailable
+    let dir = std.path.join(root, ".bd")
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists {
+        fail .StorageUnavailable
+    }
+    check_dir(std.sys.Fs.lstat(dir) ?? fail .StorageUnavailable)?
+    dir
+}
+
+// Lock the directory, not an inode that an atomic rename will replace. On Linux
+// /proc/self/fd keeps all child lookups relative to this same checked directory.
+priv fn lock_dir(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    errdefer std.sys.Fs.close_quiet(move fd)
+    check_dir(std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable)?
+    std.sys.Fs.lock(fd, mode) ?? fail .StorageUnavailable
+    move fd
+}
+
+priv fn locked_dir(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+
+priv fn read_private(path: str) -> Option<str> needs { std.sys.Fs } fails { StorageError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => fail .UnsafePermissions
+        std.sys.IoError { kind: .Denied, .. } => fail .UnsafePermissions
+        _ => fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    if st.kind != .File || st.nlink != 1 || (st.mode & 0o7777) != 0o600 { fail .UnsafePermissions }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, STORAGE_LIMIT) ?? fail .StorageUnavailable
+    .Some(bytes.to_str() ?? fail .StorageUnavailable)
+}
+
+priv fn stage_private(path: str, json: str) -> std.sys.AtomicFile needs { std.sys.Fs } fails { StorageError } {
+    if json.len() > STORAGE_LIMIT { fail .StorageUnavailable }
+    let file = std.sys.AtomicFile.create(path, 0o600) ?? fail .StorageUnavailable
+    errdefer std.sys.AtomicFile.abort(move file)
+    let st = std.sys.Fs.stat_os(file.temp_path()) ?? fail .StorageUnavailable
+    if (st.mode & 0o7777) != 0o600 { fail .UnsafePermissions }
+    file.write_all(json) ?? fail .StorageUnavailable
+    move file
+}
+
+priv fn write_private(path: str, json: str) needs { std.sys.Fs } fails { StorageError } {
+    let file = stage_private(path, json)?
+    std.sys.AtomicFile.commit_durable(move file, .Stable) ?? fail .StorageUnavailable
+}
+
+// Catalogs change. A stale model ID must not prevent the user from selecting another.
+priv fn settings_provider(settings: Settings) -> ai.Provider fails { StorageError } {
+    if settings.model.trim().is_empty() { fail .InvalidSettings }
+    ai.provider(settings.provider) ?? fail .InvalidSettings
+}
+
+priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
+    let .Some(json) = read_private("$root/settings.json")? else { return Settings {} }
+    let settings = std.json.decode<Settings>(json) ?? fail .InvalidSettings
+    let _ = settings_provider(settings)?
+    settings
+}
+
+priv fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .Shared)?
+    defer std.sys.Fs.close_quiet(move lock)
+    read_settings(locked_dir(lock))?
+}
+
+priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { StorageError } {
+    let _ = settings_provider(settings)?
+    let lock = lock_dir(dir, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = locked_dir(lock)
+    let old = read_settings(root)?
+    if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
+    write_private("$root/settings.json", std.json.encode(settings))?
+}
+
+priv fn check_credential(provider: ai.Provider, credential: ai.Credential) fails { StorageError } {
+    let method: ai.Auth = match credential {
+        .ApiKey { .. } => .ApiKey
+        .OAuth { .. } => .OAuth
+    }
+    if method != provider.auth() { fail .InvalidAuth }
+    let _ = ai.encode_credential(credential) ?? fail .InvalidAuth
+}
+
+priv fn read_auth(root: str) -> Map<str, ai.Credential> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(json) = read_private("$root/auth.json")? else { return Map.new() }
+    let auth: Map<str, ai.Credential> = Map.new()
+    let cursor = std.json.Cursor.new(json)
+    while (cursor.next_field() ?? fail .InvalidAuth) is .Some(field) {
+        let id = field.key_str() ?? fail .InvalidAuth
+        if auth.contains(id) { fail .InvalidAuth }
+        let provider = ai.provider(id) ?? fail .InvalidAuth
+        let credential = field.value.decode<ai.Credential>() ?? fail .InvalidAuth
+        check_credential(provider, credential)?
+        auth.insert(move id, move credential)
+    }
+    if !cursor.at_end() { fail .InvalidAuth }
+    auth
+}
+
+priv fn restore_settings(path: str, old: Settings) needs { std.sys.Fs } fails { StorageError } {
+    if old.provider.is_empty() { std.sys.Fs.remove(path) ?? fail .StorageUnavailable }
+    else { write_private(path, std.json.encode(old))? }
+}
+
+priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) needs { std.sys.Fs } fails { StorageError } {
+    check_credential(settings_provider(settings)?, credential)?
+    let lock = lock_dir(dir, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = locked_dir(lock)
+    let old = read_settings(root)?
+    let auth = read_auth(root)?
+    auth.insert(settings.provider.clone(), credential.clone())
+    // Stage both before publishing credentials. If the final rename fails, restore
+    // the selection; a directory sync failure is already past that rename.
+    let file = stage_private("$root/auth.json", std.json.encode(auth))?
+    let path = "$root/settings.json"
+    if old != settings {
+        let selection = stage_private(path, std.json.encode(settings)) ?? {
+            std.sys.AtomicFile.abort(move file)
+            fail .StorageUnavailable
+        }
+        if (try std.sys.AtomicFile.commit_durable_staged(move selection, .Stable)) is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            if e is .SyncDir { .. } { restore_settings(path, old)? }
+            fail .StorageUnavailable
+        }
+    }
+    if (try std.sys.AtomicFile.commit_durable_staged(move file, .Stable)) is .Err(e) {
+        if old != settings && !(e is .SyncDir { .. }) { restore_settings(path, old)? }
+        fail .StorageUnavailable
+    }
+}
+
+priv fn current_credential_with(dir: str, provider: ai.Provider, refresh: ai.Credential -> Result<ai.Credential, ai.Error>)
+    -> ai.Credential needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let lock = lock_dir(dir, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = locked_dir(lock)
+    let auth = read_auth(root)?
+    let old = auth.remove(provider.id()) ?? fail .LoginRequired
+    if !old.expired() { return old }
+
+    // Retire the expired record before spending its single-use refresh token.
+    // A crash or failed rotation write must never replay it on the next request.
+    let path = "$root/auth.json"
+    write_private(path, std.json.encode(auth))?
+    let .Ok(updated) = refresh(old) else {
+        auth.insert(provider.id(), move old)
+        write_private(path, std.json.encode(auth))?
+        fail .LoginRequired
+    }
+    check_credential(provider, updated)?
+    if updated.expired() { fail .LoginRequired }
+    auth.insert(provider.id(), updated.clone())
+    write_private(path, std.json.encode(auth)) ?? fail .LoginRequired
+    updated
+}
+
+priv fn current_credential(dir: str, provider: ai.Provider) -> ai.Credential
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StorageError } {
+    current_credential_with(dir, provider) { old => try ai.refresh(old) }?
+}

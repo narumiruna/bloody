@@ -4,6 +4,8 @@ Bloody is an experimental interpreter for a small subset of [Blood](https://gith
 
 Bloody checks the whole script before it requests a tool. Your application, the *host*, decides which tools to allow and runs them. Bloody is **not a production sandbox**.
 
+This workspace also contains [bd](#bd-terminal-coding-agent), a separate terminal coding agent.
+
 ## Quick start
 
 On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. Run these commands from the repository root:
@@ -301,6 +303,56 @@ Managed bytes measure work, not process memory. Synchronous slots, values, and l
 
 The [example host](pkg/host/worker.blood) enforces one five-second deadline across tool waits and worker restarts. Each worker gets two CPU seconds, 256 MiB of address space, 32 file descriptors, and no core dumps. These limits do not isolate tenants.
 
+## bd terminal coding agent
+
+`bd` works in the directory where you start it. It is a separate application, not a mode of the Bloody interpreter. On Linux, use the Blood and Clang versions in [Quick start](#quick-start), Bash, `/proc`, and HTTPS curl 8.4 or later at `/usr/bin/curl`.
+
+From the repository root:
+
+```sh
+blood build bd.main
+./bd
+```
+
+To run `bd` from another repository, first check that `command -v bd` does not name another program. Install the binary in a directory on your `PATH`:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 ./bd "$HOME/.local/bin/bd"
+export PATH="$HOME/.local/bin:$PATH"
+bd
+```
+
+### First session
+
+1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
+   - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server.
+   - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
+2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method and model and opens the same model picker.
+3. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
+
+| Key | Behavior |
+| --- | --- |
+| Enter | Send a new task. While busy, steer the current task: let the current operation finish, skip pending calls, and send the correction before another tool runs. |
+| Alt+Enter | While busy, queue a follow-up. Follow-ups start in order after the previous task finishes. |
+| Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
+| Ctrl+D | Exit. |
+
+The three commands are local. Use them while idle. Signing in starts a fresh conversation. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
+
+### What bd can access
+
+**Review each approval carefully. Bash is not sandboxed.** A command can read credentials, access the network, or change files outside the starting directory with your permissions. Model requests include conversation history and tool results. The agent does not install or restart itself. Review the diff before rebuilding.
+
+- `read` reads regular UTF-8 files inside the starting directory without asking. `write` creates or replaces a file, including missing parent directories. `edit` requires exactly one match. File tools reject links, `..`, and the bd configuration directory. Reads and edits are limited to 1 MiB.
+- Each `write`, `edit`, and `bash` request shows its arguments and requires **Allow once**. Enter on **Deny** or Esc rejects it. Bash has no interactive input and a 120-second timeout. Tool results are limited to 64 KiB. Excessive shell output stops the command.
+
+`~/.bd/settings.json` remembers the provider and model. `~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and both files at `0600`. If a login expires and cannot be refreshed, use `/login` again. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
+
+### Offline terminal check
+
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises both sign-in methods, model selection, the queue, all four tools, and terminal restoration. It does not verify live OpenAI access.
+
 ## Generate text from a Blood application
 
 [`pkg/ai`](pkg/ai) is a separate Blood library. It does not add commands to the CLI or give Bloody scripts access to a model. On Linux, install curl 8.4 or later with HTTPS support at `/usr/bin/curl`. A workspace application can use this manifest:
@@ -343,6 +395,18 @@ pub fn ask_codex(credential: ai.Credential, prompt: str) -> ai.Completion
 Both examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. It uses server-sent events internally. Requests have a 120-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
 
 **Protect credentials in your application.** Keep a separate record per provider. `ai.encode_credential` and `ai.decode_credential` handle one plaintext JSON record, not a file. OAuth `expires` is Unix time in milliseconds. When `credential.expired()` is true, call `ai.refresh(credential)?` and securely replace the old record with the returned one before the next request. Keep credentials, login state and callback URLs out of logs, scripts, worker messages and snapshots.
+
+### Function calls
+
+Use `ai.respond(model, credential, input, tools)` for one Responses request with tools. Each [`ai.Tool`](pkg/ai/tools.blood) has a name, description, and list of required string parameter names. The first version supports flat objects only. For example:
+
+```blood
+let tools = [ai.Tool { name: "read", description: "Read a project file", parameters: ["path"] }]
+let input: Vec<ai.Item> = [.Message(ai.Message { role: .User, content: "Read README.md" })]
+let reply = ai.respond(model, credential, input, tools)?
+```
+
+A reply can contain text, calls, or both. Keep assistant text in the history and append each `.Call` with one matching `.Output { call_id, output }`. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](pkg/agent/loop.blood) and [the coding tools](pkg/coding-agent/tools.blood).
 
 ## Run the CLI on WASI
 

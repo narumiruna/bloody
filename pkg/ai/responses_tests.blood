@@ -52,6 +52,8 @@ test "shared model routes only by provider with ordered text history and correct
             assert json.field("stream")?.as_bool()? == codex
             assert json.get_field("instructions")?.is_some() == codex
             assert !json.field("store")?.as_bool()?
+            assert json.get_field("tools")?.is_none() && json.get_field("parallel_tool_calls")?.is_none()
+            assert result.calls.is_empty()
             let input = json.field("input")?
             let roles = ["developer", "user", "assistant", "user"]
             let history = conversation()
