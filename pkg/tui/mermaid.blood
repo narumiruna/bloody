@@ -1,7 +1,5 @@
 namespace tui
 
-// Render each declared path independently, so branches and cycles need no
-// recursive graph traversal. Resolve references after reading all labels.
 priv struct FlowStep { id: str, edge: str }
 
 priv fn flow_node(raw: str, mut labels: Map<str, str>) -> Option<str> {
@@ -18,7 +16,8 @@ priv fn flow_node(raw: str, mut labels: Map<str, str>) -> Option<str> {
     if shape.len() < 3 { return .None }
     if !shape.ends_with("]") && !shape.ends_with(")") && !shape.ends_with("}") { return .None }
     let body = shape[1..shape.len() - 1].trim()
-    let label = if shape.starts_with("[") && shape.ends_with("]") { "[ $body ]" }
+    let label = if shape.starts_with("([") && shape.ends_with("])") && body.len() >= 2 { "( ${body[1..body.len()-1]} )" }
+        else if shape.starts_with("[") && shape.ends_with("]") { "[ $body ]" }
         else if shape.starts_with("(") && shape.ends_with(")") { "( $body )" }
         else if shape.starts_with("{") && shape.ends_with("}") { "◇ $body ◇" }
         else { return .None }
@@ -27,7 +26,20 @@ priv fn flow_node(raw: str, mut labels: Map<str, str>) -> Option<str> {
 }
 
 priv fn mermaid(source: str) -> Option<str> {
-    let direction = ""
+    if source.len() > 65536 { return .None }
+    let lines: Vec<str> = []
+    for part in source.split("\r\n") {
+        let line = part.trim()
+        if !line.is_empty() && !line.starts_with("%%") { lines.push(move line) }
+    }
+    if lines.is_empty() { return .None }
+    let header = lines[0]
+    if header == "sequenceDiagram" { return sequence_chart(lines) }
+    if header == "erDiagram" { return entity_chart(lines) }
+    if header == "gantt" { return gantt_chart(lines) }
+    if header == "pie" || header.starts_with("pie title ") { return pie_chart(lines) }
+    let state = header == "stateDiagram-v2" || header == "stateDiagram"
+    let direction = if state { "TD" } else { "" }
     let paths: Vec<Vec<FlowStep>> = []
     let labels: Map<str, str> = Map.new()
     for part in source.replace(";", "\r\n").split("\r\n") {
@@ -40,6 +52,21 @@ priv fn mermaid(source: str) -> Option<str> {
             if direction != "LR" && direction != "RL" && direction != "TD" && direction != "TB" && direction != "BT" { return .None }
             continue
         }
+        if state {
+            if line == header { continue }
+            let arrow = std.text.split_once(line, "-->") ?? return .None
+            let from = arrow.before.trim()
+            let to = arrow.after.trim()
+            let edge = ""
+            let at = to.find(":") ?? to.len()
+            if at < to.len() {
+                edge = "|${to[at+1..to.len()].trim()}|"
+                to = to[0..at].trim()
+            }
+            if from == "[*]" { from = "__start(●)" }
+            if to == "[*]" { to = "__end(◎)" }
+            line = "$from -->$edge $to"
+        } else if line.starts_with("style ") { continue }
         let path: Vec<FlowStep> = []
         for token in line.split("-->") {
             let node = token.trim()
@@ -55,6 +82,9 @@ priv fn mermaid(source: str) -> Option<str> {
         paths.push(move path)
     }
     if paths.is_empty() { return .None }
+    if paths.len() > 1 && direction != "RL" && direction != "BT" {
+        return flow_tree(paths, labels, direction == "LR")
+    }
     let reverse = direction == "RL" || direction == "BT"
     let vertical = direction != "LR" && direction != "RL"
     let out = ""
@@ -81,4 +111,83 @@ priv fn mermaid(source: str) -> Option<str> {
         }
     }
     .Some(move out)
+}
+
+// Walk roots first, then any remaining cycles. A return arrow references an
+// already drawn node instead of expanding its whole subtree again.
+priv struct FlowGraph {
+    nodes: Map<str, u64> = Map.new()
+    children: Vec<Vec<FlowStep>> = []
+    targets: Set<str> = Set.new()
+    seen: Set<str> = Set.new()
+    out: str = ""
+}
+
+priv fn FlowGraph.draw(mut g: FlowGraph, id: str, labels: Map<str, str>, indent: str, horizontal: bool) -> bool {
+    if indent.len() > 512 || g.out.len() > 65536 { return false }
+    let fresh = g.seen.insert(id.clone())
+    if !fresh { g.out.push("↩ ") }
+    let start = g.out.len()
+    if labels.get_view(id) is .Some(label) { g.out.push(label) }
+    else { g.out.push("[ $id ]") }
+    if !fresh { return true }
+    let index = g.nodes.get(id) ?? return false
+    let count = g.children[index].len()
+    for j in 0..count {
+        let child = g.children[index][j].id.clone()
+        let edge = g.children[index][j].edge.clone()
+        let last = j + 1 == count
+        let next = indent.clone()
+        let branch = g.out.len()
+        if horizontal && count == 1 { g.out.push(" ──") }
+        else {
+            g.out.push("\r\n$indent")
+            if !horizontal && count == 1 { g.out.push("  ↓") }
+            else {
+                g.out.push(if last { "└──" } else { "├──" })
+                next.push(if last { "   " } else { "│  " })
+            }
+        }
+        if !edge.is_empty() { g.out.push(" $edge") }
+        if !horizontal && count == 1 { g.out.push("\r\n$indent") }
+        else { g.out.push(if edge.is_empty() { "▶ " } else { " ──▶ " }) }
+        if horizontal {
+            let at = if count == 1 { start } else { branch + 2 + indent.len() }
+            let prefix = std.text.str_width(g.out[at..g.out.len()])
+            next = indent.clone()
+            if !last { next.push("│") }
+            next.push(std.text.repeat(" ", if last { prefix } else { prefix - 1 }))
+        }
+        if !g.draw(child, labels, next, horizontal) { return false }
+    }
+    true
+}
+
+priv fn flow_tree(paths: Vec<Vec<FlowStep>>, labels: Map<str, str>, horizontal: bool) -> Option<str> {
+    let g = FlowGraph {}
+    let order: Vec<str> = []
+    for path in paths {
+        for j in 0..path.len() {
+            let step = path[j]
+            if !g.nodes.contains(step.id) {
+                if order.len() >= 128 { return .None }
+                g.nodes.insert(step.id.clone(), order.len())
+                order.push(step.id.clone())
+                g.children.push([])
+            }
+            if j > 0 {
+                let parent = g.nodes.get(path[j-1].id) ?? return .None
+                g.children[parent].push(FlowStep { id: step.id.clone(), edge: step.edge.clone() })
+                let _ = g.targets.insert(step.id.clone())
+            }
+        }
+    }
+    for cycle in [false, true] {
+        for id in order {
+            if g.seen.contains(id) || !cycle && g.targets.contains(id) { continue }
+            if !g.out.is_empty() { g.out.push("\r\n") }
+            if !g.draw(id, labels, "", horizontal) || g.out.len() > 65536 { return .None }
+        }
+    }
+    .Some(move g.out)
 }

@@ -1,0 +1,179 @@
+namespace tui
+
+priv struct Message { sender: u64, receiver: u64, dashed: bool, text: str }
+
+priv fn participant(mut names: Map<str, u64>, name: str) -> u64 {
+    if names.lookup(name) is .Some(index) { return index }
+    let index = names.len()
+    names.insert(name.clone(), index)
+    index
+}
+
+priv fn sequence_chart(lines: Vec<str>) -> Option<str> {
+    let names: Map<str, u64> = Map.new()
+    let messages: Vec<Message> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with("actor ") || line.starts_with("participant ") {
+            let space = line.find(" ") ?? return .None
+            let name = line[space+1..line.len()].trim()
+            if name.contains(" ") { return .None }
+            let _ = participant(mut names, name)
+            continue
+        }
+        let parts = std.text.split_once(line, ":") ?? return .None
+        let dashed = parts.before.contains("-->>")
+        let arrow = std.text.split_once(parts.before, if dashed { "-->>" } else { "->>" }) ?? return .None
+        let a = arrow.before.trim()
+        let b = arrow.after.trim()
+        if a.is_empty() || b.is_empty() || a.contains(" ") || b.contains(" ") || a == b { return .None }
+        let sender = participant(mut names, a)
+        let receiver = participant(mut names, b)
+        messages.push(Message { sender, receiver, dashed, text: parts.after.trim() })
+    }
+    if messages.is_empty() { return .None }
+    let gap: u64 = 6
+    for name in names.keys_view() { gap = std.num.max(gap, std.text.str_width(name) + 2) }
+    if gap * names.len() > 160 { return .None }
+    let out = ""
+    for name in names.keys_view() {
+        let pad = gap - std.text.str_width(name)
+        out.push(std.text.repeat(" ", pad / 2))
+        out.push(name)
+        out.push(std.text.repeat(" ", pad - pad / 2))
+    }
+    for msg in messages {
+        out.push("\r\n")
+        out.push(std.text.repeat(" ", gap / 2))
+        let left = std.num.min(msg.sender, msg.receiver)
+        let right = std.num.max(msg.sender, msg.receiver)
+        for j in 0..names.len() {
+            if j == msg.receiver { out.push(if j == left { "◀" } else { "▶" }) }
+            else if j == msg.sender { out.push(if j == left { "├" } else { "┤" }) }
+            else if j > left && j < right { out.push("┼") }
+            else { out.push("│") }
+            if j + 1 < names.len() {
+                let fill = if j < left || j >= right { " " } else if msg.dashed { "┄" } else { "─" }
+                out.push(std.text.repeat(fill, gap - 1))
+            }
+        }
+        out.push("  ${msg.text}")
+        if out.len() > 65536 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn entity_chart(lines: Vec<str>) -> Option<str> {
+    let out = ""
+    let entity = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if !out.is_empty() { out.push("\r\n") }
+        if entity {
+            if line == "}" { entity = false; out.push("╰────") }
+            else { out.push("│  $line") }
+        } else if line.ends_with("{") && !line.contains(":") {
+            out.push("╭─ ${line[0..line.len()-1].trim()}")
+            entity = true
+        } else {
+            let parts = std.text.split_once(line, ":") ?? return .None
+            let fields = parts.before.trim().split(" ")
+            if fields.len() != 3 || !fields[1].contains("--") { return .None }
+            let link = fields[1].replace("--", "────").replace("|", "│").replace("{", "⋖").replace("}", "⋗").replace("o", "○")
+            out.push("[ ${fields[0]} ] $link [ ${fields[2]} ]  ${parts.after.trim()}")
+        }
+    }
+    if entity || out.is_empty() { return .None }
+    .Some(move out)
+}
+
+// Use a proportional bar and exact value for each slice on text terminals.
+priv fn pie_chart(lines: Vec<str>) -> Option<str> {
+    let names: Vec<str> = []
+    let values: Vec<u64> = []
+    let total: u64 = 0
+    let width: u64 = 0
+    for i in 1..lines.len() {
+        let parts = std.text.split_once(lines[i], ":") ?? return .None
+        let label = parts.before.trim()
+        if label.len() < 3 || !label.starts_with("\"") || !label.ends_with("\"") { return .None }
+        let name = label[1..label.len()-1].clone()
+        width = std.num.max(width, std.text.str_width(name))
+        names.push(move name)
+        let value = std.num.parse_u64(parts.after.trim()) ?? return .None
+        if value > 1000000000 { return .None }
+        values.push(value)
+        total += value
+    }
+    if total == 0 || width > 160 { return .None }
+    let out = if lines[0] == "pie" { "" } else { lines[0][10..lines[0].len()].trim() }
+    for i in 0..names.len() {
+        if !out.is_empty() { out.push("\r\n") }
+        out.push(names[i])
+        out.push(std.text.repeat(" ", width - std.text.str_width(names[i])))
+        let size = (values[i] * 25 + total / 2) / total
+        out.push(" │")
+        out.push(std.text.repeat("█", size))
+        out.push(std.text.repeat("░", 25 - size))
+        out.push(" ${values[i]} (${(values[i]*100 + total/2)/total}%)")
+        if out.len() > 65536 { return .None }
+    }
+    .Some(move out)
+}
+
+// One column per day. Only resolve dates relative to one explicit origin;
+// unsupported calendars and unknown dependencies stay in the source block.
+priv fn gantt_chart(lines: Vec<str>) -> Option<str> {
+    let ends: Map<str, u64> = Map.new()
+    let origin = ""
+    let out = ""
+    let width: u64 = 0
+    for line in lines {
+        let at = line.find(":") ?? continue
+        width = std.num.max(width, std.text.str_width(line[0..at].trim()))
+    }
+    if width > 160 { return .None }
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "dateFormat YYYY-MM-DD" { continue }
+        if !out.is_empty() { out.push("\r\n") }
+        if line.starts_with("title ") { out.push(line[6..line.len()]); continue }
+        if line.starts_with("section ") { out.push("── ${line[8..line.len()]}"); continue }
+        let parts = std.text.split_once(line, ":") ?? return .None
+        let name = parts.before.trim()
+        let fields = parts.after.split(",")
+        let n = fields.len()
+        if n < 3 || n > 4 { return .None }
+        let flag = fields[0].trim()
+        let milestone = flag == "milestone"
+        let id = if milestone { "" } else { fields[n-3].trim() }
+        if milestone && n != 3 || n == 4 && flag != "active" && flag != "done" { return .None }
+        let start = fields[n-2].trim()
+        let days = fields[n-1].trim()
+        if !days.ends_with("d") { return .None }
+        let duration = std.num.parse_u64(days[0..days.len()-1]) ?? return .None
+        let offset: u64 = 0
+        if start.starts_with("after ") { offset = ends.get(start[6..start.len()].trim()) ?? return .None }
+        else {
+            if start.len() != 10 || start.byte(4) != 45 || start.byte(7) != 45 { return .None }
+            if origin.is_empty() { origin = start.clone() }
+            if origin != start { return .None }
+        }
+        if duration > 120 || offset + duration > 120 || milestone != (duration == 0) { return .None }
+        if !milestone { ends.insert(id.clone(), offset + duration) }
+        out.push(name)
+        out.push(std.text.repeat(" ", width - std.text.str_width(name)))
+        out.push(" │")
+        out.push(std.text.repeat(" ", offset))
+        if milestone { out.push("◆") }
+        else {
+            out.push(std.text.repeat("█", duration))
+            out.push(" $days")
+            if n == 4 { out.push(" $flag") }
+        }
+        if !start.starts_with("after ") { out.push(" ($origin)") }
+        if out.len() > 65536 { return .None }
+    }
+    if ends.len() == 0 { return .None }
+    .Some(move out)
+}

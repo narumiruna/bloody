@@ -74,6 +74,10 @@ priv fn Markdown.inline_text(mut doc: Markdown, line: str) {
 }
 
 priv fn Markdown.block(mut doc: Markdown, line: str) {
+    if line.trim() == "---" || line.trim() == "***" || line.trim() == "___" {
+        doc.styled(std.text.repeat("─", 32), .Muted)
+        return
+    }
     let n: u64 = 0
     while n < line.len() && line.byte(n) == 35 { n += 1 }
     if n > 0 && n <= 6 && n < line.len() && line.byte(n) == 32 {
@@ -143,6 +147,7 @@ priv fn markdown(text: str) -> Markdown {
     doc
 }
 
+@derive(Copy)
 priv enum Alignment { Left, Center, Right }
 
 // Outer pipes are optional. Escaped pipes and pipes in inline code are data.
@@ -164,6 +169,16 @@ priv fn table_cells(line: str) -> Vec<str> {
     }
     if start < row.len() { cells.push(row[start..row.len()].trim().replace("\\|", "|")) }
     cells
+}
+
+priv fn Markdown.border(mut doc: Markdown, widths: Vec<u64>, left: str, joint: str, right: str) {
+    let rule = left.clone()
+    for j in 0..widths.len() {
+        if j > 0 { rule.push(joint) }
+        rule.push(std.text.repeat("─", widths[j] + 2))
+    }
+    rule.push(right)
+    doc.styled(rule, .Muted)
 }
 
 priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
@@ -202,6 +217,8 @@ priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
         end += if end == start { 2 } else { 1 }
     }
     if cells.is_empty() { return start }
+    doc.border(widths, "╭", "┬", "╮")
+    doc.text.push("\r\n")
     for i in 0..cells.len() {
         let col = i % count
         if col == 0 { doc.styled("│", .Muted) }
@@ -209,22 +226,21 @@ priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
         let before = match align[col] { .Left => 0, .Center => pad / 2, .Right => pad }
         doc.text.push(std.text.repeat(" ", before + 1))
         let base = doc.text.len()
-        doc.text.push(cells[i].text)
+        if i < count && cells[i].spans.is_empty() { doc.styled(cells[i].text, .Bold) }
+        else { doc.text.push(cells[i].text) }
         for span in cells[i].spans {
             doc.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
         }
         doc.text.push(std.text.repeat(" ", pad - before + 1))
         doc.styled("│", .Muted)
-        if i + 1 == count {
+        if i + 1 == count && cells.len() > count {
             doc.text.push("\r\n")
-            doc.styled("├", .Muted)
-            for j in 0..count {
-                doc.styled(std.text.repeat("─", widths[j] + 2), .Muted)
-                doc.styled(if j + 1 == count { "┤" } else { "┼" }, .Muted)
-            }
+            doc.border(widths, "├", "┼", "┤")
         }
         if col + 1 == count && i + 1 < cells.len() { doc.text.push("\r\n") }
     }
+    doc.text.push("\r\n")
+    doc.border(widths, "╰", "┴", "╯")
     end
 }
 
