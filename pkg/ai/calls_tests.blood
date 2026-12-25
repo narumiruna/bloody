@@ -1,0 +1,323 @@
+namespace ai
+
+priv const CALL_ITEM: str = r#"{"type":"function_call","status":"completed","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a\"}"}"#
+priv const MESSAGE_ITEM: str = r#"{"type":"message","content":[{"type":"output_text","text":"Inspecting"}]}"#
+
+priv fn completed(items: str) -> str { "{\"status\":\"completed\",\"output\":[$items]}" }
+
+priv fn item_done(index: u64, item: str) -> str {
+    sse("{\"type\":\"response.output_item.done\",\"output_index\":$index,\"item\":$item}")
+}
+
+priv fn tool_reply(p: Provider, input: [Item]) -> Completion needs { std.sys.Clock, Transport } fails { Error } {
+    let credential = if p is .OpenAI { key() } else { oauth() }
+    respond_with(p.model("gpt-6.1-sol")?, credential, input, functions())?
+}
+
+test "JSON and Codex accept tool-only or mixed results and keep invalid arguments for dispatch" {
+    for p in providers() {
+        for items in [CALL_ITEM, "$MESSAGE_ITEM,$CALL_ITEM"] {
+            let json = completed(items)
+            let raw = if p is .OpenAI { json.clone() } else { terminal(json) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = tool_reply(p, [])?
+                assert result.calls == [read_call()]
+                if items == CALL_ITEM {
+                    assert result.text.is_empty()
+                    assert (try reply(p)) is .Err(.InvalidResponse)
+                } else {
+                    assert result.text == "Inspecting"
+                    assert reply(p)?.calls.is_empty()
+                }
+            }
+        }
+        for bad in [CALL_ITEM.replace("read", "unknown"), CALL_ITEM.replace("path", "extra")] {
+            let raw = if p is .OpenAI { completed(bad) } else { terminal(completed(bad)) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = tool_reply(p, [])?
+                assert result.calls[0].call_id == "call_1"
+                assert (try validate_call(functions(), result.calls[0])).is_err()
+            }
+        }
+    }
+}
+
+test "JSON and Codex reject duplicate, replayed, malformed and unfinished calls even with text" {
+    let prior: Vec<Item> = [.Call(read_call()), .Output { call_id: "call_1", output: "done" }]
+    for p in providers() {
+        let json = completed(CALL_ITEM)
+        let raw = if p is .OpenAI { json.clone() } else { terminal(json) }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+            assert (try tool_reply(p, prior)) is .Err(.InvalidResponse)
+        }
+        for bad in [
+            "$CALL_ITEM,$CALL_ITEM", CALL_ITEM.replace("call_1", ""), CALL_ITEM.replace("read", ""),
+            CALL_ITEM.replace("completed", "in_progress"), CALL_ITEM.replace("arguments", "missing"),
+            CALL_ITEM.replace("call_id", "missing"), CALL_ITEM.replace("name", "missing"),
+            r#"{"type":"function_call","call_id":"c","name":"read","arguments":{}}"#,
+            r#"{"type":"function_call","call_id":"c","name":"read","arguments":""}"#,
+            "$CALL_ITEM,${MESSAGE_ITEM.replace("output_text", "refusal")}"
+        ] {
+            let doc = completed("$MESSAGE_ITEM,$bad")
+            let body = if p is .OpenAI { doc.clone() } else { terminal(doc) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move body)) } {
+                assert (try tool_reply(p, [])).is_err()
+            }
+        }
+    }
+}
+
+test "a refusal in an added message blocks subsequent Codex tools" {
+    let added = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","status":"in_progress","content":[{"type":"refusal","refusal":"No"}]}}"#)
+    let done = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$added$done$end")) } {
+        assert (try tool_reply(.OpenAICodex, [])) is .Err(.Refused)
+    }
+    let empty = added.replace(r#"{"type":"refusal","refusal":"No"}"#, "")
+    let message = item_done(0, MESSAGE_ITEM)
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$empty$message$done$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}
+
+test "Codex message parts and function calls cannot claim the same output index" {
+    let added = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#)
+    let annotation = sse(r#"{"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation":{}}"#)
+    let call = item_done(0, CALL_ITEM)
+    let end = terminal(completed(""))
+    for part in [added.clone(), annotation] {
+        for events in ["$part$call", "$call$part"] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$events$end")) } {
+                assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+            }
+        }
+    }
+    let message = item_done(0, MESSAGE_ITEM)
+    let separate = item_done(1, CALL_ITEM)
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$added$message$separate$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}
+
+test "Codex validates added text prefixes before returning calls" {
+    let message = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"In"}]}}"#)
+    let part = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"In"}}"#)
+    let done = item_done(0, MESSAGE_ITEM)
+    let call = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    for start in [message, part] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$done$call$end")) } {
+            let response = tool_reply(.OpenAICodex, [])?
+            assert response.text == "Inspecting" && response.calls == [read_call()]
+        }
+        let conflict = done.replace("Inspecting", "Different")
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$conflict$call$end")) } {
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "message and call identities cannot overlap across JSON or streamed snapshots" {
+    let same = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"id\":\"fc_1\"")
+    for message in [same.clone(), same.replace("fc_1", "msg_1")] {
+        let json = completed("$message,$CALL_ITEM")
+        let text = item_done(0, message)
+        let call = item_done(1, CALL_ITEM)
+        let end = terminal(json)
+        for (provider, raw) in [
+            (Provider.OpenAI, json.clone()), (.OpenAICodex, "$text$call$end"), (.OpenAICodex, "$call$text$end")
+        ] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+                let result = try tool_reply(provider, [])
+                if message == same { assert result is .Err(.InvalidResponse) }
+                else { assert result is .Ok(reply) && reply.calls == [read_call()] }
+            }
+        }
+    }
+}
+
+test "an empty terminal output is not an explicit empty message snapshot" {
+    let empty = r#"{"type":"message","content":[]}"#
+    let text = item_done(0, MESSAGE_ITEM)
+    let blank = item_done(0, empty)
+    let call = item_done(1, CALL_ITEM)
+    let no_items = terminal(completed(""))
+    let without_text = terminal(completed("$empty,$CALL_ITEM"))
+    let full = terminal(completed("$MESSAGE_ITEM,$CALL_ITEM"))
+    let unindexed = "$text$call".replace("\"output_index\":0,", "").replace("\"output_index\":1,", "")
+    let changed = full.replace("Inspecting", "Inspecting more")
+    for raw in ["$text$call$without_text", "$blank$call$full", "$blank$text$call$no_items", "$unindexed$changed"] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+        }
+    }
+    for tail in [no_items, full] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$text$call$tail")) } {
+            let result = tool_reply(.OpenAICodex, [])?
+            assert result.text == "Inspecting" && result.calls == [read_call()]
+        }
+    }
+}
+
+test "completed text without explicit indexes cannot grow in a terminal snapshot" {
+    let text = sse(r#"{"type":"response.output_text.done","item_id":"msg_1","text":"Inspecting"}"#)
+    let part = sse(r#"{"type":"response.content_part.done","item_id":"msg_1","part":{"type":"output_text","text":"Inspecting"}}"#)
+    let call = sse("{\"type\":\"response.output_item.done\",\"item\":$CALL_ITEM}")
+    let message = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"id\":\"msg_1\"")
+    let matching = terminal(completed("$message,$CALL_ITEM"))
+    let conflict = matching.replace("Inspecting", "Inspecting more")
+    for event in [text, part] {
+        for start in [event.clone(), event.replace("\"item_id\":\"msg_1\",", "")] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$call$conflict")) } {
+                assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+            }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$call$matching")) } {
+                let reply = tool_reply(.OpenAICodex, [])?
+                assert reply.text == "Inspecting" && reply.calls == [read_call()]
+            }
+        }
+    }
+}
+
+test "a completed tool cannot override incomplete reasoning in JSON or Codex" {
+    let reasoning = r#"{"type":"reasoning","status":"completed","summary":[]}"#
+    for status in ["completed", "incomplete", "failed", "in_progress"] {
+        let item = reasoning.replace("completed", status)
+        let json = completed("$item,$CALL_ITEM")
+        let stream = item_done(0, item)
+        let added = stream.replace("output_item.done", "output_item.added")
+        let rest = item_done(1, CALL_ITEM)
+        rest.push(terminal(completed("")))
+        for (provider, raw) in [
+            (Provider.OpenAI, json.clone()), (.OpenAICodex, terminal(json)),
+            (.OpenAICodex, "$stream$rest"), (.OpenAICodex, "$added$rest")
+        ] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+                let result = try tool_reply(provider, [])
+                if status == "completed" { assert result is .Ok(reply) && reply.calls == [read_call()] }
+                else { assert result.is_err() }
+            }
+        }
+    }
+}
+
+test "explicitly completed added items seal both message text and call arguments" {
+    let snapshot = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"status\":\"completed\"")
+    let text = item_done(0, snapshot).replace("output_item.done", "output_item.added")
+    let call = item_done(1, CALL_ITEM).replace("output_item.done", "output_item.added")
+    let end = terminal(completed("$snapshot,$CALL_ITEM"))
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$text$call$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+    for conflict in [end.replace("Inspecting", "Inspecting more"), end.replace("}\"}", "} \"}")] {
+        assert conflict != end
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$text$call$conflict")) } {
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "completed message snapshots must include all previously reported parts" {
+    let text = sse(r#"{"type":"response.output_text.done","output_index":0,"content_index":0,"text":"Inspecting"}"#)
+    let added = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#)
+    let snapshot = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"status\":\"completed\"")
+    let empty = r#"{"type":"message","status":"completed","content":[]}"#
+    let call = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    for kind in ["output_item.added", "output_item.done"] {
+        let missing = item_done(0, empty).replace("output_item.done", kind)
+        let matching = item_done(0, snapshot).replace("output_item.done", kind)
+        for prior in [text.clone(), added.clone()] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$prior$missing$call$end")) } {
+                assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+            }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$prior$matching$call$end")) } {
+                let reply = tool_reply(.OpenAICodex, [])?
+                assert reply.text == "Inspecting" && reply.calls == [read_call()]
+            }
+        }
+    }
+}
+
+test "unfinished message and content snapshots cannot become a successful text reply" {
+    let message = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","status":"in_progress","content":[{"type":"output_text","text":"In"}]}}"#)
+    let part = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"In"}}"#)
+    let done = item_done(0, MESSAGE_ITEM)
+    let end = terminal(completed(""))
+    for start in [message, part] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$end")) } {
+            assert (try reply(.OpenAICodex)) is .Err(.Incomplete)
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.Incomplete)
+        }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$done$end")) } {
+            assert reply(.OpenAICodex)?.text == "Inspecting"
+            assert tool_reply(.OpenAICodex, [])?.text == "Inspecting"
+        }
+    }
+}
+
+test "nested message parts retain their own failure and completion states" {
+    let start = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","status":"in_progress","content":[{"type":"output_text","text":"In","status":"in_progress"}]}}"#)
+    let done = item_done(0, MESSAGE_ITEM)
+    let call = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    for invalid in [r#""status":"failed""#, r#""status":"incomplete""#, r#""status":"completed""#,
+                    r#""error":{"message":"failure"}"#, r#""incomplete_details":{}"#] {
+        let bad = start.replace(r#""text":"In","status":"in_progress""#, "\"text\":\"In\",$invalid")
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$bad$done$call$end")) } {
+            assert (try tool_reply(.OpenAICodex, [])).is_err()
+        }
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$done$call$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}
+
+test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
+    let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
+    let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
+    let args = sse(r#"{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":1,"arguments":"{\"path\":\"a\"}"}"#)
+    let item = item_done(1, CALL_ITEM)
+    let message = item_done(0, MESSAGE_ITEM)
+    let full = terminal(completed("$MESSAGE_ITEM,$CALL_ITEM"))
+    let empty = terminal(completed(""))
+    for tail in ["$item$item$empty", "$item$full", full.clone()] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$message$added$delta$args$tail")) } {
+            let result = tool_reply(.OpenAICodex, [])?
+            assert result.calls == [read_call()] && result.text == "Inspecting"
+        }
+    }
+    for tail in [
+        "$added$empty", "$added$delta$args$empty", "$delta$empty", "$args$empty",
+        "$added${delta.replace("fc_1", "fc_2")}$item$empty", "$args${item.replace("path", "x")}$empty",
+        "$item${item.replace("read", "write")}$empty", "$item${full.replace("call_1", "c_2")}",
+        "$item${full.replace("path", "x")}", "$item${terminal(completed(MESSAGE_ITEM))}",
+        "$item${item_done(1, MESSAGE_ITEM)}$empty", "$item${item_done(2, CALL_ITEM)}$empty",
+        "$item${sse(r#"{"type":"response.refusal.delta"}"#)}$empty", "$item${sse(r#"{"type":"response.failed"}"#)}",
+        "$item${sse(r#"{"type":"response.incomplete"}"#)}", "$item$empty${sse(r#"{"type":"error"}"#)}", item.clone()
+    ] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$message$tail")) } {
+            assert (try tool_reply(.OpenAICodex, [])).is_err()
+        }
+    }
+}
+
+test "Codex returns completed call items in output order without needing terminal copies" {
+    let second = CALL_ITEM.replace("call_1", "call_2").replace("fc_1", "fc_2")
+    let raw = "${item_done(1, second)}${item_done(0, CALL_ITEM)}${terminal(completed(""))}"
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+        let result = tool_reply(.OpenAICodex, [])?
+        assert result.text.is_empty() && result.calls.len() == 2
+        assert result.calls[0] == read_call() && result.calls[1].call_id == "call_2"
+    }
+    let unindexed = sse("{\"type\":\"response.output_item.done\",\"item\":$CALL_ITEM}")
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$DELTAS$unindexed$unindexed${terminal(completed(""))}")) } {
+        let mixed = tool_reply(.OpenAICodex, [])?
+        assert mixed.text == "你好🌏!" && mixed.calls == [read_call()]
+    }
+}

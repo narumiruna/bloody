@@ -1,0 +1,38 @@
+namespace tui
+
+test "editor moves by extended grapheme, not code point or byte" {
+    let e = Editor { text: "界e\u{301}👩‍💻." }
+    e.apply(.Left)
+    e.apply(.Backspace)
+    assert e.text == "界e\u{301}."
+    e.apply(.Left)
+    e.apply(.Delete)
+    assert e.text == "界."
+    e.apply(.Text("😊"))
+    e.apply(.Home)
+    e.apply(.Backspace)
+    e.apply(.Right)
+    e.apply(.Text("!"))
+    e.apply(.End)
+    e.apply(.Delete)
+    assert e.take() == "界!😊."
+    assert e.text.is_empty()
+}
+
+test "editor keeps insertion on a cluster boundary and clears cursor state on take" {
+    let e = Editor.new()
+    e.apply(.Text("👩💻"))
+    e.apply(.Left)
+    e.apply(.Text("\u{200d}"))
+    e.apply(.Backspace)
+    assert e.text.is_empty()
+    e.apply(.Text("abc\nxyz"))
+    e.apply(.Home)
+    e.apply(.Enter)
+    assert e.take() == "abc\nxyz"
+    e.apply(.Text("test"))
+    e.apply(.Text("!"))
+    assert e.text == "test!"
+    e.apply(.Clear)
+    assert e.text.is_empty()
+}

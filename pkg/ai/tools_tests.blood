@@ -1,0 +1,106 @@
+namespace ai
+
+priv fn functions() -> Vec<Tool> {
+    [
+        Tool { name: "read", description: "Read a file", parameters: ["path"] },
+        Tool { name: "write", description: "Write a file", parameters: ["path", "text"] }
+    ]
+}
+
+priv fn read_call() -> Call {
+    Call { call_id: "call_1", name: "read", arguments: r#"{"path":"a"}"# }
+}
+
+test "validate_call requires an exact object of unique string arguments for a known tool" {
+    let tools = functions()
+    let call = read_call()
+    assert validate_call(tools, call)?.get("path")? == "a"
+    call.name = "unknown"
+    assert (try validate_call(tools, call)).is_err()
+    call.name = "write"
+    call.arguments = r#" {"text":"\n你好", "\u0070ath":""} "#
+    let args = validate_call(tools, call)?
+    assert args.len() == 2 && args.get("text")? == "\n你好" && args.get("path")?.is_empty()
+    for bad in [
+        "", "{}", "[]", "null", "{", r#"{"path":"a"}"#, r#"{"path":"a","text":"b"} {}"#,
+        r#"{"path":"a","text":"b","extra":""}"#, r#"{"path":"a","extra":""}"#,
+        r#"{"path":"a","path":"b"}"#, r#"{"path":"a","\u0070ath":"a","text":"b"}"#,
+        r#"{"path":1,"text":"b"}"#, r#"{"path":null,"text":"b"}"#, r#"{"path":{},"text":"b"}"#
+    ] {
+        call.arguments = bad.clone()
+        assert (try validate_call(tools, call)) is .Err(.InvalidResponse)
+    }
+}
+
+test "tool history requires one matching output for each distinct call before posting" {
+    let call = Item.Call(read_call())
+    let result = Item.Output { call_id: "call_1", output: "done" }
+    let bad: Vec<Vec<Item>> = [
+        [call.clone()], [result.clone(), call.clone()], [call.clone(), result.clone(), result.clone()],
+        [call.clone(), result.clone(), call.clone(), result.clone()],
+        [call.clone(), .Output { call_id: "other", output: "done" }]
+    ]
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.TransportFailed)) } {
+        for history in bad {
+            assert (try tool_reply(.OpenAI, history)) is .Err(.InvalidResponse)
+        }
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "native tools preserve ordered history, correlated results and provider routing" {
+    let call = read_call()
+    let output = "file \"a\"\n你好"
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "Inspect first" }),
+        .Message(Message { role: .User, content: "Read a" }),
+        .Call(call.clone()),
+        .Output { call_id: call.call_id.clone(), output: output.clone() },
+        .Message(Message { role: .Assistant, content: "Done" })
+    ]
+    for p in providers() {
+        let codex = p is .OpenAICodex
+        let model = p.model("gpt-6.1-sol")?
+        let credential = if codex { oauth() } else { key() }
+        let raw = if codex { terminal(RESPONSE) } else { RESPONSE }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+            let result = respond_with(model, credential, input, functions())?
+            assert result.text == "你好🌏!" && result.calls.is_empty()
+            let log = Probe.requests()
+            assert log.len() == 1
+            let req = log[0]
+            let (plain, _) = request(model, credential, input, [])?
+            assert req.headers == plain.headers && req.url == plain.url
+            let body = std.json.Cursor.new(req.body)
+            assert !body.field("parallel_tool_calls")?.as_bool()?
+            assert body.field("stream")?.as_bool()? == codex
+            let history = body.field("input")?
+            assert history.index(0)?.field("role")?.as_str()? == "developer"
+            assert history.index(1)?.field("role")?.as_str()? == "user"
+            let request_call = history.index(2)?
+            assert request_call.field("type")?.as_str()? == "function_call"
+            assert request_call.field("call_id")?.as_str()? == call.call_id
+            assert request_call.field("name")?.as_str()? == call.name
+            assert request_call.field("arguments")?.as_str()? == call.arguments
+            let answer = history.index(3)?
+            assert answer.field("type")?.as_str()? == "function_call_output"
+            assert answer.field("call_id")?.as_str()? == call.call_id
+            assert answer.field("output")?.as_str()? == output
+            assert history.index(4)?.field("id")?.as_str()? == "msg_bloody_4"
+            let tools = body.field("tools")?
+            assert tools.index(0)?.field("name")?.as_str()? == "read"
+            let write = tools.index(1)?
+            assert write.field("type")?.as_str()? == "function"
+            assert write.field("name")?.as_str()? == "write"
+            assert write.field("description")?.as_str()? == "Write a file"
+            assert write.field("strict")?.as_bool()?
+            let schema = write.field("parameters")?
+            assert schema.field("type")?.as_str()? == "object"
+            assert !schema.field("additionalProperties")?.as_bool()?
+            assert schema.field("required")?.decode<Vec<str>>()? == ["path", "text"]
+            for name in ["path", "text"] {
+                assert schema.field("properties")?.field(name)?.field("type")?.as_str()? == "string"
+            }
+        }
+    }
+}

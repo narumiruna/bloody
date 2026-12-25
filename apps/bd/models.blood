@@ -1,0 +1,40 @@
+namespace bd
+
+priv fn model_menu(mut app: App) {
+    let provider = active_provider(app) ?? {
+        line(mut app, "  ! ", "Use /login before selecting a model.")
+        return
+    }
+    let labels: Vec<str> = []
+    let index: u64 = 0
+    for model in provider.models() {
+        if model.id == app.settings.model { index = labels.len() }
+        labels.push(model.id.clone())
+    }
+    choose(mut app, .Models, "Select model · ${provider.id()}", move labels, index)
+}
+
+priv fn settings_menu(mut app: App) {
+    let provider = active_provider(app) ?? {
+        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected"], 0)
+        return
+    }
+    let method = if provider.auth() is .OAuth { "OAuth" } else { "API key" }
+    let info = "Settings  ·  ${provider.id()}  ·  $method"
+    let model = "Model  ·  ${app.settings.model}"
+    choose(mut app, .Settings, info, [model, "Sign in with another method"], 0)
+}
+
+priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
+    let next = Settings { provider: app.settings.provider.clone(), model: id.clone() }
+    if (try save_settings(app.dir, next)) is .Err(e) {
+        if e is .SettingsNotSynced {
+            line(mut app, "  ! ", "Model changed, but bd could not sync ~/.bd. A crash may lose this change.")
+        } else {
+            line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save settings: $e" })
+            return
+        }
+    }
+    app.settings = move next
+    line(mut app, "  model  ", id)
+}

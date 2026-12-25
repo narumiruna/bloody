@@ -1,0 +1,73 @@
+namespace ai
+
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub parameters: Vec<str>
+}
+
+@derive(Eq)
+pub struct Call {
+    pub call_id: str
+    pub name: str
+    pub arguments: str
+}
+
+pub enum Item {
+    Message(Message)
+    Call(Call)
+    Output { call_id: str, output: str }
+}
+
+@derive(std.Json)
+priv struct Function {
+    @std.Json(rename: "type")
+    kind: str = "function"
+    name: str
+    description: str
+    parameters: Parameters
+    strict: bool = true
+}
+
+@derive(std.Json)
+priv struct Parameters {
+    @std.Json(rename: "type")
+    kind: str = "object"
+    properties: Map<str, Property>
+    required: Vec<str>
+    @std.Json(rename: "additionalProperties")
+    additional_properties: bool = false
+}
+
+@derive(std.Json)
+priv struct Property {
+    @std.Json(rename: "type")
+    kind: str = "string"
+}
+
+priv fn function(tool: Tool) -> Function {
+    let properties: Map<str, Property> = Map.new()
+    for name in tool.parameters { properties.insert(name.clone(), Property {}) }
+    Function {
+        name: tool.name.clone()
+        description: tool.description.clone()
+        parameters: Parameters { properties, required: tool.parameters.clone() }
+    }
+}
+
+/// Validate arguments separately so the caller can report an error for this call ID.
+pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error } {
+    for tool in tools {
+        if tool.name != call.name { continue }
+        let args: Map<str, str> = Map.new()
+        let cursor = std.json.Cursor.new(call.arguments)
+        while (cursor.next_field() ?? fail .InvalidResponse) is .Some(field) {
+            let key = field.key_str() ?? fail .InvalidResponse
+            if !tool.parameters.contains(key) || args.contains(key) { fail .InvalidResponse }
+            args.insert(move key, field.value.as_str() ?? fail .InvalidResponse)
+        }
+        if !cursor.at_end() || args.len() != tool.parameters.len() { fail .InvalidResponse }
+        return args
+    }
+    fail .InvalidResponse
+}

@@ -7,71 +7,137 @@ priv fn document(raw: str) -> std.json.Cursor from { raw } fails { Error, std.js
     std.json.Cursor.new(raw)
 }
 
-priv fn part_text(part: std.json.Cursor) -> str fails { Error, std.json.Bad } {
+priv fn content_part(part: std.json.Cursor, added: bool) -> Part fails { Error, std.json.Bad } {
     let kind = part.field("type")?.as_str()?
     if kind == "refusal" { fail .Refused }
     if kind != "output_text" { fail .InvalidResponse }
-    part.field("text")?.as_str()?
+    let complete = snapshot_complete(part, added)?
+    Part { text: part.field("text")?.as_str()?, complete, pending_snapshot: !complete }
 }
 
-priv fn message_parts(item: std.json.Cursor) -> Vec<str> fails { Error, std.json.Bad } {
-    if item.field("type")?.as_str()? != "message" { return [] }
-    if item.str_or("status", "completed")? != "completed" { fail .Incomplete }
-    let parts = item.field("content")?
-    let text: Vec<str> = []
-    while parts.next_elem()? is .Some(part) { text.push(part_text(part)?) }
+priv fn snapshot_complete(item: std.json.Cursor, added: bool) -> bool fails { Error, std.json.Bad } {
+    if item.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if item.opt_field("incomplete_details")?.is_some() { fail .Incomplete }
+    let .Some(status) = item.get_field("status")? else { return !added }
+    let value = status.as_str()?
+    if value == "completed" { return true }
+    if added && value == "in_progress" { return false }
+    fail .Incomplete
+}
+
+priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added: bool) -> Vec<Part> fails { Error, std.json.Bad } {
+    let tag = item.field("type")?.as_str()?
+    register_item(mut stream, index, tag, item.opt_str("id")?)?
+    if tag == "refusal" { fail .Refused }
+    let complete = snapshot_complete(item, added)?
+    if complete { let _ = stream.pending_items.remove(index) }
+    else { let _ = stream.pending_items.insert(index) }
+    if tag == "function_call" {
+        call_item(mut stream, index, item, added, complete)?
+        return []
+    }
+    if tag != "message" { return [] }
+    // Added snapshots are not final text, but can already contain a refusal.
+    let parts = item.opt_field("content")? ?? {
+        if !complete { return [] }
+        fail .InvalidResponse
+    }
+    let text: Vec<Part> = []
+    while parts.next_elem()? is .Some(part) { text.push(content_part(part, !complete)?) }
+    if complete {
+        let extra = Position { output: index, content: text.len() }
+        if !stream.anonymous_deltas && stream.parts.contains(extra) { fail .InvalidResponse }
+        if stream.message_sizes.lookup(index) is .Some(count) && count != text.len() { fail .InvalidResponse }
+        stream.message_sizes.insert(index, text.len())
+    }
     text
 }
 
-priv fn final_response(doc: std.json.Cursor, stream: Stream) -> Completion fails { Error, std.json.Bad } {
+priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion fails { Error, std.json.Bad } {
     if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
     let status = doc.field("status")?.as_str()?
     if status == "failed" { fail .ResponseFailed }
     if status != "completed" || doc.opt_field("incomplete_details")?.is_some() { fail .Incomplete }
     let text = ""
     let matched: u64 = 0
+    let index: u64 = 0
     if doc.opt_field("output")? is .Some(output) {
         let items = output
-        let index: u64 = 0
+        let call_count: u64 = 0
         while items.next_elem()? is .Some(item) {
-            let parts = message_parts(item)?
+            let parts = output_item(mut stream, index, item, false)?
+            if stream.calls.contains(index) { call_count += 1 }
             for i in 0..parts.len() {
                 let pos = Position { output: index, content: i }
-                if stream.indexed && stream.parts.get_view(pos) is .Some(seen) {
-                    check_snapshot(seen, parts[i])?
+                if !stream.anonymous_deltas && stream.parts.get_view(pos) is .Some(seen) {
+                    check_snapshot(seen, parts[i].text)?
                     matched += 1
                 }
-                text.push(parts[i])
+                text.push(parts[i].text)
             }
             index += 1
         }
+        if index > 0 && call_count != stream.calls.len() { fail .InvalidResponse }
     }
-    // Without indexes, deltas may span several terminal parts.
-    if text.is_empty() { text = streamed_text(stream)? }
-    else if stream.indexed {
-        if matched != stream.parts.len() { fail .InvalidResponse }
+    // Fall back to the stream only when there are no terminal output items.
+    // An explicit message with no parts is still a snapshot to reconcile.
+    if index == 0 { text = streamed_text(stream)? }
+    else if !stream.anonymous_deltas {
+        if index != stream.item_types.len() || matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
-    if text.is_empty() { fail .InvalidResponse }
+    if !stream.pending_items.is_empty() { fail .Incomplete }
+    let calls = finished_calls(mut stream)?
+    if text.is_empty() && calls.is_empty() { fail .InvalidResponse }
     let usage: Option<Usage> = match doc.opt_field("usage")? {
         .Some(value) => .Some(value.decode<Usage>()?)
         .None => .None
     }
-    Completion { text, usage }
+    Completion { text, usage, calls }
 }
 
 @derive(Copy, Eq, Hash, Ord)
 priv struct Position { output: u64, content: u64 }
 
-priv struct Part { text: str = "", complete: bool = false }
+priv struct Part {
+    text: str = ""
+    complete: bool = false
+    pending_snapshot: bool = false
+}
 
 priv struct Stream {
     parts: Map<Position, Part> = Map.new()
+    calls: Map<u64, PendingCall> = Map.new()
+    call_indexes: Map<str, u64> = Map.new()
+    pending_items: Set<u64> = Set.new()
+    message_sizes: Map<u64, u64> = Map.new()
+    item_types: Map<u64, str> = Map.new()
+    item_ids: Map<u64, str> = Map.new()
+    item_indexes: Map<str, u64> = Map.new()
     output: u64 = 0
     content: u64 = 0
-    indexed: bool = false
+    anonymous_deltas: bool = true
     text_done: bool = false
     result: Option<Completion> = .None
     done: bool = false
+}
+
+// An output index has one type and at most one ID, including across partial events.
+priv fn register_item(mut stream: Stream, index: u64, tag: str, move id: Option<str>) fails { Error } {
+    if stream.item_types.get_view(index) is .Some(prior) {
+        // Unindexed text deltas can span multiple terminal items, including
+        // a reasoning item before the message. Never infer a call from text.
+        if prior != tag && (!stream.anonymous_deltas || stream.item_ids.contains(index) ||
+            prior == "function_call" || tag == "function_call") { fail .InvalidResponse }
+    } else { stream.item_types.insert(index, tag.clone()) }
+    let .Some(key) = move id else { return }
+    if key.trim().is_empty() { fail .InvalidResponse }
+    if stream.item_ids.get_view(index) is .Some(prior) {
+        if prior != key { fail .InvalidResponse }
+        return
+    }
+    if stream.item_indexes.contains(key) { fail .InvalidResponse }
+    stream.item_ids.insert(index, key.clone())
+    stream.item_indexes.insert(move key, index)
 }
 
 // Text, content-part and item events can each report the same completed part.
@@ -80,26 +146,59 @@ priv fn check_snapshot(part: Part, text: str) fails { Error } {
     if !text.starts_with(part.text) { fail .InvalidResponse }
 }
 
-priv fn finish_part(mut stream: Stream, pos: Position, text: str) fails { Error } {
-    if stream.parts.get_view(pos) is .Some(part) { check_snapshot(part, text)? }
-    stream.parts.insert(pos, Part { text: text.clone(), complete: true })
+priv fn snapshot_part(mut stream: Stream, pos: Position, next: Part) fails { Error } {
+    if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count { fail .InvalidResponse }
+    if stream.parts.get_view(pos) is .Some(part) {
+        check_snapshot(part, next.text)?
+        if part.complete { return }
+    }
+    stream.parts.insert(pos, next.clone())
 }
 
-priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
-    if doc.opt_field("output_index")?.is_some() || doc.opt_field("content_index")?.is_some() {
-        stream.indexed = true
+priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    let index = doc.opt_u64("output_index")?
+    // Only a stream of anonymous deltas can span parts without identifying
+    // their boundaries. A completed snapshot always fixes those boundaries.
+    if kind != "response.output_text.delta" || index.is_some() ||
+       doc.opt_field("content_index")?.is_some() || doc.opt_field("item_id")?.is_some() {
+        stream.anonymous_deltas = false
     }
-    let output = doc.u64_or("output_index", stream.output)?
+    let output = index ?? stream.output
     if output == std.u64.MAX { fail .InvalidResponse }
-    if kind == "response.output_item.done" {
-        let parts = message_parts(doc.field("item")?)?
-        for i in 0..parts.len() {
-            finish_part(mut stream, Position { output, content: i }, parts[i])?
+    let arguments = kind.starts_with("response.function_call_arguments.")
+    // Without an index a call after text starts a new item, unless this is a
+    // repeated snapshot of a call we already saw.
+    if index.is_none() && (arguments || kind.starts_with("response.output_item.")) {
+        let id = if arguments { doc.opt_str("call_id")? } else { doc.field("item")?.opt_str("call_id")? }
+        if arguments || id.is_some() {
+            if stream.item_types.get_view(output) is .Some(tag) && tag != "function_call" { output += 1 }
+            if id is .Some(key) { output = stream.call_indexes.lookup(key) ?? output }
+            if output == std.u64.MAX { fail .InvalidResponse }
         }
-        if stream.parts.contains(Position { output, content: parts.len() }) { fail .InvalidResponse }
+    }
+    if arguments {
+        update_arguments(mut stream, output, doc, kind == "response.function_call_arguments.delta")?
+        return
+    }
+    if kind == "response.output_item.done" || kind == "response.output_item.added" {
+        let added = kind == "response.output_item.added"
+        let parts = output_item(mut stream, output, doc.field("item")?, added)?
+        for i in 0..parts.len() {
+            snapshot_part(mut stream, Position { output, content: i }, parts[i])?
+        }
+        if added { return }
         stream.output = output + 1
         stream.content = 0
         stream.text_done = false
+        return
+    }
+    register_item(mut stream, output, "message", doc.opt_str("item_id")?)?
+    if kind == "response.output_text.annotation.added" { return }
+    if kind == "response.content_part.added" {
+        let content = doc.u64_or("content_index", stream.content)?
+        if content == std.u64.MAX { fail .InvalidResponse }
+        let pos = Position { output, content }
+        snapshot_part(mut stream, pos, content_part(doc.field("part")?, true)?)?
         return
     }
     // Unindexed streams report parts consecutively. A content snapshot can
@@ -112,14 +211,16 @@ priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails {
     stream.content = content
     stream.text_done = kind == "response.output_text.done"
     if kind == "response.output_text.delta" {
+        if stream.message_sizes.contains(output) { fail .InvalidResponse }
         let part = stream.parts.take_or(pos, Part {})
         if part.complete { fail .InvalidResponse }
         part.text.push(doc.field("delta")?.as_str()?)
         stream.parts.insert(pos, move part)
     } else if stream.text_done {
-        finish_part(mut stream, pos, doc.field("text")?.as_str()?)?
+        let complete = snapshot_complete(doc, false)?
+        snapshot_part(mut stream, pos, Part { text: doc.field("text")?.as_str()?, complete })?
     } else {
-        finish_part(mut stream, pos, part_text(doc.field("part")?)?)?
+        snapshot_part(mut stream, pos, content_part(doc.field("part")?, false)?)?
         stream.content += 1
     }
 }
@@ -138,6 +239,8 @@ priv fn streamed_text(stream: Stream) -> str fails { Error } {
         if pos.content != next { fail .Incomplete }
         next += 1
         let .Some(part) = stream.parts.get_view(pos) else { fail .InvalidResponse }
+        // Raw deltas can stand alone. An explicitly added part needs a final snapshot.
+        if part.pending_snapshot { fail .Incomplete }
         text.push(part.text)
     }
     text
@@ -159,11 +262,14 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
     if kind.starts_with("response.refusal.") { fail .Refused }
     if stream.result.is_some() { fail .InvalidResponse }
     if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
-       kind == "response.content_part.done" || kind == "response.output_item.done" {
-        update_text(mut stream, doc, kind)?
+       kind == "response.content_part.added" || kind == "response.output_text.annotation.added" ||
+       kind == "response.content_part.done" || kind == "response.output_item.done" || kind == "response.output_item.added" ||
+       kind == "response.function_call_arguments.delta" || kind == "response.function_call_arguments.done" {
+        update_output(mut stream, doc, kind)?
     }
     if kind == "response.completed" || kind == "response.done" {
-        stream.result = .Some(final_response(doc.field("response")?, stream)?)
+        let result = final_response(doc.field("response")?, mut stream)?
+        stream.result = .Some(move result)
     }
 }
 

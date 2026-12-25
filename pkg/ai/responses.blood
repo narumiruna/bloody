@@ -12,6 +12,7 @@ pub struct Message {
 pub struct Completion {
     pub text: str
     pub usage: Option<Usage>
+    pub calls: Vec<Call> = []
 }
 
 @derive(Copy, std.Json, Eq, Show)
@@ -29,18 +30,25 @@ priv struct Body {
     store: bool = false
     @std.Json(omit_empty)
     instructions: str = ""
+    @std.Json(omit_empty)
+    tools: Vec<Function> = []
+    @std.Json(omit_empty)
+    parallel_tool_calls: Option<bool> = .None
 }
 
 @derive(std.Json)
-priv struct Input {
-    @std.Json(rename: "type")
-    kind: str = "message"
-    role: Role
-    content: Vec<Text>
-    @std.Json(omit_empty)
-    id: str = ""
-    @std.Json(omit_empty)
-    status: str = ""
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Input {
+    Message {
+        role: Role
+        content: Vec<Text>
+        @std.Json(omit_empty)
+        id: str
+        @std.Json(omit_empty)
+        status: str
+    }
+    FunctionCall { call_id: str, name: str, arguments: str }
+    FunctionCallOutput { call_id: str, output: str }
 }
 
 @derive(std.Json)
@@ -55,17 +63,18 @@ priv struct Text {
 priv fn input_message(msg: Message, index: u64) -> Input {
     if msg.role is .Assistant {
         let part = Text { kind: "output_text", text: msg.content.clone(), annotations: .Some([]) }
-        return Input {
+        return .Message {
             role: msg.role
             content: [part]
             id: "msg_bloody_$index"
             status: "completed"
         }
     }
-    Input { role: msg.role, content: [Text { kind: "input_text", text: msg.content.clone() }] }
+    .Message { role: msg.role, content: [Text { kind: "input_text", text: msg.content.clone() }], id: "", status: "" }
 }
 
-priv fn request(model: Model, credential: Credential, messages: [Message]) -> Request needs { std.sys.Clock } fails { Error } {
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> (Request, Set<str>)
+    needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
     let url = match model.provider {
@@ -93,25 +102,68 @@ priv fn request(model: Model, credential: Credential, messages: [Message]) -> Re
         // Keep developer messages in their original positions in the conversation.
         body.instructions = "Follow the instructions in the conversation."
     }
-    for msg in messages {
-        let item = input_message(msg, body.input.len())
-        body.input.push(move item)
+    let pending: Set<str> = Set.new()
+    let previous: Set<str> = Set.new()
+    for item in input {
+        let entry: Input = match item {
+            .Message(msg) => input_message(msg, body.input.len())
+            .Call(call) => {
+                if call.call_id.trim().is_empty() || !previous.insert(call.call_id.clone()) { fail .InvalidResponse }
+                let _ = pending.insert(call.call_id.clone())
+                .FunctionCall {
+                    call_id: call.call_id.clone()
+                    name: call.name.clone()
+                    arguments: call.arguments.clone()
+                }
+            }
+            .Output { call_id, output } => {
+                if !pending.remove(call_id) { fail .InvalidResponse }
+                .FunctionCallOutput { call_id: call_id.clone(), output: output.clone() }
+            }
+        }
+        body.input.push(move entry)
     }
-    Request { url, headers, body: std.json.encode(body) }
+    if !pending.is_empty() { fail .InvalidResponse }
+    for tool in tools { body.tools.push(function(tool)) }
+    if !tools.is_empty() { body.parallel_tool_calls = .Some(false) }
+    (Request { url, headers, body: std.json.encode(body) }, previous)
 }
 
-priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion
+priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> Completion
     needs { Transport, std.sys.Clock } fails { Error } {
-    let raw = Transport.post(request(model, credential, messages)?)?
-    try {
+    let (req, previous) = request(model, credential, input, tools)?
+    let raw = Transport.post(req)?
+    let result = try {
         match model.provider {
-            .OpenAI => final_response(document(raw)?, Stream {})?
+            .OpenAI => {
+                let stream = Stream {}
+                final_response(document(raw)?, mut stream)?
+            }
             .OpenAICodex => parse_stream(raw)?
         }
     } catch {
         std.json.Bad { .. } => fail .InvalidResponse
         _ => ?
     }
+    for call in result.calls {
+        if previous.contains(call.call_id) { fail .InvalidResponse }
+    }
+    result
+}
+
+pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> Completion
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    provide { Curl } { respond_with(model, credential, input, tools)? }
+}
+
+priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion
+    needs { Transport, std.sys.Clock } fails { Error } {
+    let input: Vec<Item> = []
+    for msg in messages { input.push(.Message(msg.clone())) }
+    let result = respond_with(model, credential, input, [])?
+    if result.text.is_empty() { fail .InvalidResponse }
+    result.calls.clear()
+    result
 }
 
 /// Send the conversation once to the selected provider. Never refresh or fall back.

@@ -1,0 +1,50 @@
+namespace tui
+
+test "login selector matches the inline layout and moves its single highlight" {
+    let m = Menu {
+        title: "Select authentication method:"
+        labels: ["Sign in with an account", "Sign in with an API key"]
+    }
+    m.apply(.Down)
+    let screen = m.render(80, 24)
+    assert screen.starts_with("\r\x1b[J")
+    assert screen.contains("Select authentication method:$RESET\r\n\r\n  Sign in with an account\r\n")
+    assert screen.contains("$LAVENDER→ Sign in with an API key$RESET\r\n")
+    assert screen.contains("↑↓ move   Enter select   Esc cancel")
+    assert screen.ends_with("\r\x1b[4A")
+    m.apply(.Escape)
+    assert m.index == 1
+    m.apply(.Down)
+    assert m.index == 0 && m.render(80, 24).contains("→ Sign in with an account$RESET")
+    m.apply(.Up)
+    assert m.index == 1
+}
+
+test "menu keeps current item visible even when only one row fits" {
+    let m = Menu { title: "Models\n\x1b[2J", labels: ["a", "b", "c", "d", "界界界"], index: 4 }
+    let screen = m.render(8, 3)
+    assert screen.contains("→ 界界…")
+    assert screen.ends_with("\r\x1b[2A")
+    assert screen.split("\r\n").len() == 3
+    assert !screen.contains("\x1b[2J")
+    for rows in 1..7 {
+        let display = m.render(40, rows)
+        assert display.contains("→ 界界界")
+        assert display.split("\r\n").len() <= rows
+    }
+    assert m.render(0, 0).starts_with("\r\x1b[J")
+    assert !m.render(1, 2).contains("→")
+    assert m.render(40, 5).contains("Models↵␛[2J")
+}
+
+test "empty and stale menu selections are safe" {
+    let m = Menu { title: "Empty", labels: [] }
+    m.apply(.Up)
+    m.apply(.Down)
+    assert m.index == 0
+    assert m.render(40, 1).contains("Empty")
+    let stale = Menu { title: "Model", labels: ["x\n\x1b[5n"], index: 50 }
+    assert stale.render(20, 6).contains("→ x↵␛[5n")
+    stale.apply(.Down)
+    assert stale.index == 0
+}

@@ -1,0 +1,40 @@
+namespace agent
+
+/// Ask for one step only after the previous one has returned. A correction
+/// takes precedence over calls proposed before the correction arrived.
+pub fn Session.next(mut s: Session) -> Step {
+    if !s.steering.is_empty() {
+        if s.steps >= 64 { return .Limit }
+        skip_pending(mut s, "Skipped: the user changed the task.")
+        let corrections = std.mem.take(mut s.steering)
+        for text in move corrections { message(mut s, .User, move text) }
+        s.needs_reply = true
+    }
+    if s.pending.front() is .Some(call) { return .Tool(call.to_owned()) }
+    if !s.needs_reply {
+        s.running = false
+        let .Some(text) = s.followups.pop_front() else { return .Idle }
+        let _ = s.submit(move text, false)
+    }
+    if s.steps >= 64 { return .Limit }
+    s.steps += 1
+    .Model
+}
+
+pub fn Session.reply(mut s: Session, move reply: ai.Completion) {
+    if !reply.text.is_empty() { message(mut s, .Assistant, move reply.text) }
+    s.needs_reply = !reply.calls.is_empty()
+    for call in move reply.calls {
+        s.history.push(.Call(call.clone()))
+        s.pending.push_back(move call)
+    }
+}
+
+pub fn Session.result(mut s: Session, move output: str) {
+    let .Some(call) = s.pending.pop_front() else { return }
+    s.history.push(.Output { call_id: move call.call_id, output })
+}
+
+priv fn skip_pending(mut s: Session, reason: str) {
+    while !s.pending.is_empty() { s.result(reason.clone()) }
+}

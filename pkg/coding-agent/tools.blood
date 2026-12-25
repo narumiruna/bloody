@@ -1,0 +1,67 @@
+namespace coding_agent
+
+priv const INVALID: str = "Error: unknown tool or invalid arguments; check the tool schema."
+priv const OUTPUT_LIMIT: u64 = 64 * 1024
+
+pub fn tools() -> Vec<ai.Tool> {
+    [
+        ai.Tool {
+            name: "read"
+            description: "Read a UTF-8 project file at path (up to 1 MiB)."
+            parameters: ["path"]
+        }
+        ai.Tool {
+            name: "write"
+            description: "Create or replace the file at path with the full content. Creates missing parent directories."
+            parameters: ["path", "content"]
+        }
+        ai.Tool {
+            name: "edit"
+            description: "Replace exactly one occurrence of nonempty old_text with new_text in the UTF-8 file at path (up to 1 MiB)."
+            parameters: ["path", "old_text", "new_text"]
+        }
+        ai.Tool {
+            name: "bash"
+            description: "Run command in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr. Timeout: 120 s."
+            parameters: ["command"]
+        }
+    ]
+}
+
+pub fn preview(call: ai.Call) -> str {
+    let args = ai.validate_call(tools(), call) ?? return INVALID
+    let out = std.bytes.Bytes.new()
+    out.push_str(call.name)
+    args.for_each { key, value =>
+        out.push_str(" $key=")
+        std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    }
+    out.to_str() ?? INVALID
+}
+
+priv fn bounded(move text: str) -> str {
+    if text.len() <= OUTPUT_LIMIT { return move text }
+    let note = "\n[output truncated at 64 KiB]"
+    let end = text.floor_char_boundary(OUTPUT_LIMIT - note.len())
+    "${text[0..end]}$note"
+}
+
+pub fn execute(call: ai.Call, project: std.os.Fd, config_dir: str, approved: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let args = ai.validate_call(tools(), call) ?? return INVALID
+    if call.name != "read" && !approved {
+        return "Error: user denied ${call.name}; nothing ran. Respect the denial and reconsider the approach."
+    }
+    let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
+    if call.name == "bash" {
+        let command = args.get_view("command") ?? return INVALID
+        return bash(command, anchor, 120_000_000_000)
+    }
+    try { file_tool(call.name, args, anchor, config_dir)? } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => "Error: file or parent directory not found."
+            .Denied => "Error: permission denied."
+            .Invalid => "Error: expected a regular file of at most 1 MiB for read or edit."
+            _ => "Error: file operation failed. Check the path, permissions and links."
+        }
+    }
+}

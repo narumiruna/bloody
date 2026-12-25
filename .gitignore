@@ -8,4 +8,5 @@
 *.o
 *.obj
 /cli
+/bd
 /apps/cli/cli

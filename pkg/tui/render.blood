@@ -1,0 +1,101 @@
+namespace tui
+
+priv const CLEAR_BELOW: str = "\r\x1b[J"
+priv const LAVENDER: str = "\x1b[38;2;167;152;215m"
+priv const MUTED: str = "\x1b[38;2;142;148;165m"
+priv const RESET: str = "\x1b[0m"
+
+// Keep controls visible but inert. In particular, neither ESC nor its C1
+// alternatives can begin a terminal command, and bidi overrides cannot hide text.
+priv fn visible(text: str, inline: bool) -> str {
+    let out = ""
+    let cr = false
+    for c in text.chars() {
+        let skip = cr && c == 10
+        cr = c == 13
+        if skip { continue }
+        if c == 13 || c == 10 {
+            out.push(if inline { "↵" } else { "\r\n" })
+        } else if c == 9 {
+            out.push("    ")
+        } else if c == 27 {
+            out.push("␛")
+        } else if c < 32 || (c >= 127 && c <= 159) || c == 0x061c ||
+            c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) {
+            out.push("�")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Untrusted transcript text for a terminal in raw mode.
+pub fn plain(text: str) -> str { visible(text, false) }
+
+// Leave the last cell free, including when the cursor is at the end of a line.
+priv fn room(cols: u64) -> u64 { if cols > 0 { cols - 1 } else { 0 } }
+
+priv fn prefix(text: str, cells: u64) -> str {
+    let at: u64 = 0
+    let left = cells
+    while at < text.len() {
+        let cluster = std.text.cluster_in(text, at, text.len())
+        if cluster.width > left { break }
+        left -= cluster.width
+        at = cluster.end
+    }
+    text[0..at].clone()
+}
+
+priv fn label(text: str, cells: u64) -> str {
+    if cells == 0 { return "" }
+    let line = visible(text, true)
+    if std.text.str_width(line) <= cells { return line }
+    let clipped = prefix(line, cells - 1)
+    clipped.push("…")
+    clipped
+}
+
+// Work back from the caret. This keeps even a long, multiline paste on one row.
+priv fn suffix(text: str, cells: u64) -> str {
+    let at = text.len()
+    let left = cells
+    while at > 0 {
+        let prev = std.text.prev_grapheme(text, at)
+        let width = std.text.str_width(text[prev..at])
+        if width > left { break }
+        left -= width
+        at = prev
+    }
+    text[at..text.len()].clone()
+}
+
+priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64) {
+    if hidden {
+        let mask = if e.text.is_empty() { "" } else { prefix("••••••", cells) }
+        let width = std.text.str_width(mask)
+        return (move mask, width)
+    }
+    let at = cursor(e)
+    let right = visible(e.text[at..e.text.len()], true)
+    // Reserve at least the next glyph when the caret is over a wide character.
+    let first = std.text.cluster_bounded(right, 0, right.len()).width
+    let desired = std.num.min(cells, std.num.max(cells / 3, first))
+    let reserve = std.num.min(desired, std.text.str_width(right))
+    let line = suffix(visible(e.text[0..at], true), cells - reserve)
+    let width = std.text.str_width(line)
+    line.push(prefix(right, cells - width))
+    (move line, width)
+}
+
+pub fn Editor.render(e: Editor, status: str, hidden: bool, cols: u64) -> str {
+    let cells = room(cols)
+    let prompt = prefix("→ ", cells)
+    let indent = std.text.str_width(prompt)
+    let (line, caret) = editor_line(e, hidden, cells - indent)
+    let info = label(status, cells)
+    let col = 1 + indent + caret
+    "$CLEAR_BELOW$LAVENDER$prompt$RESET$line\r\n$MUTED$info$RESET\r\x1b[1A\x1b[${col}G\x1b[?25h"
+}

@@ -1,0 +1,110 @@
+# bd: a minimal terminal coding agent
+
+**Status: Draft.** `bd` is a Blood application separate from `cli` and `host`. See the [usage guide](../../README.md#bd-terminal-coding-agent) for current behavior.
+
+## Problem
+
+A developer working in a repository wants to start `bd` in the terminal, describe a change, and let the agent inspect files, edit code, and run checks. The developer needs to correct the current task or queue the next one without waiting for the agent to finish.
+
+The first use case is improving `bd` itself. A developer should be able to run `bd` in this checkout and ask it to make and verify a small change to its own source. The developer reviews the diff and decides whether to install the new build.
+
+## Goals and non-goals
+
+- Make first use possible from the terminal without manually editing configuration files.
+- Support OpenAI account sign-in and API keys. Make the active provider and model visible.
+- Keep the conversation and tool activity in one terminal view that accepts input while work is in progress.
+
+The first version does not need saved conversations, context compaction, extensions, MCP, subagents, themes, or Markdown rendering. Editing its own source does not mean that `bd` replaces its running executable or deploys changes automatically.
+
+## Requirements
+
+The following checks describe acceptance criteria for the first release.
+
+### Start `bd`
+
+Running `bd` opens a terminal UI in the current working directory. The first release has three local commands: `/login`, `/model`, and `/settings`.
+
+**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation.
+
+### Sign in and select a model
+
+`/login` opens an inline selector, not a text prompt for a credential. The arrow marks the highlighted row. Use the same selector for `/model`.
+
+```text
+Select authentication method:
+
+  Sign in with an account
+→ Sign in with an API key
+```
+
+| Requirement | Acceptance check |
+| --- | --- |
+| Use `↑` and `↓` to move, `Enter` to confirm, and `Esc` to cancel. | Move between the two options. The arrow and highlight move together. Cancel either selector and verify the active provider, model, and stored credentials are unchanged. |
+| **Sign in with an account** uses OpenAI Codex OAuth (`openai-codex`). | Complete browser authorization and return to `bd`. A request uses the new account. An invalid callback leaves any previous login intact. When the credential expires, refresh it and save the rotated credential before the next request. |
+| **Sign in with an API key** uses the OpenAI API (`openai`). | Enter a key without displaying it. A request uses this provider, not Codex. If authentication fails, the UI explains how to sign in again without printing the key or silently switching providers. |
+| `/model` lists the active provider's models and indicates the current selection. | Select a different model. Verify that the UI and the next request use its ID. If the account cannot use it, show the error and let the user select another model. |
+
+### Manage settings
+
+`/settings` opens an in-terminal settings view. The proposed first version shows the active provider, sign-in method, and model. Selecting the model opens the same picker as `/model`.
+
+| Requirement | Acceptance check |
+| --- | --- |
+| `/settings` works before and after sign-in without exposing credentials. | Before login, open `/settings` and verify it indicates that no account is connected. After login, verify it shows the selected provider, sign-in method, and model, but no key or token. |
+| `/settings` and `/model` use the same saved selection. | Change the model from `/settings` and open `/model`. The new model is highlighted. Press `Esc` without confirming another change. The saved selection stays unchanged. |
+| Keep user configuration under `~/.bd/`. Remember the provider and model in `~/.bd/settings.json`. | Restart `bd` in another repository. The same provider and model are selected. No credentials appear in `settings.json` or the project directory. |
+| Keep credentials separate from settings and conversation content. | Sign in with each method. Verify that the two records do not overwrite each other and that keys, tokens, and callback URLs do not appear in the transcript, model input, or logs. |
+
+Proposed storage: `~/.bd/auth.json` holds one credential per provider. On Linux, use owner-only permissions for the directory (`0700`) and both files (`0600`). The credential file contains plaintext secrets, not encrypted storage.
+
+Example `~/.bd/settings.json` (not a default model choice):
+
+```json
+{
+  "provider": "openai-codex",
+  "model": "gpt-6.3-astra"
+}
+```
+
+### Complete a coding task
+
+`bd` shows which tool the model requested and whether it succeeded. It sends the result back to the model so the model can decide what to do next. A failed tool call is not a successful change.
+
+| Tool | Requirement and acceptance check |
+| --- | --- |
+| `read` | Read a text file. Verify the model receives its contents, including Unicode. A missing file returns an error and does not create a file. |
+| `write` | Create or replace a file with the supplied content. Verify the resulting bytes and confirm an unrelated file is unchanged. |
+| `edit` | Replace one exact match. Verify that surrounding text is unchanged. If the old text is missing or ambiguous, report the problem and leave the file unchanged. |
+| `bash` | Run a command in the working directory. Verify the model receives output and exit status for both a passing check and a failing check. |
+
+**Loop check:** In a disposable checkout, use scripted model responses to request a read, an edit, and a test. Return a failing test result, then request a correction and a second test. Verify that each result reaches the corresponding call exactly once, the agent can correct its edit, and the final reply reports the actual test outcome.
+
+### Steer or queue work
+
+The proposed shortcuts distinguish a correction to the current task (**steer**) from a separate task (**follow-up**).
+
+| Action | Acceptance check |
+| --- | --- |
+| `Enter` while idle sends a new task. | Submit a prompt. The UI shows that work has started and continues to accept input. |
+| `Enter` while busy steers the current task. | While a tool is running, send “Stop editing and explain the failure.” The UI acknowledges the correction. After the running operation returns, the model receives it before another tool starts. Already completed work is not undone. |
+| `Alt+Enter` while busy queues a follow-up. | Queue two requests, then send a steer. The steer affects the current task. The queued requests start in submission order, one at a time, after the preceding task finishes. Neither is sent as a correction. |
+
+## Success measures
+
+The release demonstration is a developer using `bd` to improve `bd` in a disposable checkout. Start from a working build, sign in, choose a model, and ask:
+
+> Show the path to the active settings file in `/settings`. Add a test for the displayed path, then run the workspace checks.
+
+The developer can inspect a focused diff, see the new test and its result, and verify the path in `/settings` after rebuilding and restarting `bd`. No manual source edit is needed. The agent distinguishes passed, failed, and unrun checks. Follow the [workspace test prerequisites](../../README.md#development) when evaluating the result.
+
+## Dependencies and implementation choices
+
+The existing [`pkg/ai`](../../pkg/ai) provides [OpenAI credentials and text generation](../../README.md#generate-text-from-a-blood-application) and [per-provider model catalogs](../../pkg/ai/models.blood). Catalog membership does not guarantee account access. The agent uses the [Responses interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
+
+Package responsibilities: `apps/bd` owns commands, settings, and integration; `pkg/tui` owns terminal input, rendering, and selectors; `pkg/agent` owns the conversation, execution loop, and queues; `pkg/coding-agent` supplies the coding instructions and four tools.
+
+First-version choices:
+
+1. Allow regular project-file reads and require confirmation for each write, edit, and shell command. [File and output limits](../../README.md#what-bd-can-access) do not sandbox Bash. An approved command can access files outside the repository, including `~/.bd/`.
+2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
+3. On cancellation, an unrecoverable model error, or the task limit, show undispatched inputs and clear the queues. Let the model handle individual tool failures.

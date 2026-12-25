@@ -1,0 +1,93 @@
+namespace coding_agent
+
+test "an edit detects replacement of the file between read and publication" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-replace") { root =>
+            let path = "$root/file"
+            std.sys.write_text(path, "old text")?
+            let snapshot = std.sys.Fs.lstat(path)?
+            let args: Map<str, str> = Map.new()
+            args.insert("old_text", "old")
+            args.insert("new_text", "new")
+            std.sys.write_text(path, "unrelated update")?
+            assert edit_file(path, "old text", args, snapshot)?.starts_with("Error: file changed")
+            assert std.sys.Fs.read_text(path)? == "unrelated update"
+            assert std.sys.Fs.list(root)?.len() == 1
+        }?
+    }
+}
+
+test "project boundaries, config directory and links are checked before file operations" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-paths") { base =>
+            let root = "$base/project"
+            std.sys.Fs.create_dir(root)?
+            assert run(root, "write", r#"{"path":".bd/deep/f","content":"bad"}"#).starts_with("Error: ")
+            assert !std.sys.Fs.exists("$root/.bd")?
+            std.sys.Fs.create_dir("$root/.bd")?
+            std.sys.write_text("$root/.bd/private", "private")?
+            std.sys.write_text("$base/outside", "outside")?
+            std.sys.Fs.symlink(base, "$root/escape")?
+            std.sys.Fs.symlink("$base/outside", "$root/link")?
+            std.sys.Fs.symlink("$base/missing", "$root/dangling")?
+            std.sys.Fs.symlink("$root/.bd", "$root/config")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$root/.bd/private"), std.path.OsPath.from_str("$root/hard"))?
+            for path in [
+                "../outside", "$base/outside", "escape/outside", "link", "hard", "config/private",
+                ".bd", "./.bd//private", "$root/.bd/private", "escape", "dangling", ".", ""
+            ] {
+                assert run(root, "read", "{\"path\":\"$path\"}", false).starts_with("Error: ")
+                assert run(root, "write", "{\"path\":\"$path\",\"content\":\"bad\"}").starts_with("Error: ")
+                assert run(root, "edit", "{\"path\":\"$path\",\"old_text\":\"i\",\"new_text\":\"X\"}").starts_with("Error: ")
+            }
+            for path in ["escape/new/f", "dangling/f", ".bd/new/f", "config/new/f", "new/../f"] {
+                assert run(root, "write", "{\"path\":\"$path\",\"content\":\"bad\"}").starts_with("Error: ")
+            }
+            assert !std.sys.Fs.exists("$base/new")?
+            assert !std.sys.Fs.exists("$base/missing")?
+            assert !std.sys.Fs.exists("$root/.bd/new")?
+            assert !std.sys.Fs.exists("$root/new")?
+            assert std.sys.Fs.read_text("$base/outside")? == "outside"
+            assert std.sys.Fs.read_text("$root/.bd/private")? == "private"
+            assert run(root, "write", r#"{"path":".bd-other/f","content":"allowed"}"#).starts_with("Wrote")
+            assert run(root, "read", "{\"path\":\"$root/.bd-other/f\"}") == "allowed"
+        }?
+    }
+}
+
+test "read and edit reject directories, invalid UTF-8 and oversized files; read truncates on a character boundary" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-size") { root =>
+            let path = "$root/f"
+            let read = r#"{"path":"f"}"#
+            let edit = r#"{"path":"f","old_text":"a","new_text":"b"}"#
+            std.sys.Fs.create_dir(path)?
+            assert run(root, "read", read).starts_with("Error: ")
+            assert run(root, "write", r#"{"path":"f","content":"bad"}"#).starts_with("Error: ")
+            std.sys.Fs.remove(path)?
+            assert run(root, "bash", r#"{"command":"mkfifo f"}"#).starts_with("Exit status: 0")
+            assert run(root, "read", read).starts_with("Error: ")
+            assert run(root, "write", r#"{"path":"f","content":"bad"}"#).starts_with("Error: ")
+            std.sys.Fs.remove(path)?
+            std.sys.write_text(path, "Error: diagnostic")?
+            assert run(root, "read", read) == "File contents:\nError: diagnostic"
+            std.sys.Fs.write(path, [255])?
+            assert run(root, "read", read).starts_with("Error: ")
+            assert run(root, "edit", edit).starts_with("Error: ")
+            let body = "a${std.text.repeat("🌏", FILE_LIMIT / 4 - 1)}xyz"
+            std.sys.write_text(path, body)?
+            let result = run(root, "read", read)
+            assert result.len() <= OUTPUT_LIMIT
+            assert result.starts_with("a🌏")
+            assert result.contains("truncated")
+            let grow = r#"{"path":"f","old_text":"a","new_text":"ab"}"#
+            assert run(root, "edit", grow).starts_with("Error: ")
+            assert std.sys.Fs.read_text(path)? == body
+            assert run(root, "edit", edit).starts_with("Edited")
+            std.sys.write_text(path, "${body}x")?
+            assert run(root, "read", read).starts_with("Error: ")
+            assert run(root, "edit", edit).starts_with("Error: ")
+            assert std.sys.Fs.read_text(path)? == "${body}x"
+        }?
+    }
+}

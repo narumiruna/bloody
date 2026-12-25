@@ -1,0 +1,246 @@
+namespace bd
+
+priv fn key_settings() -> Settings { Settings { provider: "openai", model: "gpt-5.4-mini" } }
+priv fn account_settings() -> Settings { Settings { provider: "openai-codex", model: "gpt-6.3-astra" } }
+priv fn fake_key() -> ai.Credential { .ApiKey { key: "sk-FAKE" } }
+priv fn fake_account() -> ai.Credential { .OAuth { access: "OLD", refresh: "BEFORE", expires: 1, account_id: "A" } }
+priv fn rotated_account() -> ai.Credential { .OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "A" } }
+
+test "private storage starts empty and remembers independent provider records" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir("${home.path()}/.")?
+        assert dir == home.join(".bd")?
+        assert (std.sys.Fs.lstat(dir)?.mode & 0o7777) == 0o700
+        assert load_settings(dir)? == Settings {}
+        assert std.sys.Fs.list(dir)?.is_empty()
+        assert (try current_credential(dir, .OpenAI, .Some(identity(fake_key())))) is .Err(.LoginRequired)
+        save_login(dir, key_settings(), fake_key())?
+        assert (try current_credential(dir, .OpenAICodex, .Some(identity(fake_account())))) is .Err(.LoginRequired)
+        let old = std.sys.Fs.lstat("$dir/auth.json")?
+        save_login(dir, account_settings(), fake_account())?
+        assert std.sys.Fs.lstat("$dir/auth.json")?.inode != old.inode
+        for file in ["settings.json", "auth.json"] {
+            assert (std.sys.Fs.lstat("$dir/$file")?.mode & 0o7777) == 0o600
+        }
+        let reopened = open_dir(home.path())?
+        assert load_settings(reopened)? == account_settings()
+        assert std.sys.Fs.read_text("$dir/settings.json")? == std.json.encode(account_settings())
+        assert current_credential(reopened, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+        assert current_credential(reopened, .OpenAICodex, .Some(identity(fake_account())))? == fake_account()
+        let records = std.sys.Fs.read_text("$dir/auth.json")?
+        let entries = std.json.Cursor.new(records)
+        assert entries.field("openai")?.decode<ai.Credential>()? == fake_key()
+        assert entries.field("openai-codex")?.decode<ai.Credential>()? == fake_account()
+    }
+}
+
+test "old model IDs remain editable but invalid settings and failed logins never replace data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let old = Settings { provider: "openai", model: "retired-model" }
+        save_login(dir, old, fake_key())?
+        assert load_settings(dir)? == old
+        let auth = std.sys.Fs.read_text("$dir/auth.json")?
+        save_settings(dir, key_settings())?
+        assert (try save_login(dir, account_settings(), fake_key())) is .Err(.InvalidAuth)
+        assert (try save_login(dir, key_settings(), .ApiKey { key: "" })) is .Err(.InvalidAuth)
+        assert (try save_settings(dir, account_settings())) is .Err(.InvalidSettings)
+        assert load_settings(dir)? == key_settings()
+        for bad in ["{", "{}", r#"{"provider":"other","model":"x"}"#, r#"{"provider":"openai"}"#] {
+            std.sys.write_text("$dir/settings.json", bad)?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+            assert (try save_settings(dir, key_settings())) is .Err(.InvalidSettings)
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.InvalidSettings)
+            assert std.sys.Fs.read_text("$dir/settings.json")? == bad
+        }
+        assert std.sys.Fs.read_text("$dir/auth.json")? == auth
+    }
+}
+
+test "corrupt or mismatched auth cannot be read or silently replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        for bad in [
+            "NOT_JSON_SECRET", "{}{}", r#"{"openai":{"type":"api_key","key":""}}"#,
+            r#"{"other":{"type":"api_key","key":"SECRET"}}"#,
+            r#"{"openai-codex":{"type":"api_key","key":"SECRET"}}"#,
+            r#"{"openai":{"type":"api_key","key":"A"},"openai":{"type":"api_key","key":"B"}}"#
+        ] {
+            std.sys.write_text("$dir/auth.json", bad)?
+            assert (try current_credential(dir, .OpenAI, .Some(identity(fake_key())))) is .Err(.InvalidAuth)
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.InvalidAuth)
+            assert std.sys.Fs.read_text("$dir/auth.json")? == bad
+        }
+        assert load_settings(dir)? == key_settings()
+    }
+}
+
+priv fn change_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "storage rejects symlinks and unsafe modes on the directory and both files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        for file in ["settings.json", "auth.json"] {
+            let path = "$dir/$file"
+            change_mode(path, 0o644)?
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.UnsafePermissions)
+            change_mode(path, 0o600)?
+            let target = home.join(file)?
+            std.sys.Fs.rename(path, target)?
+            std.sys.Fs.symlink(target, path)?
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.UnsafePermissions)
+            assert std.sys.Fs.read_link(path)? == target
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(path))?
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.UnsafePermissions)
+            std.sys.Fs.remove(target)?
+        }
+        change_mode(dir, 0o755)?
+        assert (try open_dir(home.path())) is .Err(.UnsafePermissions)
+        assert (try load_settings(dir)) is .Err(.UnsafePermissions)
+        change_mode(dir, 0o700)?
+        let target = home.join("elsewhere")?
+        std.sys.Fs.rename(dir, target)?
+        std.sys.Fs.symlink(target, dir)?
+        assert (try open_dir(home.path())) is .Err(.UnsafePermissions)
+        assert (try save_settings(dir, key_settings())).is_err()
+        assert load_settings(target)? == key_settings()
+    }
+}
+
+test "expired OAuth refresh holds the lock and persists the entire rotation before reuse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        save_login(dir, account_settings(), fake_account())?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        let probe = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move probe)
+        let before = std.sys.Fs.lstat("$dir/auth.json")?
+        let stale = try current_credential_with(dir, .OpenAICodex, .Some(std.crypto.sha256("different"))) { _ =>
+            assert false
+            .Err(.TransportFailed)
+        }
+        assert stale is .Err(.LoginChanged)
+        assert std.sys.Fs.lstat("$dir/auth.json")? == before
+        for error in [ai.Error.TransportFailed, ai.Error.InvalidToken] {
+            let failed = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Err(error) }
+            assert failed is .Err(.LoginRequired)
+            let retry = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
+            assert retry is .Err(.LoginRequired)
+            assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+            save_login(dir, account_settings(), fake_account())?
+        }
+        let other = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ =>
+            .Ok(.OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "OTHER" })
+        }
+        assert other is .Err(.LoginRequired)
+        save_login(dir, account_settings(), fake_account())?
+        let original = saved_identity(dir, "openai-codex")?
+        let fresh = current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { old =>
+            assert old == fake_account()
+            assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+            .Ok(rotated_account())
+        }?
+        assert fresh == rotated_account() && original == .Some(identity(fresh))
+        assert current_credential(open_dir(home.path())?, .OpenAICodex, .Some(identity(fake_account())))? == fresh
+        assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+        assert !std.sys.Fs.read_text("$dir/auth.json")?.contains("BEFORE")
+    }
+}
+
+priv layer FailSecondRename: std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if count.fetch_add(1, .Relaxed) == 1 { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv layer FailDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+    ..
+}
+
+test "a model change stays visible after publication even if the directory sync fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        provide { FailDirectorySync } {
+            select_model(mut app, "gpt-5.4-mini")
+        }
+        assert app.settings == key_settings()
+        assert load_settings(app.dir)? == app.settings
+        assert app.transcript.contains("could not sync")
+        assert status(app).contains("gpt-5.4-mini")
+    }
+}
+
+test "a failed login publication restores the selection and leaves the previous key usable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        provide { FailSecondRename } {
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.StorageUnavailable)
+        }
+        assert load_settings(dir)? == key_settings()
+        provide { FailDirectorySync } {
+            assert (try save_login(dir, account_settings(), fake_account())) is .Err(.StorageUnavailable)
+            let next = ai.Credential.ApiKey { key: "sk-replacement" }
+            assert (try save_login(dir, key_settings(), next)) is .Err(.LoginUncertain)
+        }
+        assert load_settings(dir)? == key_settings()
+        assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+        assert (try current_credential(dir, .OpenAICodex, .Some(identity(fake_account())))) is .Err(.LoginRequired)
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+test "failure to publish rotated tokens requires another login without replaying stale tokens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        save_login(dir, account_settings(), fake_account())?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        provide { FailDirectorySync } {
+            let result = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ =>
+                assert false
+                .Err(.TransportFailed)
+            }
+            assert result is .Err(.LoginRequired)
+        }
+        assert saved_identity(dir, "openai-codex")?.is_none()
+        save_login(dir, account_settings(), fake_account())?
+        provide { FailSecondRename } {
+            let result = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
+            assert result is .Err(.LoginRequired)
+        }
+        let retry = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
+        assert retry is .Err(.LoginRequired)
+        assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+    }
+}

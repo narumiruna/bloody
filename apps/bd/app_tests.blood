@@ -1,0 +1,68 @@
+namespace bd
+
+priv fn sample_app() -> App {
+    App {
+        dir: "/config", config_path: "/config", binding: .Some(identity(fake_key()))
+        settings: Settings { provider: "openai", model: "gpt-5.4" }
+    }
+}
+
+test "slash commands stay local; cancelled sign-in never exposes credentials or changes the model" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = sample_app()
+        for command in ["/login", "/settings", "/model", "/unknown"] {
+            submit(mut app, command, false)
+            on_key(mut app, .Escape)
+            assert app.screen is .Chat
+        }
+        submit(mut app, "/login", false)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Text("sk-test-secret"))
+        assert app.screen is .ApiKey
+        on_key(mut app, .Escape)
+        assert app.editor.text.is_empty() && !app.transcript.contains("sk-test-secret")
+        assert app.settings.model == "gpt-5.4" && app.session.history.len() == 1
+        assert !app.session.busy() && app.job.is_none()
+    }
+}
+
+test "busy commands do not alter model, steers and follow-ups are cancelled on failure" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        submit(mut app, "read first", false)
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { model, .. }) && model.id == "gpt-5.4"
+        submit(mut app, "/model", false)
+        submit(mut app, "next", true)
+        submit(mut app, "correction", false)
+        assert app.screen is .Chat && app.session.queued() == 2
+        receive(mut app, .Error(explain(.Http { status: 401 })))
+        schedule(mut app)
+        assert app.job.is_none() && !app.session.busy()
+        assert app.transcript.contains("not sent") && app.transcript.contains("correction")
+        assert app.transcript.contains("/login")
+    }
+}
+
+test "approval is never reused by the next call and Esc denies the request" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = sample_app()
+        submit(mut app, "change", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        let cmd = ai.Call { name: "bash", call_id: "cmd", arguments: r#"{"command":"printf ok"}"# }
+        let file = ai.Call { name: "write", call_id: "file", arguments: r#"{"path":"a","content":"ok"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [cmd, file] }))
+        schedule(mut app)
+        assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "cmd" && approved
+        receive(mut app, .Tool("ok"))
+        schedule(mut app)
+        assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
+        on_key(mut app, .Escape)
+        assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "file" && !approved
+    }
+}

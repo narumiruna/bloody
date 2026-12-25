@@ -1,0 +1,11 @@
+Package {
+    name: "bd"
+    entry: "bd.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "ai", caps: [.Clock, .Process, .Random] }
+        Dep { name: "agent", caps: [.Clock, .Process, .Random] }
+        Dep { name: "coding_agent", caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "tui", caps: [.Stdio, .Tty, .Scheduler] }
+    ]
+}

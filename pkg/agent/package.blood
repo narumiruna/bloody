@@ -1,0 +1,5 @@
+Package {
+    name: "agent"
+    caps: [.Clock, .Process, .Random]
+    deps: [Dep { name: "ai", caps: [.Clock, .Process, .Random] }]
+}
