@@ -78,6 +78,45 @@ test "known array items keep resolver types across loops and Promise groups" {
     assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
 }
 
+test "missing fields and intrinsic resolver results cannot replace a fulfillment" {
+    for value in ["[].missing", "Promise.withResolvers().resolve(1)", "Promise.withResolvers().reject()",
+                  "resolve(1)", "await Promise.try(resolve)", "await Promise.resolve().then(resolve)"] {
+        let source = "await Tools.lookup(1); let resolve=Promise.withResolvers().resolve; let kit=await Promise.resolve(Promise.withResolvers()).then($value); Tools.lookup(kit.resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let valid = "let box={resolve:()=>n=>2}; let n=await Promise.resolve(1).then(box.resolve()); Tools.lookup(n)"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "Promise groups distinguish known reasons from possible fulfillments" {
+    for expr in ["(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason",
+                 "(await Promise.allSettled([Promise.reject(Promise.withResolvers()).then()]))[0].reason",
+                 "await Promise.any([Promise.reject(0),Promise.withResolvers()])"] {
+        let source = "await Tools.lookup(1); let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    for expr in ["(await Promise.allSettled([Promise.reject({resolve:2})]))[0].reason",
+                 "await Promise.any([Promise.reject(Promise.withResolvers()),{resolve:2}])",
+                 "await Promise.reject(Promise.withResolvers()).catch(() => ({resolve:2}))"] {
+        let (_, call) = start(compile("let {resolve}=$expr; Tools.lookup(resolve)", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+}
+
+test "equivalent literal fields survive iteration, selection and races" {
+    let prefix = "await Tools.lookup(1); let xs=[{resolve:Promise.withResolvers().resolve},{resolve:Promise.withResolvers().resolve}]; "
+    for tail in ["for k in xs { let {resolve}=k; Tools.lookup(resolve) }; 1",
+                 "let {resolve}=await Promise.race(xs); Tools.lookup(resolve)",
+                 "Tools.lookup(xs.find(x=>true).resolve)", "Tools.lookup(xs.filter(x=>true)[0].resolve)",
+                 "Tools.lookup([xs[0]].reduce((x,y)=>x).resolve)"] {
+        assert codec_error(try compile("$prefix$tail", lookup_tools())) == "argument_type"
+    }
+    let different = "let xs=[{resolve:2},{resolve:Promise.withResolvers().resolve}]; let {resolve}=await Promise.race(xs); Tools.lookup(resolve)"
+    let (_, call) = start(compile(different, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)

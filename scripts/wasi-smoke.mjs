@@ -140,6 +140,11 @@ function smoke(workers) {
     'await Promise.resolve(Promise.withResolvers()).catch(await Promise.resolve(undefined))',
     '{resolve: Promise.withResolvers().resolve}',
     '[Promise.withResolvers()][0]',
+    'await Promise.resolve(Promise.withResolvers()).then([].missing)',
+    'await Promise.resolve(Promise.withResolvers()).then(Promise.withResolvers().resolve(1))',
+    '(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason',
+    'await Promise.any([Promise.reject(0),Promise.withResolvers()])',
+    'await Promise.race([{resolve:Promise.withResolvers().resolve},{resolve:Promise.withResolvers().resolve}])',
   ]) {
     const program = start(`await Tools.lookup(1); let {resolve}=${expr}; Tools.lookup(resolve)`);
     both([{ ...program, op: 'check' }, failed('argument_type')], [program, failed('argument_type')]);
