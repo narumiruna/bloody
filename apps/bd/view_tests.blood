@@ -230,7 +230,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     app.transcript.push_compact("  ✓ Bash   git status")
     app.transcript.push_markdown("  bd", "1. **完成**")
     let view = frame(mut app, 88, 48)
-    assert view.contains("中文.md$RESET\r\n\x1b[38;2;142;148;165m  ✓ Bash")
+    assert view.contains("中文.md$RESET\r\n${DIM}  ✓ Bash")
     assert view.contains("git status$RESET\r\n\r\n\x1b[38;2;167;152;215m  bd$RESET\r\n1. \x1b[1m完成$RESET")
     assert view.split("${DIVIDER}─").len() == 2 && view.contains("\x1b[2;1H${DIVIDER}─")
     assert view.contains("\x1b[47;1H\x1b[48;2;56;52;72m")
