@@ -29,6 +29,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
     match job {
         .Model { model, input, binding } => {
             let credential = try { current_credential(dir, model.provider, binding)? } catch {
+                StorageError.StorageBusy => return .Error(BUSY_MESSAGE)
                 StorageError.LoginRequired => return .SignedOut("Use /login to sign in again.")
                 StorageError.LoginChanged => return .SignedOut("The login changed. Use /login to start a fresh conversation.")
                 e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")

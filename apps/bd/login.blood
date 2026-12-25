@@ -36,7 +36,8 @@ priv fn signed_in(mut app: App, credential: ai.Credential) needs { std.sys.Fs } 
             app.settings = Settings {}
             app.session = agent.Session.new(coding_agent.prompt())
         }
-        line(mut app, "  ! ", "Could not save login: $e. Check ~/.bd and use /login again.")
+        if e is .StorageBusy { line(mut app, "  ! ", BUSY_MESSAGE) }
+        else { line(mut app, "  ! ", "Could not save login: $e. Check ~/.bd and use /login again.") }
         return
     }
     app.binding = .Some(identity(credential))

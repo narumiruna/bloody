@@ -18,7 +18,10 @@ priv enum StorageError {
     LoginUncertain
     LoginChanged
     StorageUnavailable
+    StorageBusy
 }
+
+priv const BUSY_MESSAGE: str = "Another bd is using ~/.bd. Try again."
 
 priv const STORAGE_LIMIT: u64 = 1024 * 1024
 
@@ -42,7 +45,10 @@ priv fn lock_dir(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.
     let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     errdefer std.sys.Fs.close_quiet(move fd)
     check_dir(std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable)?
-    std.sys.Fs.lock(fd, mode) ?? fail .StorageUnavailable
+    if (try std.sys.Fs.lock(fd, mode)) is .Err(e) {
+        if e.kind == .WouldBlock { fail .StorageBusy }
+        fail .StorageUnavailable
+    }
     move fd
 }
 
@@ -96,14 +102,14 @@ priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Storag
 }
 
 priv fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
-    let lock = lock_dir(dir, .Shared)?
+    let lock = lock_dir(dir, .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     read_settings(directory_path(lock))?
 }
 
 priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { StorageError } {
     let _ = settings_provider(settings)?
-    let lock = lock_dir(dir, .Exclusive)?
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
     let old = read_settings(root)?
@@ -151,7 +157,7 @@ priv fn identity(credential: ai.Credential) -> [u8; 32] {
 
 priv fn saved_identity(dir: str, provider: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { StorageError } {
     if provider.is_empty() { return .None }
-    let lock = lock_dir(dir, .Shared)?
+    let lock = lock_dir(dir, .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let auth = read_auth(directory_path(lock))?
     let .Some(saved) = auth.get_view(provider) else { return .None }
@@ -160,7 +166,7 @@ priv fn saved_identity(dir: str, provider: str) -> Option<[u8; 32]> needs { std.
 
 priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) needs { std.sys.Fs } fails { StorageError } {
     check_credential(settings_provider(settings)?, credential)?
-    let lock = lock_dir(dir, .Exclusive)?
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
     let old = read_settings(root)?
@@ -198,7 +204,7 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
 priv fn current_credential_with(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>,
     refresh: ai.Credential -> Result<ai.Credential, ai.Error>)
     -> ai.Credential needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
-    let lock = lock_dir(dir, .Exclusive)?
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
     let auth = read_auth(root)?

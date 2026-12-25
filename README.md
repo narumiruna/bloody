@@ -326,7 +326,7 @@ bd
 ### First session
 
 1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
-   - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server.
+   - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
 2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method and model and opens the same model picker.
 3. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
@@ -338,7 +338,7 @@ bd
 | Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
 | Ctrl+D | Exit. |
 
-The three commands are local. Use them while idle. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
+The three commands are local. Use them while idle. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
 
 ### What bd can access
 

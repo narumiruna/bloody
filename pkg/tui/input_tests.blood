@@ -25,6 +25,20 @@ test "keyboard distinguishes isolated Esc, Alt Enter, CSI and application keys a
     assert k.feed("") == [Key.Escape]
 }
 
+test "a paste arriving after Escape cancelled a field cannot enter the next field" {
+    let k = Keyboard.new()
+    assert k.feed("\x1b").is_empty()
+    assert k.feed([]) == [Key.Escape]
+    assert k.feed("[2").is_empty()
+    assert k.feed("00~sk-test\r\n\x1b[20").is_empty()
+    assert k.feed("1~\r") == [Key.Enter]
+    assert k.feed("next") == [Key.Text("next")]
+    assert k.feed("\x1b").is_empty()
+    assert k.feed([]) == [Key.Escape]
+    assert k.feed("[20").is_empty()
+    assert k.feed("1]") == [Key.Text("[201]")]
+}
+
 test "keyboard maps line editing and control keys, with just one Enter for CRLF" {
     let k = Keyboard {}
     let bytes: Vec<u8> = [1, 5, 8, 127, 21, 3, 4, 13]

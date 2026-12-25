@@ -98,6 +98,10 @@ pub fn main() -> u8 {
             run(mut app)?
             0
         } catch {
+            StorageError.StorageBusy => {
+                std.sys.Stdio.eprintln(BUSY_MESSAGE)
+                1
+            }
             StorageError.ConfigChanged => {
                 std.sys.Stdio.eprintln("The ~/.bd directory changed. Restart bd.")
                 1

@@ -12,6 +12,7 @@ pub struct Keyboard {
     priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     priv escape: str = ""
     priv paste: bool = false
+    priv late_escape: bool = false
     priv after_cr: bool = false
 }
 
@@ -82,6 +83,7 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
     let keys: Vec<Key> = []
     if bytes.is_empty() && k.pending_escape() {
         k.escape = ""
+        k.late_escape = true
         return [.Escape]
     }
     for b in bytes {
@@ -90,9 +92,26 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
             if b == '~' && std.bytes.ends_with(k.buffer, PASTE_END) {
                 k.buffer.truncate(k.buffer.len() - PASTE_END.len())
                 k.paste = false
-                k.flush_text(mut keys, false)
+                if k.late_escape {
+                    k.buffer.clear()
+                    k.late_escape = false
+                } else { k.flush_text(mut keys, false) }
             }
             continue
+        }
+        // A lone Esc may already have closed a hidden field. Discard a paste
+        // whose opening marker was split across that timeout.
+        if k.late_escape {
+            let marker: [u8] = "[200~"
+            if b == marker[k.buffer.len()] {
+                k.buffer.push_byte(b)
+                if k.buffer.len() == marker.len() {
+                    k.buffer.clear()
+                    k.paste = true
+                }
+                continue
+            }
+            k.late_escape = false
         }
         let skip = k.after_cr && b == 10
         k.after_cr = false
@@ -116,6 +135,6 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
             _ => {}
         }
     }
-    if !k.paste { k.flush_text(mut keys, true) }
+    if !k.paste && !k.late_escape { k.flush_text(mut keys, true) }
     keys
 }

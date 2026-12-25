@@ -1,6 +1,7 @@
 """Linux PTY smoke test: run a built bd with no network, private HOME and scripted curl."""
 
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,38 @@ def run(t):
     t.expect("••••••")
     t.send(ENTER)
     t.expect("Key saved")
+    for choice, prompt in [(DOWN, "API key (hidden)"), (b"", "Paste redirect URL")]:
+        t.send("/login\r")
+        t.expect("Select authentication method:")
+        t.send(choice + ENTER)
+        t.expect(prompt)
+        t.send(ESC)
+        t.expect("openai / gpt-5.4-mini ")
+        t.send("[200~sk-late-paste\x1b[201~\r")
+        t.send("/settings\r")
+        t.expect("→ Model")
+        assert b"sk-late-paste" not in t.transcript
+        assert not (t.root / "request").exists()
+        t.send(ESC)
+        t.expect("openai / gpt-5.4-mini ")
+
+    # Simulate a refresh in another process. The editor must remain responsive.
+    lock = os.open(t.root / "home/.bd", os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        t.send("/model\r")
+        t.expect("Select model")
+        t.send(UP + ENTER)
+        t.expect("Another bd is using ~/.bd")
+        t.send("/login\r")
+        t.expect("Select authentication method:")
+        t.send(DOWN + ENTER)
+        t.expect("API key (hidden)")
+        t.send("sk-busy\r")
+        t.expect("Another bd is using ~/.bd")
+        t.expect("openai / gpt-5.4-mini ")
+    finally:
+        os.close(lock)
     t.send("/settings\r")
     t.expect("→ Model")
     t.send(ENTER)
@@ -316,7 +349,7 @@ def run(t):
     assert termios.tcgetattr(t.slave) == t.before
     assert not (t.root / "request").exists()
     for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code",
-                   b"sk-replaced-private", b"sk-original-session", b"/auth/callback?code"):
+                   b"sk-replaced-private", b"sk-original-session", b"sk-busy", b"/auth/callback?code"):
         assert secret not in t.transcript
 
 

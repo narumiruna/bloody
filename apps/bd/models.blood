@@ -31,7 +31,7 @@ priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
         if e is .SettingsNotSynced {
             line(mut app, "  ! ", "Model changed, but bd could not sync ~/.bd. A crash may lose this change.")
         } else {
-            line(mut app, "  ! ", "Cannot save settings: $e")
+            line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save settings: $e" })
             return
         }
     }
