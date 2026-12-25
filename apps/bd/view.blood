@@ -1,7 +1,7 @@
 namespace bd
 
 priv const ACCENT: str = "\x1b[38;2;197;175;253m"
-priv const DIM: str = "\x1b[38;2;160;165;182m"
+priv const DIM: str = tui.METADATA
 priv const DIVIDER: str = "\x1b[38;2;93;98;117m"
 priv const RESET: str = "\x1b[0m"
 
@@ -73,8 +73,10 @@ priv fn footer(app: App, cells: u64) -> str {
         let left = if app.session.queued() > 0 { queue.clone() } else { "Working…" }
         let narrow = "$left  $toggle  Ctrl+C stop"
         if cells >= std.text.str_width(narrow) { return narrow }
+        let minimal = "$left $toggle Ctrl+C stop"
+        if cells >= std.text.str_width(minimal) { return minimal }
         if cells >= std.text.str_width(compact) + 10 { return bar("Working…", compact, cells) }
-        return tui.label("Ctrl+C stop · $queue", cells)
+        return tui.label("Ctrl+C stop $queue", cells)
     }
     if app.binding.is_some() && cells < std.text.str_width(info) {
         if !app.transcript.is_empty() && !suggesting(app) && cells >= std.text.str_width(toggle) + 3 {

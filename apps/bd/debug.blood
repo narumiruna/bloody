@@ -5,7 +5,10 @@ namespace bd
 priv enum ToolKind { Read, Write, Edit, Bash, Unknown }
 
 @derive(Copy)
-priv enum Operation { Login, Model, Compact, Wait, Tool(ToolKind) }
+priv enum CompactTrigger { Manual, Threshold, Capacity }
+
+@derive(Copy)
+priv enum Operation { Login, Model, Compact(CompactTrigger), Wait, Tool(ToolKind) }
 
 priv fn operation(job: Job) -> Operation {
     match job {
@@ -37,6 +40,18 @@ priv struct DebugLine {
     @std.Json(omit_empty)
     tool: Option<ToolKind> = .None
     @std.Json(omit_empty)
+    trigger: str = ""
+    @std.Json(omit_empty)
+    threshold_percent: Option<u64> = .None
+    @std.Json(omit_empty)
+    context_percent: Option<u64> = .None
+    @std.Json(omit_empty)
+    generation: Option<u64> = .None
+    @std.Json(omit_empty)
+    failures: Option<u64> = .None
+    @std.Json(omit_empty)
+    retry_after_ms: Option<u64> = .None
+    @std.Json(omit_empty)
     duration_ms: Option<u64> = .None
     @std.Json(omit_empty)
     result: str = ""
@@ -49,7 +64,7 @@ priv struct DebugLine {
 }
 
 // Keep free-form text out of the log, including upstream errors and tool names.
-priv fn debug_line(event: DebugEvent) -> DebugLine needs { std.sys.Clock } {
+priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clock } {
     let entry = DebugLine { ts_ms: std.sys.Clock.wall().ns / 1_000_000, event: "" }
     let op = match event {
         .Startup => { entry.event = "startup"; return entry }
@@ -60,7 +75,25 @@ priv fn debug_line(event: DebugEvent) -> DebugLine needs { std.sys.Clock } {
     entry.event = match op {
         .Login => "login"
         .Model => "model"
-        .Compact => "compact"
+        .Compact(trigger) => {
+            entry.trigger = match trigger {
+                .Manual => "manual"
+                .Threshold => "threshold"
+                .Capacity => "capacity"
+            }
+            entry.generation = .Some(app.session.generation())
+            if event is .Start(_) { entry.threshold_percent = .Some(app.settings.compaction_threshold) }
+            if (try active_provider(app)) is .Ok(provider) && (try provider.model(app.settings.model)) is .Ok(model) {
+                entry.context_percent = .Some(input_tokens(app) * 100 / model.context_window)
+            }
+            if !(trigger is .Manual) && app.compact.failures > 0 {
+                entry.failures = .Some(app.compact.failures)
+                if app.compact.failures < 3 && app.compact.retry_at > app.compact.now {
+                    entry.retry_after_ms = .Some((app.compact.retry_at - app.compact.now) / 1_000_000)
+                }
+            }
+            "compact"
+        }
         .Wait => "capacity"
         .Tool(tool) => { entry.tool = .Some(tool); "tool" }
     }
@@ -114,7 +147,7 @@ priv fn append_debug(app: App, entry: DebugLine) needs { std.sys.Fs } fails { St
 
 priv fn log_event(mut app: App, event: DebugEvent) needs { std.sys.Fs, std.sys.Clock } {
     if !app.settings.debug { return }
-    if (try append_debug(app, debug_line(event))).is_err() && !app.debug_warned {
+    if (try append_debug(app, debug_line(app, event))).is_err() && !app.debug_warned {
         app.debug_warned = true
         // An empty transcript reserves space for the startup Bash disclosure.
         if !app.transcript.is_empty() { line(mut app, "  ! ", LOG_WARNING) }

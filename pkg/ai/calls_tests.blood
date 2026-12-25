@@ -321,3 +321,24 @@ test "Codex returns completed call items in output order without needing termina
         assert mixed.text == "你好🌏!" && mixed.calls == [read_call()]
     }
 }
+
+test "multiple calls opt in on both providers and never override disabled tools" {
+    let second = CALL_ITEM.replace("call_1", "call_2").replace("fc_1", "fc_2")
+    for p in providers() {
+        let model = p.model("gpt-6.1-sol")?
+        let credential = if p is .OpenAI { key() } else { oauth() }
+        let json = completed("$CALL_ITEM,$second")
+        let raw = if p is .OpenAI { json.clone() } else { terminal(json) }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+            let reply = respond_with(model, credential, [], functions(), false, .None, false, true)?
+            assert reply.calls.len() == 2 && reply.calls[0].call_id == "call_1" && reply.calls[1].call_id == "call_2"
+            let log = Probe.requests()
+            assert std.json.Cursor.new(log[0].body).field("parallel_tool_calls")?.as_bool()?
+            let (disabled, _, _) = request(model, credential, [], functions(), false, .None, true, true)?
+            let body = std.json.Cursor.new(disabled.body)
+            assert !body.field("parallel_tool_calls")?.as_bool()? && body.field("tool_choice")?.as_str()? == "none"
+            let (plain, _, _) = request(model, credential, [], [], false, .None, false, true)?
+            assert std.json.Cursor.new(plain.body).get_field("parallel_tool_calls")?.is_none()
+        }
+    }
+}

@@ -26,6 +26,7 @@ priv struct App {
     cols: u64 = 0
     rows: u64 = 0
     suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
+    batch: Option<Batch> = .None
     active: Option<Activity> = .None
     turn_start: Option<u64> = .None
     elapsed: u64 = 0
@@ -59,6 +60,7 @@ priv fn stop(mut app: App, reason: str) {
     app.compact.waiting = false
     app.turn_start = .None
     app.elapsed = 0
+    app.batch = .None
     app.active = .None
     app.transcript.follow()
     app.transcript.dismiss_preview()

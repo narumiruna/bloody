@@ -9,6 +9,7 @@ pub struct ToolRow {
     pub action: str = ""
     pub label: str = ""
     pub target: str = ""
+    pub flags: str = ""
     pub note: str = ""
 }
 
@@ -43,7 +44,14 @@ priv fn compact(row: ToolRow, cols: u64) -> str {
             line.push("$term in $path")
         } else { line.push(middle(target, room)) }
     }
-    if !row.note.is_empty() { line.push(": ${single_line(row.note)}") }
+    if !row.note.is_empty() {
+        // A full-width target must not lose its filename to a trailing colon.
+        let room = cols - std.num.min(cols, std.text.str_width(line))
+        if room >= 6 { line.push(": ${label(row.note, room - 2)}") }
+    } else if !row.flags.is_empty() {
+        let with_flags = "$line ${single_line(row.flags)}"
+        if std.text.str_width(with_flags) <= cols { line = move with_flags }
+    }
     label(line, cols)
 }
 

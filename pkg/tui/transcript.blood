@@ -16,6 +16,9 @@ pub struct Transcript {
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
     priv preview: Option<u64> = .None
+    // A live activity is a virtual tail of the same row index. Replacing it
+    // must not copy the entire transcript (including all earlier results).
+    priv live: str = ""
     priv message_end: u64 = 0
     priv starts: Vec<u64> = []
     priv latest: u64 = 0
@@ -28,8 +31,8 @@ pub struct Transcript {
 }
 
 pub fn Transcript.new() -> Transcript { Transcript {} }
-pub fn Transcript.is_empty(t: Transcript) -> bool { t.text.is_empty() }
-pub fn Transcript.contains(t: Transcript, s: str) -> bool { t.text.contains(s) }
+pub fn Transcript.is_empty(t: Transcript) -> bool { t.text.is_empty() && t.live.is_empty() }
+pub fn Transcript.contains(t: Transcript, s: str) -> bool { t.text.contains(s) || t.live.contains(s) }
 pub fn Transcript.scrolled(t: Transcript) -> bool { t.top.is_some() }
 pub fn Transcript.follow(mut t: Transcript) { t.top = .None; t.anchor = .None }
 
@@ -85,6 +88,26 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
             }
         }
     }
+    if !t.live.is_empty() { t.wrap_live() }
+}
+
+priv fn Transcript.wrap_live(mut t: Transcript) {
+    let base = t.text.len()
+    if !t.tight && base < t.latest { t.starts.push(base) }
+    if !t.expanded { t.starts.push(t.latest); return }
+    let at = t.latest - base
+    while at < t.live.len() {
+        t.starts.push(base + at)
+        let row = at
+        let left = t.cols
+        while at < t.live.len() {
+            if t.live.byte(at) == 13 { at += 2; break }
+            let glyph = std.text.cluster_in(t.live, at, t.live.len())
+            if glyph.width > left && at != row { break }
+            left -= std.num.min(left, glyph.width)
+            at = glyph.end
+        }
+    }
 }
 
 priv fn Transcript.finish_entry(mut t: Transcript, start: u64, merged: bool = false) {
@@ -110,6 +133,7 @@ priv fn Transcript.gap(mut t: Transcript) {
 }
 
 pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
+    t.dismiss_preview()
     let start = t.text.len()
     t.gap()
     let label = t.text.len()
@@ -136,6 +160,7 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
 }
 
 pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
+    if !t.live.is_empty() { t.dismiss_preview() }
     let start = t.text.len()
     t.tag(tag)
     t.text.push(plain(text))
@@ -149,6 +174,7 @@ pub fn Transcript.push_compact(mut t: Transcript, text: str) {
 // A folded tool occupies one row. Keep the literal body in the transcript so
 // scrolling can use the same byte anchors in either view.
 pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
+    t.dismiss_preview()
     let start = t.text.len()
     t.text.push(plain(header))
     if !body.is_empty() {
@@ -160,6 +186,7 @@ pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
 }
 
 pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
+    t.dismiss_preview()
     let start = t.text.len()
     t.gap()
     let label_start = t.text.len()
@@ -189,18 +216,28 @@ pub fn Transcript.push_preview(mut t: Transcript, text: str) {
 
 pub fn Transcript.dismiss_preview(mut t: Transcript) {
     let .Some(previous) = t.preview.take() else { return }
-    t.full_width_rows = 0
-    if t.activities.contains(t.latest) {
+    if !t.live.is_empty() {
         let _ = t.activities.remove(t.latest)
-        let _ = t.tools.remove(t.latest)
+        let _ = t.gaps.remove(t.text.len())
+        t.live = ""
+        t.latest = t.text.len()
+    } else {
+        t.spans.truncate(t.spans.len() - 1)
+        t.text = t.text[0..t.latest].clone()
     }
-    t.spans.truncate(t.spans.len() - 1)
-    if t.latest >= 2 && t.gaps.remove(t.latest - 2) { t.latest -= 2 }
-    t.text = t.text[0..t.latest].clone()
     while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= t.latest {
         t.starts.truncate(t.starts.len() - 1)
+        // A narrower scrollbar viewport removes at least as many preview
+        // rows as the full-width layout. Keep the remaining lower bound.
+        if t.full_width_rows > 0 { t.full_width_rows -= 1 }
     }
-    if t.top is .Some(i) && i >= t.starts.len() { t.follow() }
+    if t.top is .Some(i) && i >= t.starts.len() {
+        if t.starts.is_empty() { t.follow() }
+        else {
+            t.top = .Some(t.starts.len() - 1)
+            t.anchor = .Some(t.starts[t.starts.len() - 1])
+        }
+    }
     t.latest = previous
 }
 
@@ -340,9 +377,10 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
     let index = t.first_span(t.starts[first])
     for i in first..end {
         let start = t.starts[i]
-        let stop = t.starts.get_cloned(i + 1) ?? t.text.len()
+        let stop = t.starts.get_cloned(i + 1) ?? (t.text.len() + t.live.len())
         if t.tight && stop >= 2 && t.gaps.contains(stop - 2) { stop -= 2 }
-        let hard = t.text.byte(stop - 1) == 10
+        let live = start >= t.text.len()
+        let hard = if live { t.live.byte(stop - t.text.len() - 1) == 10 } else { t.text.byte(stop - 1) == 10 }
         let limit = if hard { stop - 2 } else { stop }
         let indent = t.indents.lookup(start) ?? 0
         if indent > 0 { out.push(std.text.repeat(" ", indent)) }
@@ -360,6 +398,9 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
             let entry = t.text[start..limit]
             let line = entry[0..entry.find("\r") ?? entry.len()]
             out.push("$MUTED${label(line, cols)}$RESET")
+        } else if live {
+            let part = t.live[start - t.text.len()..limit - t.text.len()]
+            if !part.is_empty() { out.push("$COMMAND${label(part, cols)}$RESET") }
         } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
         else { t.draw(mut out, start, limit, mut index) }
         // Full rows soft-wrap naturally so a long sign-in URL stays copyable.
@@ -367,7 +408,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
             let mark = if i - first >= offset && i - first < offset + thumb { "${LAVENDER}┃" } else { "${MUTED}│" }
             out.push("\x1b[${cols + 1}G$mark$RESET")
             if i + 1 < end { out.push("\r\n") }
-        } else if i + 1 < end && (hard || indent + std.text.str_width_range(t.text, start, limit) < cols) {
+        } else if i + 1 < end && (hard || live || indent + std.text.str_width_range(t.text, start, limit) < cols) {
             out.push("\r\n")
         }
     }
@@ -395,6 +436,7 @@ priv fn Transcript.extend_group(mut t: Transcript, start: u64, row: ToolRow) -> 
 }
 
 pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: str, body: str) {
+    t.dismiss_preview()
     let block = t.text.len()
     if block == t.message_end { t.gap() }
     let start = t.text.len()
@@ -403,7 +445,10 @@ pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: s
     t.spans.push(Span { start, end: t.text.len(), style })
     if !body.is_empty() {
         t.text.push("\r\n")
-        t.text.push(plain(body))
+        let clean = plain(body)
+        // The entry terminator supplies the final newline, if present.
+        let end = if clean.ends_with("\r\n") { clean.len() - 2 } else { clean.len() }
+        t.text.push(clean[0..end])
     }
     t.tools.insert(start, t.text.len() + 2)
     let merged = t.extend_group(start, row)
@@ -415,10 +460,17 @@ pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: s
 
 pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal: str) {
     t.dismiss_preview()
-    let previous = t.latest
+    t.preview = .Some(t.latest)
+    let base = t.text.len()
+    if base > 0 && base == t.message_end && !t.text.ends_with("\r\n\r\n") {
+        let _ = t.gaps.insert(base)
+        t.live = "\r\n"
+    }
+    t.latest = base + t.live.len()
     row.status = .Running
-    t.push_activity(move row, literal, "")
-    t.preview = .Some(previous)
+    t.activities.insert(t.latest, move row)
+    t.live.push("  ${marker(.Running)} ${plain(literal)}\r\n")
+    if t.cols > 0 { t.wrap_live() }
 }
 
 pub fn Transcript.end_group(mut t: Transcript) { t.group_head = t.text.len() }

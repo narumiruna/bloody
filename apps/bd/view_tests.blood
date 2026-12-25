@@ -386,6 +386,24 @@ test "/thinking saves the selected level and shows the effective effort while wo
     }
 }
 
+test "steering keeps the clock while a queued follow-up starts a new turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let app = sample_app()
+        submit(mut app, "review", false)
+        submit(mut app, "focus on tests", false)
+        submit(mut app, "then document", true)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 12_000_000_000 })
+        receive(mut app, .Model(ai.Completion { text: "ok", usage: .None }))
+        schedule(mut app)
+        let _ = app.job.take()
+        assert tick(mut app) && header(app, 60).contains("Busy · 12s")
+        assert footer(app, 39).contains("1 queued") && footer(app, 39).contains("Ctrl+C stop")
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert app.session.busy() && app.turn_start.is_none() && app.elapsed == 0
+    }
+}
+
 test "turn clock survives job transitions, respects motion preference and leaves history alone" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let app = sample_app()

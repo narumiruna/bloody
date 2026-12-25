@@ -2,7 +2,9 @@ namespace tui
 
 priv const CLEAR_BELOW: str = "\r\x1b[J"
 priv const LAVENDER: str = "\x1b[38;2;167;152;215m"
-priv const MUTED: str = "\x1b[38;2;142;148;165m"
+// Metadata also appears on the editor's lighter #383448 background (4.88:1).
+pub const METADATA: str = "\x1b[38;2;160;165;182m"
+priv const MUTED: str = METADATA
 priv const PRIMARY: str = "\x1b[38;2;226;228;236m"
 priv const PROMPT: str = "\x1b[1;38;2;242;233;255m"
 priv const COMMAND: str = "\x1b[38;2;207;213;231m"

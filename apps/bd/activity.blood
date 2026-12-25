@@ -7,6 +7,7 @@ priv struct Activity {
     literal: str
     action: str = ""
     target: str = ""
+    flags: str = ""
     reason: str = ""
     skip: bool = false
 }
@@ -46,6 +47,7 @@ priv fn classify(mut a: Activity, command: str) {
         a.action = "Search"
         a.target = if count == 1 { words[i].clone() } else { "${words[i]} in ${words[i + 1]}" }
     }
+    if !a.action.is_empty() && i > 1 { a.flags = std.text.join(words.slice(1, i), " ") }
 }
 
 priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
@@ -100,11 +102,13 @@ priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
         } }
         row.label = if row.bash { "Bash · $verb" } else { move verb }
     }
+    row.flags = a.flags.clone()
     if active {
         row.status = .Running
         if !a.reason.is_empty() {
             row.label = if a.skip { "Bash · Skipping: ${a.reason}" } else { "Bash · ${a.reason}" }
             row.target = ""
+            row.flags = ""
         }
     }
     row
@@ -114,16 +118,20 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> O
     let row = activity_row(a, false)
     let result: Outcome = .Ok
     if output == agent.INTERRUPTED { row.status = .Interrupted; result = .Cancelled }
-    else if (row.bash && output.starts_with("Skipped by model: ")) || output == "Skipped: the user changed the task." {
+    else if (row.bash && output.starts_with("Skipped by model: ")) || output == "Skipped: the user changed the task." ||
+            output == SKIP_FAILED || output == SKIP_BUDGET {
         row.status = .Skipped
         result = .Skipped
     } else if output.starts_with("Error:") {
         row.status = .Failed
         result = .ToolError
-    } else if output.starts_with("Warning:") || output.contains("\n[output truncated: middle omitted]\n") {
+    } else if output.contains("\n[output truncated: middle omitted]\n") {
+        row.status = .Warning
+        row.note = "output truncated"
+    } else if output.starts_with("Warning:") {
         row.status = .Warning
     }
-    if row.status != .Success && row.status != .Interrupted {
+    if row.note.is_empty() && row.status != .Success && row.status != .Interrupted {
         let first = output[0..output.find("\n") ?? output.len()]
         row.note = tui.label(first, 256)
     }
@@ -131,18 +139,18 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> O
     result
 }
 
-// Steering and cancellation close pending calls in Session itself. Only walk
-// the tail of this batch, where the remaining calls precede any earlier results.
+// A policy skip may close only part of the batch. Count preceding results
+// (including images) to locate the first skipped call in FIFO order.
 priv fn show_undispatched(mut app: App, before: u64) {
     let history = app.session.history
-    let end = before
-    while end < history.len() && history[end] is .Output { .. } { end += 1 }
-    if end == before { return }
-    let at = before
-    while at > 0 && !(history[at - 1] is .Call(_)) { at -= 1 }
-    if at < end - before { return }
-    at -= end - before
-    for i in before..end {
+    if before >= history.len() || !(history[before] is .Output { .. }) { return }
+    let first = before
+    while first > 0 && (history[first - 1] is .Output { .. } || history[first - 1] is .ImageOutput { .. }) { first -= 1 }
+    let at = first
+    while at > 0 && history[at - 1] is .Call(_) { at -= 1 }
+    at += before - first
+    for i in before..history.len() {
+        if at >= first || !(history[i] is .Output { .. }) { break }
         if history[at] is .Call(call) && history[i] is .Output { output, .. } {
             completed(mut app.transcript, activity(call, app.settings.approval), output)
         }

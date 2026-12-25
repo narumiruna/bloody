@@ -168,7 +168,7 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
     trimmed
 }
 
-priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false) -> (Request, Set<str>, bool)
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
@@ -194,7 +194,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
     }
     let req = Request { url, headers, body: "", timeout_s: 600 }
     // A handoff may only describe the complete snapshot, never a fitted suffix.
-    prepare(model, input, tools, fit_history && !disable_tools, effort, disable_tools, move req)?
+    prepare(model, input, tools, fit_history && !disable_tools, effort, disable_tools, multiple_calls, move req)?
 }
 
 pub fn tool_tokens(tools: [Tool]) -> u64 {
@@ -205,13 +205,26 @@ pub fn tool_tokens(tools: [Tool]) -> u64 {
 
 // Use exactly the transport serializer, including curl escaping. Reserve header
 // room here; request() checks the actual authenticated config again before POST.
-pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false) -> bool {
-    let req = Request { url: "", headers: [], body: "" }
-    let (prepared, _, _) = prepare(model, input, tools, false, effort, disable_tools, move req) ?? return false
-    curl_config(prepared).len() + 16384 <= LIMIT
+pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false, multiple_calls: bool = false) -> bool {
+    request_room(model, input, tools, effort, disable_tools, multiple_calls).is_some()
 }
 
-priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, move req: Request)
+/// Bytes available after framing and the same header reserve used by fits().
+pub fn request_room(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false, multiple_calls: bool = false) -> Option<u64> {
+    let req = Request { url: "", headers: [], body: "" }
+    let (prepared, _, _) = prepare(model, input, tools, false, effort, disable_tools, multiple_calls, move req) ?? return .None
+    let used = curl_config(prepared).len() + 16384
+    if used > LIMIT { .None } else { .Some(LIMIT - used) }
+}
+
+/// Conservative cost to replace a reserved text output. Image bytes are base64;
+/// the extra space covers the two content parts and data URL framing.
+pub fn output_cost(text: str, image_bytes: u64) -> u64 {
+    let bytes = quote(std.json.encode(text)).len()
+    if image_bytes == 0 { bytes } else { bytes + 256 + (image_bytes + 2) / 3 * 4 }
+}
+
+priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, multiple_calls: bool, move req: Request)
     -> (Request, Set<str>, bool) fails { Error } {
     let body = Body { model: model.id.clone(), input: [], stream: model.provider is .OpenAICodex }
     if effort is .Some(level) { body.reasoning = .Some(Reasoning { effort: level }) }
@@ -221,7 +234,7 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
     }
     for tool in tools { body.tools.push(function(tool)) }
     if disable_tools { body.tool_choice = "none" }
-    if !tools.is_empty() { body.parallel_tool_calls = .Some(false) }
+    if !tools.is_empty() { body.parallel_tool_calls = .Some(multiple_calls && !disable_tools) }
     let pending: Set<str> = Set.new()
     let previous: Set<str> = Set.new()
     let latest: u64 = 0
@@ -290,9 +303,9 @@ priv fn reserve_inputs(mut body: Body, mut req: Request, input: [Item], start: u
     curl_config(req).len()
 }
 
-priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false) -> Completion
+priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false) -> Completion
     needs { Transport, std.sys.Clock } fails { Error } {
-    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort, disable_tools)?
+    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort, disable_tools, multiple_calls)?
     let raw = Transport.post(req)?
     let result = try {
         match model.provider {
@@ -315,9 +328,9 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
 }
 
 /// Set fit_history for agent sessions with an initial developer prompt.
-pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false) -> Completion
+pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort, disable_tools)? }
+    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort, disable_tools, multiple_calls)? }
 }
 
 priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion

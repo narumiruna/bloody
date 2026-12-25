@@ -24,6 +24,8 @@ pub fn Session.submit_images(mut s: Session, move text: str, move images: Vec<ai
     .Steer
 }
 
+pub fn Session.has_steering(s: Session) -> bool { !s.steering.is_empty() }
+
 pub fn Session.queued(s: Session) -> u64 { s.steering.len() + s.followups.len() }
 
 /// Stop the task and return the inputs that were never dispatched.

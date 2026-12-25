@@ -172,6 +172,35 @@ test "inspection ranges extend in place, never include previews, and split at ev
     assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓ Read")
 }
 
+test "live tails reuse the index and expanded results do not add blank rows" {
+    let log = Transcript.new()
+    log.push("", std.text.repeat("history\n", 30))
+    let _ = log.render_scrollable(40, 8)
+    log.page(true)
+    let anchor = log.anchor
+    let size = log.text.len()
+    log.preview_activity(ToolRow { label: "Reading" }, "Read a")
+    assert log.text.len() == size && log.contains("… Read a")
+    log.push_activity(ToolRow { label: "Read", action: "Read" }, "Read a", "first\n")
+    assert log.full_width_rows > 8 && log.anchor == anchor && !log.contains("… Read a")
+    log.end_group()
+    log.push_activity(ToolRow { label: "Read", action: "Read" }, "Read b", "second\r\n")
+    log.follow()
+    assert !log.render(40, 2).contains("inspections")
+    log.toggle_tools()
+    let details = log.render(40, 4)
+    assert details.contains("Read a") && details.contains("first\r\n$COMMAND  ✓ Read b") && details.ends_with("second")
+}
+
+test "failed paths retain the filename and searches drop flags before targets" {
+    let row = ToolRow { status: .Failed, label: "Read", target: "${std.text.repeat("界", 40)}/👩‍💻.blood", note: "Error: missing" }
+    let line = compact(row, 60)
+    assert line.starts_with("  ! Read") && line.ends_with("👩‍💻.blood") && std.text.str_width(line) <= 60
+    let search = ToolRow { label: "Bash · Search", action: "Search", target: "term in pkg/ai", flags: "-n -i" }
+    assert compact(search, 34).ends_with("term in pkg/ai")
+    assert compact(search, 60).ends_with("term in pkg/ai -n -i")
+}
+
 test "middle clipping preserves graphemes and folding maps a large body to its group" {
     let log = Transcript.new()
     let path = "src/${std.text.repeat("界", 45)}/👩‍💻e\u{301}.blood"

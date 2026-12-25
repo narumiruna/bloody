@@ -126,7 +126,7 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     app.compact.percent = tokens * 100 / window
     // Keep more headroom for a normal turn than for a bounded handoff.
     let safe = tokens + std.num.min(model.max_tokens, 16384) <= window &&
-        ai.fits(model, input, coding_agent.tools(app.settings.approval), effort)
+        ai.fits(model, input, coding_agent.tools(app.settings.approval), effort, false, true)
     let enabled = threshold > 0 && app.compact.failures < 3 && app.compact.now >= app.compact.retry_at
     if enabled && !app.compact.waiting && app.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
         queue_summary(mut app, model, input, tokens, false)

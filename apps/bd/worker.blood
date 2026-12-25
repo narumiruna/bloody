@@ -33,7 +33,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
             let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            match try ai.respond(model, credential, input, coding_agent.tools(approval), false, effort) {
+            match try ai.respond(model, credential, input, coding_agent.tools(approval), false, effort, false, true) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(e)
             }
@@ -49,6 +49,46 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
             .Err(e) => .Error(e)
         }
     }
+}
+
+priv const SKIP_FAILED: str = "Skipped: an earlier action failed. Reassess before continuing."
+priv const SKIP_BUDGET: str = "Skipped: insufficient context for more tool results."
+priv const TOO_LARGE: str = "Error: result exceeds batch budget. Request a smaller range or a single image."
+
+priv struct Batch {
+    bytes: u64 = 0
+    tokens: u64 = 0
+    failed: bool = false
+    reading: bool = false
+}
+
+// Reserve an output for every ID before admitting payloads. Do not checkpoint
+// this projection: only actual results belong in the journal and model history.
+priv fn batch_budget(app: App, count: u64) -> Batch {
+    let provider = active_provider(app) ?? return Batch {}
+    let model = provider.model(app.settings.model) ?? return Batch {}
+    let input = app.session.context()
+    let end = input.len()
+    for i in end - count..end {
+        let .Call(call) = input[i] else { return Batch {} }
+        input.push(.Output { call_id: call.call_id.clone(), output: TOO_LARGE.clone() })
+    }
+    let reserved = input_tokens(app) + agent.estimate(input[end..input.len()]) + std.num.min(model.max_tokens, 16384)
+    if reserved >= model.context_window { return Batch {} }
+    let bytes = ai.request_room(model, input, coding_agent.tools(app.settings.approval), effective_thinking(app.settings), false, true) ?? return Batch {}
+    Batch { bytes, tokens: model.context_window - reserved }
+}
+
+priv fn admit(mut app: App, text: str, image_bytes: u64) -> bool {
+    let .Some(batch) = app.batch.take() else { return true }
+    if !batch.reading && text.starts_with("Error:") { batch.failed = true }
+    let bytes = ai.output_cost(text, image_bytes)
+    let tokens = (text.len() + 2) / 3 + if image_bytes > 0 { 2048 } else { 0 }
+    let fits = bytes <= batch.bytes && tokens <= batch.tokens
+    if fits { batch.bytes -= bytes; batch.tokens -= tokens }
+    else { batch.bytes = 0; batch.tokens = 0 }
+    app.batch = .Some(move batch)
+    fits
 }
 
 priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
@@ -78,24 +118,37 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
                 app.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
             }
             if !response.text.is_empty() { app.transcript.push_markdown("  bd", response.text) }
-            // A queued follow-up will start a fresh turn in run_job.
-            if response.calls.is_empty() {
+            // Steering continues this turn; only a follow-up starts a new clock.
+            if response.calls.is_empty() && !app.session.has_steering() {
                 app.transcript.end_group()
                 app.turn_start = .None
                 app.elapsed = 0
             }
+            let count = response.calls.len()
             app.session.reply(move response)
+            app.batch = if count > 1 { .Some(batch_budget(app, count)) } else { .None }
             update_percent(mut app)
             .Ok
         }
         .Image { output, image } => {
             let display = active ?? Activity { tool: "Read", literal: "Read" }
+            if !admit(mut app, output, image.data.len()) {
+                completed(mut app.transcript, display, TOO_LARGE)
+                app.session.result(TOO_LARGE.clone())
+                return .ToolError
+            }
             completed(mut app.transcript, display, output)
             app.session.image_result(move output, move image)
             .Ok
         }
         .Tool { output } => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
+            if !admit(mut app, output, 0) {
+                let notice = if display.tool == "Read" { TOO_LARGE } else { "Error: result too large. Action attempted; verify effects before retrying." }
+                completed(mut app.transcript, display, notice)
+                app.session.result(notice.clone())
+                return .ToolError
+            }
             let outcome = completed(mut app.transcript, display, output)
             app.session.result(move output)
             outcome
@@ -108,6 +161,13 @@ priv fn schedule(mut app: App) {
     let before = app.session.history.len()
     if app.compact.waiting && app.compact.active.is_some() { return }
     let step = if app.compact.waiting { agent.Step.Model } else { app.session.next() }
+    while step is .Tool(call) && app.batch is .Some(batch) {
+        if batch.bytes == 0 || batch.tokens == 0 { app.session.result(SKIP_BUDGET.clone()) }
+        else if batch.failed && call.name != "read" { app.session.result(SKIP_FAILED.clone()) }
+        else { break }
+        step = app.session.next()
+    }
+    if !(step is .Tool(_)) { app.batch = .None }
     show_undispatched(mut app, before)
     match move step {
         .Idle => { app.turn_start = .None; app.elapsed = 0 }
@@ -123,6 +183,10 @@ priv fn schedule(mut app: App) {
             plan_request(mut app, model)
         }
         .Tool(call) => {
+            if app.batch.take() is .Some(batch) {
+                batch.reading = call.name == "read"
+                app.batch = .Some(move batch)
+            }
             let approval = app.settings.approval
             let display = activity(call, approval)
             app.transcript.preview_activity(activity_row(display, true), display.literal)

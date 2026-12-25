@@ -62,10 +62,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     check_config(app)?
-    if app.session.busy() {
-        if app.turn_start.is_none() { start_turn(mut app) }
-        else { let _ = tick(mut app) }
-    }
+    if app.session.busy() { let _ = tick(mut app) }
     app.working = match job {
         .Model { .. } => "Thinking"
         .Tool { .. } => if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
@@ -137,6 +134,8 @@ priv fn run(mut app: App, prompt: str) needs {
             while !app.quit && app.compact.epoch == epoch {
                 let _ = poll_summary(mut app, results)
                 schedule(mut app)
+                // A queued follow-up can wait for capacity before its first job.
+                if app.session.busy() && app.turn_start.is_none() { start_turn(mut app) }
                 if app.compact.waiting && app.compact.wait_trace.is_none() {
                     let trace = start_trace(mut app, .Wait)
                     app.compact.wait_trace = .Some(trace)
@@ -147,7 +146,9 @@ priv fn run(mut app: App, prompt: str) needs {
                 save_session(mut app)
                 if app.compact.queued.take() is .Some(snapshot) {
                     check_config(app)?
-                    let trace = start_trace(mut app, .Compact)
+                    let trigger: CompactTrigger = if snapshot.ticket.manual { .Manual }
+                        else if app.compact.waiting { .Capacity } else { .Threshold }
+                    let trace = start_trace(mut app, .Compact(trigger))
                     app.compact.trace = .Some(trace)
                     let ticket = snapshot.ticket
                     if jobs.try_send(move snapshot) is .Err(_) {

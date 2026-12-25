@@ -1,5 +1,28 @@
 namespace bd
 
+test "compact traces report context, checkpoint and backoff without summary text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        let trace = start_trace(mut app, .Compact(.Threshold))
+        let start = debug_line(app, .Start(trace.operation))
+        assert start.event == "compact.start" && start.trigger == "threshold"
+        assert start.context_percent == .Some(60) && start.threshold_percent == .Some(60)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        let done = debug_line(app, .Finish { trace, outcome: .Ok })
+        assert done.event == "compact.finish" && done.generation == .Some(1)
+        assert done.context_percent != start.context_percent && done.context_percent.is_some()
+        assert !std.json.encode(done).contains("summary only")
+        let failed = at_capacity(163200)
+        schedule(mut failed)
+        let .Some(job) = failed.compact.queued.take() else { assert false; return }
+        finish_compaction(mut failed, Summary { ticket: job.ticket, response: .None })
+        let error = debug_line(failed, .Finish { trace, outcome: .Provider(.Timeout) })
+        assert error.failures == .Some(1) && error.retry_after_ms == .Some(30000)
+    }
+}
+
 test "logging uses only known fields, monotonic durations and safe error classifications" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
         let home = std.r#test.TempDir.new()?
@@ -43,7 +66,7 @@ test "debug refuses links, non-private modes, directories and FIFOs without chan
         let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings { debug: true } }
         let path = "$dir/debug.log"
         let target = home.join("private")?
-        let entry = debug_line(.Startup)
+        let entry = debug_line(app, .Startup)
         write_private(target, "original")?
         std.sys.Fs.symlink(target, path)?
         assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_link(path)? == target
@@ -87,7 +110,7 @@ test "unsafe log warns once per activation without hiding Bash disclosure or blo
         std.sys.Fs.rename(dir, home.join("old")?)?
         let _ = open_dir(home.path())?
         assert (try check_config(app)) is .Err(.ConfigChanged)
-        assert (try append_debug(app, debug_line(.Startup))) is .Err(.ConfigChanged)
+        assert (try append_debug(app, debug_line(app, .Startup))) is .Err(.ConfigChanged)
         assert !std.sys.Fs.exists("$dir/debug.log")?
     }
 }

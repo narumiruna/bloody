@@ -316,7 +316,7 @@ test "semantic activities accept only simple inspection words and known switches
     for command in ["rg -n ToolArgTooLarge pkg/ai", "grep -i ToolArgTooLarge pkg/ai"] {
         let app = shell_preview(command)
         let compact = frame(mut app, 60, 16)
-        assert compact.contains("Bash · Searching for ToolArgTooLarge in pkg/ai")
+        assert compact.contains("Bash · Searching for ToolArgTooLarge in pkg/ai -")
         app.transcript.toggle_tools()
         assert frame(mut app, 60, 16).contains(command)
     }
@@ -334,4 +334,83 @@ test "semantic activities accept only simple inspection words and known switches
     let read = activity(ai.Call { name: "read", call_id: "b", arguments: r#"{"path":"notes"}"# }, .Yolo)
     assert completed(mut log, read, "Skipped: examples\nSkipped by model: example") is .Ok
     assert log.render(60, 1).contains("✓ Read notes")
+    completed(mut log, display, "Exit status: 0\nfirst\n[output truncated: middle omitted]\nlast")
+    let warning = log.render(60, 1)
+    assert warning.contains("! Warning Bash · List pkg: output truncated") && !warning.contains("Exit status: 0")
+    completed(mut log, display, "Exit status: 0")
+    assert log.render(60, 1).contains("✓ Bash · List pkg -la")
+}
+
+test "a failed action skips later changes but not reads and resets at the next response" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "change", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        let a = ai.Call { name: "edit", call_id: "a", arguments: r#"{"path":"a","edits":[]}"# }
+        let b = ai.Call { name: "bash", call_id: "b", arguments: r#"{"command":"build"}"# }
+        let c = ai.Call { name: "read", call_id: "c", arguments: r#"{"path":"c"}"# }
+        let d = ai.Call { name: "write", call_id: "d", arguments: r#"{"path":"d","content":""}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [a,b,c,d] }))
+        schedule(mut app)
+        assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "a"
+        receive(mut app, .Tool { output: "Error: not found" })
+        schedule(mut app)
+        assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "c"
+        assert app.transcript.contains("build")
+        receive(mut app, .Tool { output: "ok" })
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        assert input.len() == 10 && app.batch.is_none()
+        assert input[7] is .Output { call_id: "b", output } && output == SKIP_FAILED
+        assert input[8] is .Output { call_id: "c", output: "ok" }
+        assert input[9] is .Output { call_id: "d", output } && output == SKIP_FAILED
+    }
+}
+
+test "multi-read budget accounts for escaped output and closes every remaining call" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "read", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        let calls: Vec<ai.Call> = []
+        for id in ["a", "b", "c"] { calls.push(ai.Call { name: "read", call_id: id.clone(), arguments: r#"{"path":"a"}"# }) }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
+        assert app.batch is .Some(b) && b.bytes > 0 && b.tokens > 0
+        app.batch = .Some(Batch { bytes: 100, tokens: 500 })
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Tool { output: "Error: missing" })
+        schedule(mut app)
+        assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "b"
+        receive(mut app, .Tool { output: std.text.repeat("\"", 32) })
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        assert input[5] is .Output { call_id: "a", output: "Error: missing" }
+        assert input[6] is .Output { call_id: "b", output } && output == TOO_LARGE
+        assert input[7] is .Output { call_id: "c", output } && output == SKIP_BUDGET
+    }
+}
+
+test "a steering correction closes remaining calls after an image without splitting the batch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "inspect", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        let a = ai.Call { name: "read", call_id: "a", arguments: r#"{"path":"img"}"# }
+        let b = ai.Call { name: "write", call_id: "b", arguments: r#"{"path":"out","content":"ok"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [a,b] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        submit(mut app, "read only", false)
+        receive(mut app, .Image { output: "img", image: ai.Image { format: .Png, data: [137,80,78,71] } })
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        assert input[4] is .ImageOutput { call_id: "a", .. }
+        assert input[5] is .Output { call_id: "b", output } && output.starts_with("Skipped:")
+        assert input[6] is .Message(m) && m.content == "read only"
+        assert app.batch.is_none()
+    }
 }
