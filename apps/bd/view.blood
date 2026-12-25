@@ -56,8 +56,14 @@ priv fn bash_warning(approval: coding_agent.Approval, cells: u64, max_rows: u64)
     if cells >= 31 && max_rows >= 3 {
         return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
     }
-    let text = if max_rows <= 2 { "Bash $mode: no prompt or sandbox. Runs as you outside the project." }
-        else { "Bash $mode: no prompt or sandbox. Can act outside the project with your permissions." }
+    let full = wrap_warning("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
+    if full.len() <= max_rows && cells >= 12 { return full }
+    let compact = wrap_warning("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
+    if compact.len() <= max_rows && cells >= 8 { return compact }
+    wrap_warning("Bash $mode: resize to see warning", cells)
+}
+
+priv fn wrap_warning(text: str, cells: u64) -> Vec<str> {
     let rows: Vec<str> = []
     let row = ""
     for word in text.split(" ") {
