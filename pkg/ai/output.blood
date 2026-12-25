@@ -140,6 +140,8 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
     }
     if stream.calls.contains(output) { fail .InvalidResponse }
     let _ = stream.non_calls.insert(output)
+    // Mark the message index before any text arrives, without completing a part.
+    if kind == "response.content_part.added" || kind == "response.output_text.annotation.added" { return }
     // Unindexed streams report parts consecutively. A content snapshot can
     // immediately follow a text snapshot for the same part.
     if stream.text_done && kind != "response.content_part.done" { stream.content += 1 }
@@ -198,6 +200,7 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
     if kind == "response.content_part.added" && doc.field("part")?.field("type")?.as_str()? == "refusal" { fail .Refused }
     if stream.result.is_some() { fail .InvalidResponse }
     if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
+       kind == "response.content_part.added" || kind == "response.output_text.annotation.added" ||
        kind == "response.content_part.done" || kind == "response.output_item.done" || kind == "response.output_item.added" ||
        kind == "response.function_call_arguments.delta" || kind == "response.function_call_arguments.done" {
         update_output(mut stream, doc, kind)?

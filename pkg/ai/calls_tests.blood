@@ -82,6 +82,26 @@ test "a refusal in an added message blocks subsequent Codex tools" {
     }
 }
 
+test "Codex message parts and function calls cannot claim the same output index" {
+    let added = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#)
+    let annotation = sse(r#"{"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation":{}}"#)
+    let call = item_done(0, CALL_ITEM)
+    let end = terminal(completed(""))
+    for part in [added.clone(), annotation] {
+        for events in ["$part$call", "$call$part"] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$events$end")) } {
+                assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+            }
+        }
+    }
+    let message = item_done(0, MESSAGE_ITEM)
+    let separate = item_done(1, CALL_ITEM)
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$added$message$separate$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
