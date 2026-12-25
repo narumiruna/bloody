@@ -260,6 +260,24 @@ test "unfinished message and content snapshots cannot become a successful text r
     }
 }
 
+test "nested message parts retain their own failure and completion states" {
+    let start = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","status":"in_progress","content":[{"type":"output_text","text":"In","status":"in_progress"}]}}"#)
+    let done = item_done(0, MESSAGE_ITEM)
+    let call = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    for invalid in [r#""status":"failed""#, r#""status":"incomplete""#, r#""status":"completed""#,
+                    r#""error":{"message":"failure"}"#, r#""incomplete_details":{}"#] {
+        let bad = start.replace(r#""text":"In","status":"in_progress""#, "\"text\":\"In\",$invalid")
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$bad$done$call$end")) } {
+            assert (try tool_reply(.OpenAICodex, [])).is_err()
+        }
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$done$call$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
