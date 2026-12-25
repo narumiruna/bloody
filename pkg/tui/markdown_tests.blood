@@ -1,46 +1,25 @@
 namespace tui
 
-test "markdown spans use display byte offsets and code is opaque" {
-    let d = markdown("看 **bd** *字* `**x**` a_b_c")
-    assert d.text == "看 bd 字 **x** a_b_c"
-    assert d.spans == [
-        Span { start: 4, end: 6, style: .Bold },
-        Span { start: 7, end: 10, style: .Italic },
-        Span { start: 11, end: 16, style: .Code }
-    ]
-    assert markdown("`oops **ok**").text == "`oops ok"
-    assert markdown("*before `*` after*").text == "*before * after*"
+test "Markdown ranges address sanitized display bytes and never contain terminal escapes" {
+    let doc = markdown("看 **bd** *斜* `**code**`\n# 標題\n> quote")
+    assert doc.text == "看 bd 斜 **code**\r\n標題\r\n│ quote"
+    assert doc.spans.len() == 5
+    assert doc.spans[0] == Span { start: 4, end: 6, style: .Bold }
+    assert doc.spans[1].style is .Italic && doc.spans[2].style is .Code
+    assert doc.spans[3].style is .Heading && doc.spans[4].style is .Muted
+    let unsafe = markdown("`\x1b[31m\u{9b}\u{202e}`\t[link](https://a/\x1b)")
+    assert unsafe.text == "␛[31m��    link (https://a/␛)"
+    assert unsafe.spans[1].style is .Link
 }
 
-test "markdown recognizes only single-level block prefixes and keeps paragraph breaks" {
-    let d = markdown("# 一\n###### six\n####### seven\n\n- a\n* b\n+ c\n42. d\n> **e**\n")
-    assert d.text == "一\r\nsix\r\n####### seven\r\n\r\n• a\r\n• b\r\n• c\r\n42. d\r\n│ e\r\n"
-    assert d.spans.len() == 4 && d.spans[0].style == .Heading && d.spans[1].style == .Heading
-    assert d.spans[2].style == .Muted && d.spans[3].style == .Bold
-}
-
-test "markdown simple links keep full visible destinations and underline only the label" {
-    let d = markdown("[文件](https://example.org/a?q=1) [b](http://b)")
-    assert d.text == "文件 (https://example.org/a?q=1) b (http://b)"
-    assert d.spans.len() == 2 && d.spans[0] == Span { start: 0, end: 6, style: .Link }
-    for text in ["[x](file:///path)", "![x](http://x)", "[x](https://)", "[x](http://x y)", "[x](http://x(y))"] {
-        assert markdown(text).text == text
-    }
-}
-
-test "markdown paired fences keep indentation, blank lines and literal content" {
-    let d = markdown("```blood\n\t**x**\n\n# y\n```\n```\n> z\n```\nend")
-    assert d.text == "blood\r\n    **x**\r\n\r\n# y\r\n> z\r\nend"
-    assert d.spans.len() == 4 && d.spans[0].style == .Muted && d.spans[3].style == .Code
+test "Markdown blocks, literal code and visible link destinations" {
+    let doc = markdown("- 中文\n* 2\n+ 3\n10. 中\n\n```sh\n  **a**\n\n- code\n```\nend")
+    assert doc.text == "• 中文\r\n• 2\r\n• 3\r\n10. 中\r\n\r\nsh\r\n  **a**\r\n\r\n- code\r\nend"
+    assert doc.lists.len() == 4
     assert markdown("```\n```").text.is_empty()
-    assert markdown("before\n```\n\n```\nafter").text == "before\r\n\r\nafter"
-    assert markdown("**ok**\n```js\n**literal**\n# x").text == "ok\r\n```js\r\n**literal**\r\n# x"
-}
-
-test "markdown ambiguous markers stay literal and controls are inert throughout" {
-    for text in ["****", "***x***", "**x*", "`x", "``x``", "*a\nb*", "** x **", "**a***b**"] {
-        assert markdown(text).text == plain(text)
+    assert markdown("[說明.md](說明.md) [x](http://y) [x](y)").text == "說明.md x (http://y) [x](y)"
+    for s in ["**bad", "***ambiguous***", "a_b_c", "[a](https://x", "![a](https://x)", "``code``", "####### x"] {
+        assert markdown(s).text == s
     }
-    let d = markdown("`\x1b[2J`\r\n[x](https://a/\u{9b}\u{202e})\n```\n\x1b]8;\x07\n```")
-    assert d.text == "␛[2J\r\nx (https://a/��)\r\n␛]8;�"
+    assert markdown("```\n**literal**\n- a").text == "```\r\n**literal**\r\n- a"
 }

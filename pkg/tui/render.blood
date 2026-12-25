@@ -31,6 +31,8 @@ priv fn visible(text: str, inline: bool) -> str {
     out
 }
 
+pub fn single_line(text: str) -> str { visible(text, true) }
+
 /// Untrusted transcript text for a terminal in raw mode.
 pub fn plain(text: str) -> str { visible(text, false) }
 
@@ -99,7 +101,7 @@ pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: 
     let (line, caret) = editor_line(e, hidden, cells - indent)
     let shown = if e.text.is_empty() { label(placeholder, cells - indent) } else { move line }
     let used = indent + std.text.str_width(shown)
-    let out = "\x1b[48;2;30;32;43m\x1b[K$LAVENDER$prompt"
+    let out = "\x1b[48;2;56;52;72m\x1b[K$LAVENDER$prompt"
     out.push(if e.text.is_empty() { MUTED } else { "\x1b[38;2;226;228;236m" })
     out.push(shown)
     let right = label(hint, cells)

@@ -41,55 +41,55 @@ test "transcript measures graphemes rather than ANSI and keeps control bytes ine
     assert log.render(0, 0).is_empty()
 }
 
-priv fn without_styles(text: str) -> str {
-    let out = text.replace(RESET, "")
-    for style in [Style.Heading, Style.Tag, Style.Bold, Style.Italic, Style.Code, Style.Muted, Style.Link] {
-        out = out.replace(sgr(style), "")
-    }
-    out
-}
-
-test "markdown reopens styles on wrapped rows and pages, keeping anchors on append and resize" {
+test "compact rows clip once, widen intact and dismiss only pending previews" {
     let log = Transcript.new()
-    log.push("", "old")
-    log.push_markdown("", "**abcdefghij**\nend")
-    assert log.render(4, 2) == "\x1b[1mij$RESET\r\nend"
+    log.push_markdown("  bd", "**hello**")
+    log.push_compact("✓ Write 中文👩‍💻\nx")
+    assert log.render(10, 1) == "${MUTED}✓ Write …$RESET"
+    let wide = log.render(50, 5)
+    assert wide.contains("✓ Write 中文👩‍💻↵x") && !log.text.contains("\x1b")
+    log.push_preview("**literal**\nnext\nlast")
+    log.show_latest(50)
+    assert log.render(50, 1).contains("**literal**")
     log.page(true)
-    let page = "\x1b[1mefgh$RESET\x1b[1mij$RESET"
-    assert log.render(4, 2) == page
-    log.push_markdown("", "*next*\nmore\nlast")
-    assert log.render(4, 2) == page
-    assert log.render(3, 2) == "\x1b[1mdef$RESET\x1b[1mghi$RESET"
-    log.show_latest(6)
-    assert log.render(6, 2) == "\x1b[3mnext$RESET\r\nmore"
+    log.page(true)
+    log.dismiss_preview()
+    assert log.render(50, 1) == "\x1b[1mhello$RESET"
     log.follow()
-    assert log.render(6, 2) == "more\r\nlast"
+    assert log.render(50, 5) == wide
+    log.push_preview("temporary")
+    log.push("user", "keep")
+    log.dismiss_preview()
+    assert log.render(50, 1).contains("keep")
 }
 
-test "markdown and plain paths have identical visible wrapping for code, URLs and graphemes" {
-    let styled = Transcript.new()
-    let raw = Transcript.new()
-    let url = "https://example.org/long/path?query=1234567890"
-    styled.push_markdown("bd ", "# 中文\n- **日** *e\u{301}* `👩‍💻`\n> [URL]($url)\n```js\n  a\n\n**b**\n```")
-    raw.push("bd ", "中文\n• 日 e\u{301} 👩‍💻\n│ URL ($url)\njs\n  a\n\n**b**")
-    assert styled.contains("bd 中文") && !styled.contains("**日**")
-    for cols in 0..32 {
-        assert without_styles(styled.render(cols, 200)) == without_styles(raw.render(cols, 200))
-        assert without_styles(styled.render(cols, 3)) == without_styles(raw.render(cols, 3))
-        styled.page(true)
-        raw.page(true)
-        assert without_styles(styled.render(cols, 3)) == without_styles(raw.render(cols, 3))
-        styled.follow()
-        raw.follow()
-    }
-    assert styled.render(12, 200).contains(url)
-}
-
-test "markdown never splits a cluster at a removed delimiter or spills styles into subsequent text" {
+test "styled rows reset on each wrap and resume mid-span after paging" {
     let log = Transcript.new()
-    log.push_markdown("", "**e**\u{301} 👩`‍💻`!")
-    log.push_markdown("", "```\n*literal*")
-    log.push_markdown("", "*next*")
-    log.push("", "**plain**")
-    assert log.render(40, 10) == "\x1b[1me\u{301}$RESET 👩‍💻!\r\n```\r\n*literal*\r\n\x1b[3mnext$RESET\r\n**plain**"
+    log.push_markdown("", "**中e\u{301}👩‍💻a末**")
+    assert log.render(3, 1) == "\x1b[1m末$RESET"
+    log.page(true)
+    assert log.render(3, 1) == "\x1b[1m👩‍💻a$RESET"
+    log.page(true)
+    assert log.render(3, 1) == "\x1b[1m中e\u{301}$RESET"
+    assert log.render(0, 1).is_empty() && log.render(1, 1) == "…"
+    log.push("", "plain")
+    assert log.render(40, 4) == "\x1b[1m中e\u{301}👩‍💻a末$RESET\r\nplain"
+}
+
+test "list indents reflow with the row budget, not inside URLs or code" {
+    let log = Transcript.new()
+    log.push_markdown("", "- 中文中文\n2. 中文中文\n10. 中文中文")
+    assert log.render(8, 6) == "• 中文中  文\r\n2. 中文\r\n   中文\r\n10. 中文    中文"
+    log.page(true)
+    let _ = log.render(8, 2)
+    log.page(true)
+    let anchor = log.render(8, 2)
+    log.push("", "more")
+    assert log.render(8, 2) == anchor
+    log.follow()
+    assert log.render(4, 3) == "中文中文\r\nmore"
+    log.push_markdown("", "- https://example.org/test\n```\n10. abcdefgh\n```")
+    assert log.render(6, 10).contains("• https://example.org/test\r\n")
+    assert log.render(6, 1).contains("cdefgh")
+    assert log.contains("10. 中文中文")
 }
