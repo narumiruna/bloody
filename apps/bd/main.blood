@@ -93,6 +93,18 @@ priv fn run(mut app: App) needs {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out(r#"Usage: bd [OPTIONS]
+
+Start an interactive coding agent in the current directory.
+At the prompt, type /login to sign in or / to list commands.
+
+Options:
+  -h, --help  Show this help and exit
+"#) ?? return 1
+            return 0
+        }
         if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
             std.sys.Stdio.eprintln("bd requires an interactive terminal.")
             return 1
