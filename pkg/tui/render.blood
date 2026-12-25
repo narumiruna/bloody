@@ -3,6 +3,11 @@ namespace tui
 priv const CLEAR_BELOW: str = "\r\x1b[J"
 priv const LAVENDER: str = "\x1b[38;2;167;152;215m"
 priv const MUTED: str = "\x1b[38;2;142;148;165m"
+priv const PRIMARY: str = "\x1b[38;2;226;228;236m"
+priv const PROMPT: str = "\x1b[1;38;2;242;233;255m"
+priv const COMMAND: str = "\x1b[38;2;207;213;231m"
+priv const SUCCESS: str = "\x1b[38;2;153;222;187m"
+priv const ERROR: str = "\x1b[38;2;255;159;161m"
 priv const RESET: str = "\x1b[0m"
 
 // Keep controls visible but inert. In particular, neither ESC nor its C1
@@ -102,7 +107,7 @@ pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: 
     let shown = if e.text.is_empty() { label(placeholder, cells - indent) } else { move line }
     let used = indent + std.text.str_width(shown)
     let out = "\x1b[48;2;56;52;72m\x1b[K$LAVENDER$prompt"
-    out.push(if e.text.is_empty() { MUTED } else { "\x1b[38;2;226;228;236m" })
+    out.push(if e.text.is_empty() { MUTED } else { PRIMARY })
     out.push(shown)
     let right = label(hint, cells)
     let width = std.text.str_width(right)
@@ -125,7 +130,7 @@ pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str) -> str
         if i > start { out.push("\r\n") }
         if i != active {
             let text = label("  ${lines[i]}", room(cols))
-            out.push("\x1b[48;2;56;52;72m\x1b[K\x1b[38;2;226;228;236m$text$RESET")
+            out.push("\x1b[48;2;56;52;72m\x1b[K$PRIMARY$text$RESET")
         }
     }
     if end > active + 1 { out.push("\r\x1b[${end - active - 1}A") }

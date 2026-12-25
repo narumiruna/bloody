@@ -182,20 +182,23 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     }
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
-    let tools: std.VecDeque<str> = std.VecDeque.new()
+    let tools: std.VecDeque<Activity> = std.VecDeque.new()
     for item in session.history {
         match item {
             .Message(msg) => {
                 if msg.role == .User {
                     sent.push(msg.content.clone())
-                    transcript.push("  you  ", msg.content)
+                    transcript.push_prompt(msg.content)
                 } else if msg.role == .Assistant { transcript.push_markdown("  bd", msg.content) }
             }
-            .Call(call) => tools.push_back(summary(call, app.settings.approval))
+            .Call(call) => {
+                // Approval may have changed since the journal was written.
+                let mode = if call.name == "bash" && (try ai.validate_call(coding_agent.tools(.Auto), call)) is .Ok(_) { coding_agent.Approval.Auto } else { coding_agent.Approval.Yolo }
+                tools.push_back(activity(call, mode))
+            }
             .Output { output, .. } | .ImageOutput { output, .. } => {
-                let tool = tools.pop_front() ?? "Tool"
-                if output == agent.INTERRUPTED { transcript.push_tool("  ! Interrupted · $tool", output) }
-                else { transcript.push_tool("  · $tool", output) }
+                let tool = tools.pop_front() ?? Activity { tool: "Tool", literal: "Tool" }
+                completed(mut transcript, tool, output)
             }
         }
     }

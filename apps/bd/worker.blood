@@ -8,32 +8,11 @@ priv enum Job {
 
 priv enum Reply {
     Model(ai.Completion)
-    Tool { summary: str, output: str }
-    Image { summary: str, output: str, image: ai.Image }
-    Skipped(str)
+    Tool { display: Activity, output: str }
+    Image { display: Activity, output: str, image: ai.Image }
     Login(ai.Credential)
     Storage(StorageError)
     Error(ai.Error)
-}
-
-priv fn summary(call: ai.Call, approval: coding_agent.Approval) -> str {
-    let tool = match call.name {
-        "read" => "Read"
-        "write" => "Write"
-        "edit" => "Edit"
-        "bash" => "Bash"
-        _ => return "Unknown tool"
-    }
-    let args = ai.validate_call(coding_agent.tools(approval), call) ?? return tool
-    let key = if call.name == "bash" { "command" } else { "path" }
-    let value = args.get_view(key) ?? return tool
-    if key == "command" && (value.trim().is_empty() || value.contains("\u{0}")) { return tool }
-    if approval is .Auto && key == "command" {
-        let reason = args.get_view("reason") ?? return tool
-        if reason.trim().is_empty() { return tool }
-    }
-    let gap = if tool == "Write" { "  " } else { "   " }
-    "$tool$gap${tui.single_line(value)}"
 }
 
 priv fn explain(e: ai.Error) -> str {
@@ -62,9 +41,8 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
         .Tool { call, approval } => {
             let image: Option<ai.Image> = .None
             let output = approval.execute_with_image(call, project, dir, mut image)
-            if move image is .Some(data) { return .Image { summary: summary(call, approval), output, image: move data } }
-            if call.name == "bash" && output.starts_with("Skipped by model: ") { .Skipped(move output) }
-            else { .Tool { summary: summary(call, approval), output } }
+            if move image is .Some(data) { return .Image { display: activity(call, approval), output, image: move data } }
+            .Tool { display: activity(call, approval), output }
         }
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
@@ -74,6 +52,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
 }
 
 priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
+    app.active = .None
     app.transcript.dismiss_preview()
     app.working = ""
     match move reply {
@@ -96,25 +75,20 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
         .Model(response) => {
             if response.history_trimmed { line(mut app, "  ! ", "Some history was omitted to fit the 8 MiB request limit.") }
             if !response.text.is_empty() { app.transcript.push_markdown("  bd", response.text) }
+            // A queued follow-up will start a fresh turn in run_job.
+            if response.calls.is_empty() { app.turn_start = .None; app.elapsed = 0 }
             app.session.reply(move response)
             .Ok
         }
-        .Skipped(output) => {
-            app.transcript.push_tool("  skip  $output", "")
-            app.session.result(move output)
-            .Skipped
-        }
-        .Image { summary, output, image } => {
-            app.transcript.push_tool("  ✓ $summary", output)
+        .Image { display, output, image } => {
+            completed(mut app.transcript, display, output)
             app.session.image_result(move output, move image)
             .Ok
         }
-        .Tool { summary, output } => {
-            let failed = output.starts_with("Error:")
-            if failed { app.transcript.push_tool("  ! $summary: $output", "") }
-            else { app.transcript.push_tool("  ✓ $summary", output) }
+        .Tool { display, output } => {
+            let outcome = completed(mut app.transcript, display, output)
             app.session.result(move output)
-            if failed { .ToolError } else { .Ok }
+            outcome
         }
     }
 }
@@ -122,7 +96,7 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
 priv fn schedule(mut app: App) {
     if app.job.is_some() || app.screen != .Chat || !app.session.busy() { return }
     match app.session.next() {
-        .Idle => {}
+        .Idle => { app.turn_start = .None; app.elapsed = 0 }
         .Limit => stop(mut app, "Stopped at the 64-request limit.")
         .Model => {
             let provider = active_provider(app) ?? {
@@ -139,7 +113,9 @@ priv fn schedule(mut app: App) {
         }
         .Tool(call) => {
             let approval = app.settings.approval
-            if call.name == "bash" { app.transcript.push_preview(coding_agent.preview(call, approval)) }
+            let display = activity(call, approval)
+            app.transcript.preview_activity(activity_row(display, true), display.literal)
+            app.active = .Some(move display)
             app.job = .Some(.Tool { call, approval })
         }
     }

@@ -1,7 +1,7 @@
 namespace tui
 
 @derive(Copy, Eq)
-priv enum Style { Tag, Heading, Bold, Italic, Code, Muted, Link }
+priv enum Style { Tag, Prompt, Primary, Command, Error, Heading, Bold, Italic, Code, Muted, Link }
 
 @derive(Copy, Eq)
 priv struct Span { start: u64, end: u64, style: Style }

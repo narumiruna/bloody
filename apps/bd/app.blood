@@ -25,6 +25,11 @@ priv struct App {
     cols: u64 = 0
     rows: u64 = 0
     suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
+    active: Option<Activity> = .None
+    turn_start: Option<u64> = .None
+    elapsed: u64 = 0
+    last_tick: u64 = 0
+    motion: bool = true
     working: str = ""
     quit: bool = false
 }
@@ -36,7 +41,11 @@ priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {
 
 priv fn line(mut app: App, label: str, text: str) {
     app.transcript.dismiss_preview()
-    app.transcript.push(label, text)
+    if label == "› " { app.transcript.push_prompt(text) }
+    else { app.transcript.push(label, text) }
+    if app.active is .Some(display) {
+        app.transcript.preview_activity(activity_row(display, true), display.literal)
+    }
 }
 
 priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, index: u64) {
@@ -46,6 +55,9 @@ priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, 
 }
 
 priv fn stop(mut app: App, reason: str) {
+    app.turn_start = .None
+    app.elapsed = 0
+    app.active = .None
     app.transcript.follow()
     line(mut app, "  ! ", reason)
     for msg in app.session.stop() { line(mut app, "  not sent  ", msg) }

@@ -6,7 +6,12 @@ pub struct Transcript {
     priv text: str = ""
     priv spans: Vec<Span> = []
     priv tools: Map<u64, u64> = Map.new()
+    priv activities: Map<u64, ToolRow> = Map.new()
+    priv groups: Map<u64, Group> = Map.new()
+    priv group_head: u64 = 0
     priv expanded: bool = false
+    priv gaps: Set<u64> = Set.new()
+    priv tight: bool = false
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
     priv preview: Option<u64> = .None
@@ -29,7 +34,9 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let indent: u64 = 0
     let url = false
     while at < t.text.len() {
+        if t.tight && t.gaps.contains(at) { at += 2; continue }
         t.starts.push(at)
+        if !t.expanded && t.groups.lookup(at) is .Some(group) { at = group.stop; continue }
         if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
         let left = t.cols
         if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
@@ -57,25 +64,56 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     }
 }
 
-priv fn Transcript.finish(mut t: Transcript, start: u64) {
+priv fn Transcript.finish_entry(mut t: Transcript, start: u64, merged: bool = false) {
     t.preview = .None
     t.latest = start
     t.text.push("\r\n")
-    if t.cols > 0 { t.wrap(start) }
+    if t.cols > 0 && !merged { t.wrap(start) }
 }
 
 priv fn Transcript.tag(mut t: Transcript, tag: str) {
     if tag.is_empty() { return }
     let start = t.text.len()
     t.text.push(visible(tag, true))
-    t.spans.push(Span { start, end: t.text.len(), style: .Tag })
+    let style: Style = if tag == "  ! " { .Error } else { .Tag }
+    t.spans.push(Span { start, end: t.text.len(), style })
+}
+
+priv fn Transcript.gap(mut t: Transcript) {
+    if t.text.is_empty() || t.text.ends_with("\r\n\r\n") { return }
+    let _ = t.gaps.insert(t.text.len())
+    t.text.push("\r\n")
+}
+
+pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
+    let start = t.text.len()
+    t.gap()
+    let label = t.text.len()
+    t.lists.insert(label, 2)
+    t.text.push("› ")
+    t.spans.push(Span { start: label, end: t.text.len(), style: .Prompt })
+    let base = t.text.len()
+    let clean = plain(text)
+    let first = true
+    for line in clean.split_views("\r\n") {
+        if !first {
+            t.text.push("\r\n")
+            t.lists.insert(t.text.len(), 2)
+            t.text.push("  ")
+        }
+        t.text.push(line)
+        first = false
+    }
+    t.spans.push(Span { start: base, end: t.text.len(), style: .Primary })
+    t.finish_entry(start)
+    t.latest = label
 }
 
 pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
     let start = t.text.len()
     t.tag(tag)
     t.text.push(plain(text))
-    t.finish(start)
+    t.finish_entry(start)
 }
 
 pub fn Transcript.push_compact(mut t: Transcript, text: str) {
@@ -92,23 +130,27 @@ pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
         t.text.push(plain(body))
     }
     t.tools.insert(start, t.text.len() + 2)
-    t.finish(start)
+    t.finish_entry(start)
 }
 
 pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
     let start = t.text.len()
-    if start > 0 { t.text.push("\r\n") }
+    t.gap()
     let label_start = t.text.len()
     t.tag(tag)
     if !tag.is_empty() { t.text.push("\r\n") }
     let base = t.text.len()
-    let doc = markdown(text)
+    let begin: u64 = 0
+    let end = text.len()
+    while begin < end && (text.byte(begin) == 10 || text.byte(begin) == 13) { begin += 1 }
+    while end > begin && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
+    let doc = markdown(text[begin..end])
     t.text.push(doc.text)
     for span in doc.spans {
         t.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
     }
     doc.lists.for_each { pos, width => t.lists.insert(base + pos, width) }
-    t.finish(start)
+    t.finish_entry(start)
     t.latest = label_start
 }
 
@@ -120,16 +162,17 @@ pub fn Transcript.push_preview(mut t: Transcript, text: str) {
 
 pub fn Transcript.dismiss_preview(mut t: Transcript) {
     let .Some(previous) = t.preview.take() else { return }
-    // The preview owns exactly one tag and no other styling or list metadata.
-    let span = t.spans.len() - 1
-    if t.spans[span].start != t.latest { return }
     t.full_width_rows = 0
-    t.spans.truncate(span)
+    if t.activities.contains(t.latest) {
+        let _ = t.activities.remove(t.latest)
+        let _ = t.tools.remove(t.latest)
+    }
+    t.spans.truncate(t.spans.len() - 1)
     t.text = t.text[0..t.latest].clone()
     while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= t.latest {
         t.starts.truncate(t.starts.len() - 1)
     }
-    if t.top is .Some(i) && i >= t.last_top() { t.follow() }
+    if t.top is .Some(i) && i >= t.starts.len() { t.follow() }
     t.latest = previous
 }
 
@@ -184,6 +227,10 @@ pub fn Transcript.show_latest(mut t: Transcript, cols: u64) {
 
 priv fn sgr(style: Style) -> str {
     match style {
+        .Prompt => PROMPT
+        .Primary => PRIMARY
+        .Command => COMMAND
+        .Error => ERROR
         .Tag => LAVENDER
         .Heading => "${LAVENDER}\x1b[1m"
         .Bold => "\x1b[1m"
@@ -230,6 +277,10 @@ pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
 }
 
 pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64) -> str {
+    if t.tight != (height < 8) {
+        t.tight = height < 8
+        if cols > 0 && !t.gaps.is_empty() { t.reindex(cols) }
+    }
     if cols < 3 || height < 2 || t.is_empty() { return t.render(cols, height) }
     // Appends can only increase the full-width row count. Reuse that lower
     // bound so we don't rewrap the entire history twice on every frame.
@@ -258,11 +309,22 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
     for i in first..end {
         let start = t.starts[i]
         let stop = t.starts.get_cloned(i + 1) ?? t.text.len()
+        if t.tight && stop >= 2 && t.gaps.contains(stop - 2) { stop -= 2 }
         let hard = t.text.byte(stop - 1) == 10
         let limit = if hard { stop - 2 } else { stop }
         let indent = t.indents.lookup(start) ?? 0
         if indent > 0 { out.push(std.text.repeat(" ", indent)) }
-        if !t.expanded && t.tools.contains(start) {
+        if !t.expanded && t.activities.get_view(start) is .Some(row) {
+            let color = match row.status {
+                .Success => SUCCESS
+                .Running => COMMAND
+                _ => ERROR
+            }
+            let line = if t.groups.lookup(start) is .Some(g) && g.reads + g.searches + g.listings > 1 {
+                grouped(g, cols)
+            } else { compact(row, cols) }
+            out.push("$color$line$RESET")
+        } else if !t.expanded && t.tools.contains(start) {
             let entry = t.text[start..limit]
             let line = entry[0..entry.find("\r") ?? entry.len()]
             out.push("$MUTED${label(line, cols)}$RESET")
@@ -279,3 +341,49 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
     }
     out
 }
+
+// Only the head needs a range: expanded wrapping still visits every original
+// entry. The previous range must end exactly here (no intervening message).
+priv fn Transcript.extend_group(mut t: Transcript, start: u64, row: ToolRow) -> bool {
+    if row.status != .Success { return false }
+    let head = t.group_head
+    let group = t.groups.lookup(head) ?? Group {}
+    if group.stop != start { head = start; group = Group {} }
+    match row.action {
+        "Read" => group.reads += 1
+        "Search" => group.searches += 1
+        "List" => group.listings += 1
+        _ => return false
+    }
+    if row.bash { group.bash += 1 }
+    group.stop = t.text.len() + 2
+    t.groups.insert(head, group)
+    t.group_head = head
+    start != head
+}
+
+pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: str, body: str) {
+    let start = t.text.len()
+    t.text.push("  ${marker(row.status)} ${plain(literal)}")
+    let style: Style = if row.status == .Success || row.status == .Running { .Command } else { .Error }
+    t.spans.push(Span { start, end: t.text.len(), style })
+    if !body.is_empty() {
+        t.text.push("\r\n")
+        t.text.push(plain(body))
+    }
+    t.tools.insert(start, t.text.len() + 2)
+    let merged = t.extend_group(start, row)
+    t.activities.insert(start, move row)
+    let hidden = merged && !t.expanded
+    t.finish_entry(start, hidden)
+}
+
+pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal: str) {
+    t.dismiss_preview()
+    let previous = t.latest
+    row.status = .Running
+    t.push_activity(move row, literal, "")
+    t.preview = .Some(previous)
+}
+
+pub fn Transcript.details(t: Transcript) -> bool { t.expanded }

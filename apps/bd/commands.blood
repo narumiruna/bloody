@@ -48,11 +48,11 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
         return
     }
     let delivery = app.session.submit(text.clone(), follow)
-    if delivery != .Start {
+    if delivery == .Start { start_turn(mut app) } else {
         record_queue(mut app, .Queued { content: text.clone(), follow })
     }
     let label = match delivery {
-        .Start => "  you  "
+        .Start => "› "
         .Steer => "  steer  "
         .FollowUp => "  queued  "
     }

@@ -1,0 +1,121 @@
+namespace bd
+
+// Only validated display fields cross into the transcript. The literal summary
+// is independent of the (deliberately small) shell vocabulary below.
+priv struct Activity {
+    tool: str
+    literal: str
+    action: str = ""
+    target: str = ""
+    reason: str = ""
+    skip: bool = false
+}
+
+priv fn classify(mut a: Activity, command: str) {
+    // Accept plain words only. In particular don't interpret quoting, globbing,
+    // assignments, substitutions, redirection or command separators.
+    for c in command.chars() {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 160 { continue }
+        if c != 32 && c != 45 && c != 46 && c != 47 && c != 95 { return }
+    }
+    let words: Vec<str> = []
+    for word in command.split_views(" ") {
+        if word.is_empty() { continue }
+        if words.len() >= 5 { return }
+        words.push(word.to_owned())
+    }
+    if words.is_empty() { return }
+    let program = words[0]
+    let search = program == "rg" || program == "grep"
+    let i: u64 = 1
+    while i < words.len() && words[i].starts_with("-") {
+        let flag = words[i]
+        if search && (flag == "-n" || flag == "-i" || flag == "-F") { i += 1; continue }
+        if program == "ls" && (flag == "-l" || flag == "-a" || flag == "-la" || flag == "-al") { i += 1; continue }
+        return
+    }
+    let count = words.len() - i
+    if program == "ls" && count <= 1 {
+        a.action = "List"
+        a.target = if count == 0 { "." } else { words[i].clone() }
+    } else if program == "cat" && count == 1 {
+        a.action = "Read"
+        a.target = words[i].clone()
+    } else if search && (count == 1 || count == 2) {
+        if count == 2 && words[i + 1].starts_with("-") { return }
+        a.action = "Search"
+        a.target = if count == 1 { words[i].clone() } else { "${words[i]} in ${words[i + 1]}" }
+    }
+}
+
+priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
+    let tool = match call.name {
+        "read" => "Read"
+        "write" => "Write"
+        "edit" => "Edit"
+        "bash" => "Bash"
+        _ => "Unknown tool"
+    }
+    let a = Activity { tool: tool.clone(), literal: tool.clone() }
+    let args = ai.validate_call(coding_agent.tools(approval), call) ?? return a
+    let value = args.get_view(if tool == "Bash" { "command" } else { "path" }) ?? return a
+    if tool == "Bash" {
+        if value.trim().is_empty() || value.contains("\u{0}") { return a }
+        if approval is .Auto {
+            let reason = args.get_view("reason") ?? return a
+            if reason.trim().is_empty() { return a }
+            a.reason = tui.single_line(reason)
+            a.skip = args.get_view("approved") == .Some("false")
+        }
+        classify(mut a, value)
+    } else {
+        a.action = tool.clone()
+        a.target = tui.single_line(value)
+    }
+    let gap = if tool == "Write" { "  " } else { "   " }
+    a.literal = "$tool$gap${tui.plain(value)}"
+    a
+}
+
+priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
+    let row = tui.ToolRow { bash: a.tool == "Bash", action: a.action.clone(), target: a.target.clone() }
+    if a.action.is_empty() { row.label = tui.single_line(a.literal) }
+    else {
+        let verb = if !active { a.action.clone() } else { match a.action {
+            "Read" => "Reading"
+            "Search" => "Searching for"
+            "List" => "Listing"
+            "Write" => "Writing"
+            _ => "Editing"
+        } }
+        row.label = if row.bash { "Bash · $verb" } else { move verb }
+    }
+    if active {
+        row.status = .Running
+        if !a.reason.is_empty() {
+            row.label = if a.skip { "Bash · Skipping: ${a.reason}" } else { "Bash · ${a.reason}" }
+            row.target = ""
+        }
+    }
+    row
+}
+
+priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> Outcome {
+    let row = activity_row(a, false)
+    let result: Outcome = .Ok
+    if output == agent.INTERRUPTED { row.status = .Interrupted }
+    else if output.starts_with("Skipped by model: ") || output.starts_with("Skipped: ") {
+        row.status = .Skipped
+        result = .Skipped
+    } else if output.starts_with("Error:") {
+        row.status = .Failed
+        result = .ToolError
+    } else if output.starts_with("Warning:") || output.contains("\n[output truncated: middle omitted]\n") {
+        row.status = .Warning
+    }
+    if row.status != .Success {
+        row.note = tui.single_line(output[0..output.find("\n") ?? output.len()])
+    }
+    transcript.push_activity(move row, a.literal, output)
+    result
+}

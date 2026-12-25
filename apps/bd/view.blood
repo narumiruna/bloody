@@ -2,6 +2,7 @@ namespace bd
 
 priv const ACCENT: str = "\x1b[38;2;197;175;253m"
 priv const DIM: str = "\x1b[38;2;160;165;182m"
+priv const DIVIDER: str = "\x1b[38;2;93;98;117m"
 priv const RESET: str = "\x1b[0m"
 
 priv fn status(app: App) -> str {
@@ -24,9 +25,23 @@ priv fn header(app: App, cells: u64) -> str {
         else if app.session.busy() { "Busy" }
         else if app.debug_warned && app.transcript.is_empty() { LOG_WARNING }
         else { "Ready" }
-    let right = if app.transcript.scrolled() {
-        if cells >= 30 + std.text.str_width(state) { "↑ History · PgDn  $state" } else { "↑ PgDn" }
-    } else { "● $state" }
+    let history = app.transcript.scrolled()
+    let right = if history {
+        if cells >= 30 + std.text.str_width(state) { "↑ History · PgDn  $state" } else { "↑ $state" }
+    } else if app.session.busy() { state.clone() } else { "● $state" }
+    if app.session.busy() && app.turn_start.is_some() {
+        let timed = "$right · ${app.elapsed / 1_000_000_000}s"
+        if cells >= std.text.str_width(timed) + 12 {
+            right = move timed
+            if app.motion && cells >= std.text.str_width(right) + 14 {
+                let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+                right = "${frames[(app.elapsed / 125_000_000) % frames.len()]} $right"
+            }
+        }
+    }
+    if cells < std.text.str_width(right) + 12 && app.session.busy() {
+        return "\x1b[H$ACCENT${tui.label(right, cells)}$RESET"
+    }
     let title = bar("bd  ${app.cwd}", right, cells)
     "\x1b[H$ACCENT$title$RESET"
 }
@@ -35,22 +50,31 @@ priv fn footer(app: App, cells: u64) -> str {
     let info = status(app)
     if app.screen != .Chat { return tui.label(info, cells) }
     let thinking = "Thinking: ${thinking_name(effective_thinking(app.settings))}"
+    let toggle = if app.transcript.details() { "Ctrl+O collapse" } else { "Ctrl+O details" }
     if app.session.busy() {
         let progress = "Working…  ·  $info"
-        let hints = "${app.session.queued()} queued  ·  Enter steer  ·  Alt+Enter follow-up  ·  Ctrl+C stop"
-        if cells >= std.text.str_width(progress) + std.text.str_width(hints) + 2 { return bar(progress, hints, cells) }
-        let compact = "${app.session.queued()} queued  ·  Ctrl+C stop"
-        if cells >= std.text.str_width(progress) + std.text.str_width(compact) + 2 { return bar(progress, compact, cells) }
         let short = "Working…  ·  $thinking"
-        if cells >= std.text.str_width(short) + std.text.str_width(compact) + 2 { return bar(short, compact, cells) }
-        if cells >= std.text.str_width(short) + 13 && app.session.queued() == 0 { return bar(short, "Ctrl+C stop", cells) }
-        return tui.label("Working…  ·  $compact", cells)
+        let queue = "${app.session.queued()} queued"
+        let compact = "$queue  ·  Ctrl+C stop"
+        let hints = "$queue  ·  Enter steer  ·  Alt+Enter follow-up  ·  $toggle  ·  Ctrl+C stop"
+        let tools = "$queue  ·  $toggle  ·  Ctrl+C stop"
+        for keys in [hints, tools.clone()] {
+            for left in [progress.clone(), short.clone(), "Working…"] {
+                if cells >= std.text.str_width(left) + std.text.str_width(keys) + 2 { return bar(left, keys, cells) }
+            }
+        }
+        if cells >= std.text.str_width(tools) { return tools }
+        if cells >= std.text.str_width(compact) + 10 { return bar("Working…", compact, cells) }
+        return tui.label("Ctrl+C stop · $queue", cells)
     }
     if app.binding.is_some() && cells < std.text.str_width(info) { return bar(app.settings.model, thinking, cells) }
     let keys = if suggesting(app) { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
         else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
-        else { "PgUp/PgDn scroll  ·  Ctrl+O tools  ·  / commands" }
-    if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 { return tui.label(info, cells) }
+        else { "PgUp/PgDn scroll  ·  ${toggle}  ·  / commands" }
+    if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 {
+        if !suggesting(app) && !app.transcript.is_empty() { return bar(info, toggle, cells) }
+        return tui.label(info, cells)
+    }
     bar(info, keys, cells)
 }
 
@@ -182,14 +206,11 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         }
         height -= extra
     }
-    let divider = app.screen is .Chat && rows >= 10 && height > warning.len() + 2 &&
-        (app.working.is_empty() || app.session.busy())
-    if divider { height -= 1 }
     // Keep the sign-in URL soft-wrapped so it can be copied intact.
     let content = if app.screen is .Callback { app.transcript.render(cols, height) }
         else { app.transcript.render_scrollable(cols, height) }
     if top > 1 { out.push(header(app, cells)) }
-    if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
+    if top > 2 { out.push("\x1b[2;1H$DIVIDER${std.text.repeat("─", cells)}$RESET") }
     if height > 0 && !warning.is_empty() { out.push(welcome(warning, top, height, cells)) }
     else { out.push("\x1b[${top};1H$content") }
     let row = rows + 1 - controls - extra
@@ -202,7 +223,6 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${rows};1H$DIM$waiting$RESET")
         return out
     }
-    if divider { out.push("\x1b[${row - count - 1};1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
     if count > 0 { out.push(suggestions(app, row - count, count, cells)) }
     if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
     let hidden = app.screen != .Chat

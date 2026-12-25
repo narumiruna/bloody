@@ -92,7 +92,7 @@ test "Working stays at the prompt across model and tool steps until idle" {
         app.working = "Running read"
         on_key(mut app, .Text("correction"))
         assert frame(mut app, 42, 6).contains("Working…")
-        receive(mut app, .Tool { summary: "read", output: "ok" })
+        receive(mut app, .Tool { display: Activity { tool: "read", literal: "read" }, output: "ok" })
         assert frame(mut app, 42, 6).contains("Working…")
         schedule(mut app)
         assert app.job.take() is .Some(.Model { .. })
@@ -278,7 +278,7 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = shell_preview("echo hello")
         let _ = app.job.take()
-        receive(mut app, .Tool { summary: "Bash   echo hello", output: "first\nsecond" })
+        receive(mut app, .Tool { display: Activity { tool: "Bash", literal: "Bash   echo hello" }, output: "first\nsecond" })
         app.editor.apply(.Text("draft"))
         let folded = frame(mut app, 100, 24)
         assert folded.contains("✓ Bash") && !folded.contains("second")
@@ -349,6 +349,7 @@ test "movement keeps slash selection and picker navigation stays in the picker" 
         assert app.menu.index == 0
     }
 }
+
 test "/thinking saves the selected level and shows the effective effort while working" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?

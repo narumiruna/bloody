@@ -1,0 +1,77 @@
+namespace tui
+
+@derive(Copy, Eq)
+pub enum ToolStatus { Running, Success, Failed, Skipped, Interrupted, Warning }
+
+pub struct ToolRow {
+    pub status: ToolStatus = .Success
+    pub bash: bool = false
+    pub action: str = ""
+    pub label: str = ""
+    pub target: str = ""
+    pub note: str = ""
+}
+
+priv fn marker(status: ToolStatus) -> str {
+    match status {
+        .Running => "…"
+        .Success => "✓"
+        .Failed => "!"
+        .Skipped => "skip"
+        .Interrupted => "! Interrupted"
+        .Warning => "! Warning"
+    }
+}
+
+priv fn middle(text: str, cells: u64) -> str {
+    if cells < 4 || std.text.str_width(text) <= cells { return label(text, cells) }
+    let head = prefix(text, cells / 3)
+    let tail = suffix(text, cells - std.text.str_width(head) - 1)
+    "$head…$tail"
+}
+
+priv fn compact(row: ToolRow, cols: u64) -> str {
+    let line = "  ${marker(row.status)} ${single_line(row.label)}"
+    let used = std.text.str_width(line)
+    if !row.target.is_empty() && used + 1 < cols {
+        let target = single_line(row.target)
+        line.push(" ")
+        line.push(middle(target, cols - used - 1))
+    }
+    if !row.note.is_empty() { line.push(": ${single_line(row.note)}") }
+    label(line, cols)
+}
+
+@derive(Copy)
+priv struct Group {
+    stop: u64 = 0
+    bash: u64 = 0
+    reads: u64 = 0
+    searches: u64 = 0
+    listings: u64 = 0
+}
+
+priv fn count(mut details: str, n: u64, noun: str, plural: str) {
+    if n == 0 { return }
+    if !details.is_empty() { details.push(", ") }
+    details.push("$n ")
+    details.push(if n == 1 { noun } else { plural })
+}
+
+priv fn grouped(g: Group, cols: u64) -> str {
+    let n = g.reads + g.searches + g.listings
+    let name = if n == g.bash { "Bash calls" } else { "inspections" }
+    let line = "  ✓ $n $name"
+    let details = ""
+    count(mut details, g.reads, "read", "reads")
+    count(mut details, g.searches, "search", "searches")
+    count(mut details, g.listings, "listing", "listings")
+    let full = "$line · $details"
+    if std.text.str_width(full) <= cols { line = move full }
+    if g.bash > 0 && g.bash < n {
+        let mixed = "$line · ${g.bash} Bash, ${n - g.bash} Read"
+        if std.text.str_width(mixed) <= cols { line = move mixed }
+    }
+    label(line, cols)
+}
+

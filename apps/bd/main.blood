@@ -10,6 +10,23 @@ priv fn check_config(app: App) needs { std.sys.Fs } fails { StorageError } {
     check_dir(current)?
 }
 
+// A turn spans all model/tool jobs. Polling already wakes for input while
+// busy; only repaint the header, without moving the editor caret.
+priv fn tick(mut app: App) -> bool needs { std.sys.Clock } {
+    let .Some(start) = app.turn_start else { return false }
+    let now = std.sys.Clock.now()
+    if now - app.last_tick < 125_000_000 { return false }
+    app.elapsed = now - start
+    app.last_tick = now
+    true
+}
+
+priv fn start_turn(mut app: App) needs { std.sys.Clock } {
+    app.last_tick = std.sys.Clock.now()
+    app.turn_start = .Some(app.last_tick)
+    app.elapsed = 0
+}
+
 priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
     let keys = loop {
@@ -17,6 +34,12 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
         let (cols, rows) = terminal.size()
         if cols != app.cols || rows != app.rows {
             render(mut app, terminal)?
+        } else if busy && events.is_empty() && rows >= 3 && cols > 1 && app.turn_start.is_some() {
+            let before = header(app, cols - 1)
+            if tick(mut app) {
+                let after = header(app, cols - 1)
+                if before != after { std.sys.Stdio.write_out("\x1b7$after\x1b[K\x1b8")? }
+            }
         }
         if !events.is_empty() { break move events }
         if busy { return }
@@ -35,9 +58,13 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     check_config(app)?
+    if app.session.busy() {
+        if app.turn_start.is_none() { start_turn(mut app) }
+        else { let _ = tick(mut app) }
+    }
     app.working = match job {
         .Model { .. } => "Thinking"
-        .Tool { call, .. } => "Running ${call.name}"
+        .Tool { .. } => if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
         .Login { .. } => "Signing in"
     }
     render(mut app, terminal)?
@@ -137,6 +164,8 @@ Example:
             let settings = load_settings(dir)?
             let binding = saved_identity(dir, settings.provider)?
             let app = App { dir, config_path: std.path.join(home, ".bd"), settings, binding }
+            app.motion = std.sys.Env.var_non_empty("BD_REDUCED_MOTION").is_none() &&
+                std.sys.Env.var_non_empty("TERM") != .Some("dumb")
             run(mut app, prompt)?
             0
         } catch {
