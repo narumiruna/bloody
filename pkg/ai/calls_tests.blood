@@ -243,6 +243,23 @@ test "completed message snapshots must include all previously reported parts" {
     }
 }
 
+test "unfinished message and content snapshots cannot become a successful text reply" {
+    let message = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","status":"in_progress","content":[{"type":"output_text","text":"In"}]}}"#)
+    let part = sse(r#"{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"In"}}"#)
+    let done = item_done(0, MESSAGE_ITEM)
+    let end = terminal(completed(""))
+    for start in [message, part] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$end")) } {
+            assert (try reply(.OpenAICodex)) is .Err(.Incomplete)
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.Incomplete)
+        }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$done$end")) } {
+            assert reply(.OpenAICodex)?.text == "Inspecting"
+            assert tool_reply(.OpenAICodex, [])?.text == "Inspecting"
+        }
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)

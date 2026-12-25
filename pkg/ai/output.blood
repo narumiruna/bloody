@@ -7,10 +7,11 @@ priv fn document(raw: str) -> std.json.Cursor from { raw } fails { Error, std.js
     std.json.Cursor.new(raw)
 }
 
-priv fn part_text(part: std.json.Cursor) -> str fails { Error, std.json.Bad } {
+priv fn part_text(part: std.json.Cursor, partial: bool = false) -> str fails { Error, std.json.Bad } {
     let kind = part.field("type")?.as_str()?
     if kind == "refusal" { fail .Refused }
     if kind != "output_text" { fail .InvalidResponse }
+    if !partial { let _ = snapshot_complete(part, false)? }
     part.field("text")?.as_str()?
 }
 
@@ -42,7 +43,7 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
         fail .InvalidResponse
     }
     let text: Vec<str> = []
-    while parts.next_elem()? is .Some(part) { text.push(part_text(part)?) }
+    while parts.next_elem()? is .Some(part) { text.push(part_text(part, !complete)?) }
     if complete {
         let extra = Position { output: index, content: text.len() }
         if !stream.anonymous_deltas && stream.parts.contains(extra) { fail .InvalidResponse }
@@ -84,7 +85,7 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
     else if !stream.anonymous_deltas {
         if index != stream.item_types.len() || matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
-    if !stream.calls.is_empty() && !stream.pending_items.is_empty() { fail .Incomplete }
+    if !stream.pending_items.is_empty() { fail .Incomplete }
     let calls = finished_calls(mut stream)?
     if text.is_empty() && calls.is_empty() { fail .InvalidResponse }
     let usage: Option<Usage> = match doc.opt_field("usage")? {
@@ -97,7 +98,11 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
 @derive(Copy, Eq, Hash, Ord)
 priv struct Position { output: u64, content: u64 }
 
-priv struct Part { text: str = "", complete: bool = false }
+priv struct Part {
+    text: str = ""
+    complete: bool = false
+    pending_snapshot: bool = false
+}
 
 priv struct Stream {
     parts: Map<Position, Part> = Map.new()
@@ -147,7 +152,7 @@ priv fn snapshot_part(mut stream: Stream, pos: Position, text: str, complete: bo
         check_snapshot(part, text)?
         if part.complete { return }
     }
-    stream.parts.insert(pos, Part { text: text.clone(), complete })
+    stream.parts.insert(pos, Part { text: text.clone(), complete, pending_snapshot: !complete })
 }
 
 priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
@@ -195,7 +200,7 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
         if content == std.u64.MAX { fail .InvalidResponse }
         let pos = Position { output, content }
         let part = doc.field("part")?
-        snapshot_part(mut stream, pos, part_text(part)?, snapshot_complete(part, true)?)?
+        snapshot_part(mut stream, pos, part_text(part, true)?, snapshot_complete(part, true)?)?
         return
     }
     // Unindexed streams report parts consecutively. A content snapshot can
@@ -235,6 +240,8 @@ priv fn streamed_text(stream: Stream) -> str fails { Error } {
         if pos.content != next { fail .Incomplete }
         next += 1
         let .Some(part) = stream.parts.get_view(pos) else { fail .InvalidResponse }
+        // Raw deltas can stand alone. An explicitly added part needs a final snapshot.
+        if part.pending_snapshot { fail .Incomplete }
         text.push(part.text)
     }
     text
