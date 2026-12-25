@@ -32,6 +32,10 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
     }
     let text: Vec<str> = []
     while parts.next_elem()? is .Some(part) { text.push(part_text(part)?) }
+    if !added {
+        if stream.message_sizes.lookup(index) is .Some(count) && count != text.len() { fail .InvalidResponse }
+        stream.message_sizes.insert(index, text.len())
+    }
     text
 }
 
@@ -42,16 +46,17 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
     if status != "completed" || doc.opt_field("incomplete_details")?.is_some() { fail .Incomplete }
     let text = ""
     let matched: u64 = 0
+    let index: u64 = 0
     if doc.opt_field("output")? is .Some(output) {
         let items = output
-        let index: u64 = 0
         let call_count: u64 = 0
         while items.next_elem()? is .Some(item) {
+            let check_parts = stream.indexed || stream.message_sizes.contains(index)
             let parts = output_item(mut stream, index, item, false)?
             if stream.calls.contains(index) { call_count += 1 }
             for i in 0..parts.len() {
                 let pos = Position { output: index, content: i }
-                if stream.indexed && stream.parts.get_view(pos) is .Some(seen) {
+                if check_parts && stream.parts.get_view(pos) is .Some(seen) {
                     check_snapshot(seen, parts[i])?
                     matched += 1
                 }
@@ -61,10 +66,11 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
         }
         if index > 0 && call_count != stream.calls.len() { fail .InvalidResponse }
     }
-    // Without indexes, deltas may span several terminal parts.
-    if text.is_empty() { text = streamed_text(stream)? }
+    // Fall back to the stream only when there are no terminal output items.
+    // An explicit message with no parts is still a snapshot to reconcile.
+    if index == 0 { text = streamed_text(stream)? }
     else if stream.indexed {
-        if matched != stream.parts.len() { fail .InvalidResponse }
+        if index != stream.item_types.len() || matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
     let calls = finished_calls(mut stream)?
     if text.is_empty() && calls.is_empty() { fail .InvalidResponse }
@@ -84,6 +90,7 @@ priv struct Stream {
     parts: Map<Position, Part> = Map.new()
     calls: Map<u64, PendingCall> = Map.new()
     call_indexes: Map<str, u64> = Map.new()
+    message_sizes: Map<u64, u64> = Map.new()
     item_types: Map<u64, str> = Map.new()
     item_ids: Map<u64, str> = Map.new()
     item_indexes: Map<str, u64> = Map.new()
@@ -121,6 +128,7 @@ priv fn check_snapshot(part: Part, text: str) fails { Error } {
 }
 
 priv fn snapshot_part(mut stream: Stream, pos: Position, text: str, complete: bool = true) fails { Error } {
+    if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count { fail .InvalidResponse }
     if !complete && text.is_empty() { return }
     if stream.parts.get_view(pos) is .Some(part) {
         check_snapshot(part, text)?
@@ -181,6 +189,7 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
     stream.content = content
     stream.text_done = kind == "response.output_text.done"
     if kind == "response.output_text.delta" {
+        if stream.message_sizes.contains(output) { fail .InvalidResponse }
         let part = stream.parts.take_or(pos, Part {})
         if part.complete { fail .InvalidResponse }
         part.text.push(doc.field("delta")?.as_str()?)

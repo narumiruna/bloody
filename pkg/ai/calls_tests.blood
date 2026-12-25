@@ -139,6 +139,29 @@ test "message and call identities cannot overlap across JSON or streamed snapsho
     }
 }
 
+test "an empty terminal output is not an explicit empty message snapshot" {
+    let empty = r#"{"type":"message","content":[]}"#
+    let text = item_done(0, MESSAGE_ITEM)
+    let blank = item_done(0, empty)
+    let call = item_done(1, CALL_ITEM)
+    let no_items = terminal(completed(""))
+    let without_text = terminal(completed("$empty,$CALL_ITEM"))
+    let full = terminal(completed("$MESSAGE_ITEM,$CALL_ITEM"))
+    let unindexed = "$text$call".replace("\"output_index\":0,", "").replace("\"output_index\":1,", "")
+    let changed = full.replace("Inspecting", "Inspecting more")
+    for raw in ["$text$call$without_text", "$blank$call$full", "$blank$text$call$no_items", "$unindexed$changed"] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+        }
+    }
+    for tail in [no_items, full] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$text$call$tail")) } {
+            let result = tool_reply(.OpenAICodex, [])?
+            assert result.text == "Inspecting" && result.calls == [read_call()]
+        }
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
