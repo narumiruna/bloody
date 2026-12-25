@@ -16,8 +16,9 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
         let events = terminal.read(busy)?
         let (cols, rows) = terminal.size()
         if cols != app.cols || rows != app.rows {
-            if app.screen is .Allow { app.menu.index = 0 }
             render(mut app, terminal)?
+            // Input already in this read predates the resized preview.
+            if app.screen is .Allow && !events.is_empty() { app.review = .Redraw }
         }
         if !events.is_empty() { break move events }
         if busy { return }

@@ -328,7 +328,7 @@ bd
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
-- Use Page Up and Page Down to scroll the conversation, including while a task runs or a shell approval is open. Page Down to the end to follow new output again. Shell approval requires the latest page and at least 32 columns by 7 rows. Esc still denies the command while you scroll.
+- Use Page Up and Page Down to scroll the conversation, including while a task runs or a shell approval is open. Page Down to the end to follow new output again. Shell approval requires a reported window size of at least 32 columns by 7 rows. For a long command, use Page Down to review each page before the approval menu appears. Resizing restarts the review. Esc still denies the command while you scroll.
 
 ### First session
 

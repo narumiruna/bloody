@@ -3,6 +3,9 @@ namespace bd
 @derive(Copy, Eq)
 priv enum Screen { Chat, Login, ApiKey, Callback, Models, Settings, Allow }
 
+@derive(Copy, Eq)
+priv enum Review { Start, Reading, Redraw, Ready }
+
 priv struct App {
     dir: str
     config_path: str
@@ -14,6 +17,7 @@ priv struct App {
     menu: tui.Menu = tui.Menu { title: "", labels: [] }
     login: Option<ai.Login> = .None
     pending: Option<ai.Call> = .None
+    review: Review = .Start
     job: Option<Job> = .None
     transcript: tui.Transcript = tui.Transcript.new()
     cwd: str = ""
@@ -35,6 +39,7 @@ priv fn line(mut app: App, label: str, text: str) {
 
 priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, index: u64) {
     app.transcript.follow()
+    if screen is .Allow { app.review = .Start }
     app.screen = screen
     app.menu = tui.Menu { title: title.clone(), labels, index }
 }

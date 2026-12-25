@@ -90,6 +90,53 @@ test "scrolling and shrinking never let an off-screen shell approval run" {
     }
 }
 
+priv fn shell_preview(command: str) -> App {
+    let app = sample_app()
+    submit(mut app, "task", false)
+    schedule(mut app)
+    let _ = app.job.take()
+    let call = ai.Call { name: "bash", call_id: "test", arguments: "{\"command\":\"$command\"}" }
+    provide { std.sys.MemFs } {
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+    }
+    schedule(mut app)
+    app
+}
+
+test "a shell preview needs measured dimensions and shows the full short command at minimum size" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = shell_preview("echo hello")
+        assert app.screen is .Allow
+        assert frame(mut app, 0, 0).contains("Resize")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.job.is_none() && app.screen is .Allow
+        let small = frame(mut app, 32, 7)
+        assert small.contains("bash command=\"echo hello\"") && small.contains("→ Deny")
+    }
+}
+
+test "a long shell preview starts at the command and needs a paint after each page" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456789")
+        let first = frame(mut app, 32, 7)
+        assert first.contains("bash command=\"echo") && !first.contains("Allow once")
+        on_key(mut app, .PageDown)
+        on_key(mut app, .PageDown)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.job.is_none() && app.screen is .Allow
+        let end = frame(mut app, 32, 7)
+        assert end.contains("789\"") && end.contains("→ Deny")
+        assert frame(mut app, 33, 7).contains("PgDn to review")
+        on_key(mut app, .PageDown)
+        assert frame(mut app, 33, 7).contains("→ Deny")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.job.take() is .Some(.Tool { approved, .. }) && approved
+    }
+}
+
 test "tiny and narrow frames always leave a usable editor or selector" {
     let app = sample_app()
     let widths: Vec<u64> = [1, 2, 8, 19, 65, 70]

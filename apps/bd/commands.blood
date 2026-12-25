@@ -75,7 +75,12 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
         return
     }
     if key is .PageUp || key is .PageDown {
-        if app.screen is .Allow { app.menu.index = 0 }
+        if app.screen is .Allow {
+            // One page per paint, even when a read contains multiple keys.
+            if app.review is .Start || app.review is .Redraw { return }
+            app.review = .Redraw
+            app.menu.index = 0
+        }
         app.transcript.page(key is .PageUp)
         return
     }
@@ -101,7 +106,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
         return
     }
     // A scrollback page may show a different command from the pending one.
-    if app.screen is .Allow && (!approval_fits(app) || app.transcript.scrolled()) { return }
+    if app.screen is .Allow && app.review != .Ready { return }
     if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
         if app.screen is .Chat && !app.suggestions.labels.is_empty() {
             if key is .Up || key is .Down {

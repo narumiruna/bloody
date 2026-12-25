@@ -102,11 +102,16 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
 }
 
 // Paint one bounded frame. Drop decoration, then chrome, before the active field.
-priv fn frame(mut app: App, cols: u64, rows: u64) -> str {
-    app.cols = cols
-    app.rows = rows
+priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
+    if app.screen is .Allow && (app.cols != width || app.rows != height_hint) {
+        app.menu.index = 0
+        app.review = .Start
+    }
+    app.cols = width
+    app.rows = height_hint
+    let cols: u64 = if width == 0 { 80 } else { width }
+    let rows: u64 = if height_hint == 0 { 24 } else { height_hint }
     let out = "\x1b[?25l\x1b[0m\x1b[2J"
-    if rows == 0 || cols == 0 { return out }
     let cells = cols - 1
     let top: u64 = if rows >= 10 { 3 } else if rows >= 3 { 2 } else { 1 }
     let available = rows + 1 - top
@@ -117,9 +122,11 @@ priv fn frame(mut app: App, cols: u64, rows: u64) -> str {
         return out
     }
     let controls = if editing { std.num.min(2, available) }
+        else if app.screen is .Allow && available < 9 { 4 }
         else { std.num.min(available, app.menu.labels.len() + 3) }
     let count = if app.screen is .Chat { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
     let height = available - controls - count
+    if app.screen is .Allow && app.review is .Start { app.transcript.show_latest(cols) }
     let content = app.transcript.render(cols, height)
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
@@ -127,12 +134,16 @@ priv fn frame(mut app: App, cols: u64, rows: u64) -> str {
     else { out.push("\x1b[${top};1H$content") }
     let row = rows + 1 - controls
     if !editing {
-        if app.screen is .Allow && app.transcript.scrolled() {
-            out.push("\x1b[${row};1H")
-            out.push(tui.label("PgDn to review latest · Esc deny", cells))
-        } else {
-            out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")
+        if app.screen is .Allow {
+            if app.transcript.scrolled() {
+                app.review = .Reading
+                out.push("\x1b[${row};1H")
+                out.push(tui.label("PgDn to review Bash · Esc deny", cells))
+                return out
+            }
+            app.review = .Ready
         }
+        out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")
         return out
     }
     if count > 0 { out.push(suggestions(app, row - count, count, cells)) }

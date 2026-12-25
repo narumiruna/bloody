@@ -34,9 +34,10 @@ pub fn Terminal.close(move t: Terminal) needs { std.sys.Stdio, std.sys.Tty, std.
     }
 }
 
+/// Zero dimensions mean the terminal could not report its size.
 pub fn Terminal.size(t: Terminal) -> (u64, u64) needs { std.sys.Tty } {
-    let size = std.sys.Tty.winsize(t.fd) ?? return (80, 24)
-    if size.cols == 0 || size.rows == 0 { return (80, 24) }
+    let size = std.sys.Tty.winsize(t.fd) ?? return (0, 0)
+    if size.cols == 0 || size.rows == 0 { return (0, 0) }
     (size.cols.to_u64(), size.rows.to_u64())
 }
 
