@@ -1,9 +1,16 @@
 namespace ai
 
+pub enum ParameterType {
+    Boolean
+    StringEnum(Vec<str>)
+}
+
 pub struct Tool {
     pub name: str
     pub description: str
     pub parameters: Vec<str>
+    // Names in parameters are required, in order, and default to string.
+    pub types: Map<str, ParameterType> = Map.new()
 }
 
 @derive(Eq)
@@ -43,11 +50,20 @@ priv struct Parameters {
 priv struct Property {
     @std.Json(rename: "type")
     kind: str = "string"
+    @std.Json(rename: "enum", omit_empty)
+    choices: Option<Vec<str>> = .None
 }
 
 priv fn function(tool: Tool) -> Function {
     let properties: Map<str, Property> = Map.new()
-    for name in tool.parameters { properties.insert(name.clone(), Property {}) }
+    for name in tool.parameters {
+        let property = match tool.types.lookup(name) {
+            .None => Property {}
+            .Some(.Boolean) => Property { kind: "boolean" }
+            .Some(.StringEnum(values)) => Property { choices: .Some(move values) }
+        }
+        properties.insert(name.clone(), move property)
+    }
     Function {
         name: tool.name.clone()
         description: tool.description.clone()
@@ -56,6 +72,7 @@ priv fn function(tool: Tool) -> Function {
 }
 
 /// Validate arguments separately so the caller can report an error for this call ID.
+/// Boolean arguments must be JSON booleans and return as "true" or "false".
 pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error } {
     for tool in tools {
         if tool.name != call.name { continue }
@@ -64,7 +81,16 @@ pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error }
         while (cursor.next_field() ?? fail .InvalidResponse) is .Some(field) {
             let key = field.key_str() ?? fail .InvalidResponse
             if !tool.parameters.contains(key) || args.contains(key) { fail .InvalidResponse }
-            args.insert(move key, field.value.as_str() ?? fail .InvalidResponse)
+            let value = match tool.types.lookup(key) {
+                .None => field.value.as_str() ?? fail .InvalidResponse
+                .Some(.Boolean) => if field.value.as_bool() ?? fail .InvalidResponse { "true" } else { "false" }
+                .Some(.StringEnum(values)) => {
+                    let text = field.value.as_str() ?? fail .InvalidResponse
+                    if !values.contains(text) { fail .InvalidResponse }
+                    text
+                }
+            }
+            args.insert(move key, move value)
         }
         if !cursor.at_end() || args.len() != tool.parameters.len() { fail .InvalidResponse }
         return args

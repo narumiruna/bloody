@@ -47,14 +47,6 @@ priv fn submit(mut app: App, text: str, follow: bool) {
     line(mut app, label, text)
 }
 
-priv fn approval_fits(app: App) -> bool { app.cols >= 32 && app.rows >= 7 }
-
-priv fn confirm_tool(mut app: App, approved: bool) {
-    let .Some(call) = app.pending.take() else { return }
-    app.transcript.follow()
-    app.job = .Some(.Tool { call, approved })
-}
-
 priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
     app.transcript.follow()
     let screen = app.screen
@@ -67,10 +59,11 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
             select_model(mut app, id)
         }
         .Settings => {
-            if app.binding.is_none() || index == 1 { login_menu(mut app) }
+            if index + 1 == app.menu.labels.len() { approval_menu(mut app) }
+            else if app.binding.is_none() || index == 1 { login_menu(mut app) }
             else { model_menu(mut app) }
         }
-        .Allow => confirm_tool(mut app, index == 1)
+        .Approval => select_approval(mut app, if index == 0 { .Yolo } else { .Auto })
         _ => {}
     }
 }
@@ -81,12 +74,6 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
         return
     }
     if key is .PageUp || key is .PageDown {
-        if app.screen is .Allow {
-            // One page per paint, even when a read contains multiple keys.
-            if app.review is .Start || app.review is .Redraw { return }
-            app.review = .Redraw
-            app.menu.index = 0
-        }
         app.transcript.page(key is .PageUp)
         return
     }
@@ -105,14 +92,11 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
     if !app.working.is_empty() && !app.session.busy() { return }
     if key is .Escape {
         app.suggestions.labels.clear()
-        if app.screen is .Allow { confirm_tool(mut app, false) }
         if app.screen is .ApiKey || app.screen is .Callback { let _ = app.editor.take() }
         app.screen = .Chat
         app.login = .None
         return
     }
-    // A scrollback page may show a different command from the pending one.
-    if app.screen is .Allow && app.review != .Ready { return }
     if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
         if suggesting(app) {
             if key is .Up || key is .Down {

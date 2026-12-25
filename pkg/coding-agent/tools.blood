@@ -3,7 +3,26 @@ namespace coding_agent
 priv const INVALID: str = "Error: unknown tool or invalid arguments; check the tool schema."
 priv const OUTPUT_LIMIT: u64 = 256 * 1024
 
-pub fn tools() -> Vec<ai.Tool> {
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Approval { Yolo, Auto }
+
+priv fn bash_tool(approval: Approval) -> ai.Tool {
+    let tool = ai.Tool {
+        name: "bash"
+        description: "Run command in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr. Timeout: 600 s."
+        parameters: ["command"]
+    }
+    if approval is .Auto {
+        tool.description.push(" Give a brief reason and risk estimate. Set approved to true to run or false to skip.")
+        tool.parameters = ["reason", "risk", "approved", "command"]
+        tool.types.insert("risk", .StringEnum(["low", "medium", "high", "unknown"]))
+        tool.types.insert("approved", .Boolean)
+    }
+    tool
+}
+
+pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
     [
         ai.Tool {
             name: "read"
@@ -20,21 +39,31 @@ pub fn tools() -> Vec<ai.Tool> {
             description: "Replace exactly one occurrence of nonempty old_text with new_text in the UTF-8 file at path (up to 8 MiB)."
             parameters: ["path", "old_text", "new_text"]
         }
-        ai.Tool {
-            name: "bash"
-            description: "Run command in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr. Timeout: 600 s."
-            parameters: ["command"]
-        }
+        bash_tool(approval)
     ]
 }
 
-pub fn preview(call: ai.Call) -> str {
-    let args = ai.validate_call(tools(), call) ?? return INVALID
+priv fn arguments(call: ai.Call, approval: Approval) -> Map<str, str> fails { ai.Error } {
+    let args = ai.validate_call(tools(approval), call)?
+    if call.name == "bash" {
+        let command = args.get_view("command") ?? fail .InvalidResponse
+        if command.trim().is_empty() || command.contains("\u{0}") { fail .InvalidResponse }
+        if approval is .Auto {
+            let reason = args.get_view("reason") ?? fail .InvalidResponse
+            if reason.trim().is_empty() { fail .InvalidResponse }
+        }
+    }
+    args
+}
+
+pub fn preview(call: ai.Call, approval: Approval = .Yolo) -> str {
+    let args = arguments(call, approval) ?? return INVALID
     let out = std.bytes.Bytes.new()
     out.push_str(call.name)
     args.for_each { key, value =>
         out.push_str(" $key=")
-        std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+        if key == "approved" { out.push_str(value) }
+        else { std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }) }
     }
     out.to_str() ?? INVALID
 }
@@ -50,12 +79,23 @@ priv fn bounded(move text: str) -> str {
 }
 
 pub fn execute(call: ai.Call, project: std.os.Fd, config_dir: str, approved: bool) -> str needs { std.sys.Fs, std.sys.Process } {
-    let args = ai.validate_call(tools(), call) ?? return INVALID
-    if call.name != "read" && !approved {
-        return "Error: user denied ${call.name}; nothing ran. Respect the denial and reconsider the approach."
-    }
+    // Existing callers can still withhold permission for command-only and file calls.
+    if call.name != "read" && !approved { return "Error: tool not permitted; nothing ran." }
+    Approval.Yolo.execute(call, project, config_dir)
+}
+
+pub fn Approval.execute(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    let args = arguments(call, approval) ?? return INVALID
     let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
+        if approval is .Auto {
+            let approved = args.get_view("approved") ?? return INVALID
+            if approved != "true" {
+                let reason = args.get_view("reason") ?? return INVALID
+                return bounded("Skipped by model: $reason")
+            }
+        }
         let command = args.get_view("command") ?? return INVALID
         return bash(command, anchor, 600_000_000_000)
     }

@@ -20,9 +20,7 @@ priv fn bar(left: str, right: str, cells: u64) -> str {
 }
 
 priv fn header(app: App, cells: u64) -> str {
-    let state = if !app.working.is_empty() { tui.label(app.working, cells) }
-        else if app.screen is .Allow { "Approval · PgUp to review" }
-        else { "Ready" }
+    let state = if !app.working.is_empty() { tui.label(app.working, cells) } else { "Ready" }
     let right = if app.transcript.scrolled() {
         if cells >= 30 + std.text.str_width(state) { "↑ History · PgDn  $state" } else { "↑ PgDn" }
     } else { "● $state" }
@@ -47,9 +45,44 @@ priv fn footer(app: App, cells: u64) -> str {
     bar(info, keys, cells)
 }
 
-priv fn welcome(top: u64, height: u64, cells: u64) -> str {
+priv fn bash_warning(approval: coding_agent.Approval, cells: u64, max_rows: u64) -> Vec<str> {
+    let mode = approval_name(approval)
+    if cells >= 55 && max_rows >= 2 {
+        return [
+            "Bash approval: $mode. No user prompts. No sandbox."
+            "Bash can act outside the project with your permissions."
+        ]
+    }
+    if cells >= 31 && max_rows >= 3 {
+        return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
+    }
+    let full = wrap_warning("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
+    if full.len() <= max_rows && cells >= 12 { return full }
+    let compact = wrap_warning("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
+    if compact.len() <= max_rows && cells >= 8 { return compact }
+    wrap_warning("Bash $mode: resize to see warning", cells)
+}
+
+priv fn wrap_warning(text: str, cells: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = ""
+    for word in text.split(" ") {
+        if !row.is_empty() && row.len() + 1 + word.len() > cells { rows.push(std.mem.take(mut row)) }
+        if !row.is_empty() { row.push(" ") }
+        row.push(word)
+    }
+    rows.push(move row)
+    rows
+}
+
+priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
+    let count = std.num.min(height, warning.len())
+    let room = height - count
+    let show_files = room > 0
+    if show_files { room -= 1 }
     let lines: Vec<str> = []
-    if height >= 12 && cells >= 18 {
+    let logo = room >= 10 && cells >= 18
+    if logo {
         lines.push("██              ██")
         lines.push("██              ██")
         lines.push("███████    ███████")
@@ -57,16 +90,12 @@ priv fn welcome(top: u64, height: u64, cells: u64) -> str {
         lines.push("██    ██  ██    ██")
         lines.push("███████    ███████")
         lines.push("")
-    } else if height >= 5 { lines.push("bd") }
-    if height >= 5 { lines.push("What would you like to build?") }
-    if height >= 4 { lines.push("/model    /settings    /login") }
-    if height >= 12 && cells >= 18 { lines.push("") }
-    let warning = "Project files can be changed automatically. Bash requires approval."
-    if cells >= warning.len() { lines.push(warning) }
-    else {
-        lines.push("Auto-edit: on")
-        if height >= 2 { lines.push("Bash requires approval.") }
-    }
+    } else if room >= 3 { lines.push("bd") }
+    if room >= 2 { lines.push("What would you like to build?") }
+    if room >= 1 { lines.push("/model    /settings    /login") }
+    if logo { lines.push("") }
+    if show_files { lines.push(if cells >= 43 { "Project files can be changed automatically." } else { "Auto-edit: on" }) }
+    for i in 0..count { lines.push(warning[i].clone()) }
     let row = top + (height - lines.len()) / 2
     let out = ""
     for text in lines {
@@ -102,10 +131,6 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
 
 // Paint one bounded frame. Drop decoration, then chrome, before the active field.
 priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
-    if app.screen is .Allow && (app.cols != width || app.rows != height_hint) {
-        app.menu.index = 0
-        app.review = .Start
-    }
     app.cols = width
     app.rows = height_hint
     let cols: u64 = if width == 0 { 80 } else { width }
@@ -115,34 +140,25 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
     let top: u64 = if rows >= 10 { 3 } else if rows >= 3 { 2 } else { 1 }
     let available = rows + 1 - top
     let editing = app.screen is .Chat || app.screen is .ApiKey || app.screen is .Callback
-    if app.screen is .Allow && !approval_fits(app) {
-        out.push("\x1b[H")
-        out.push(tui.label("Resize to 32×7 · Esc denies", cells))
-        return out
-    }
     let controls = if suggesting(app) && available == 2 { 1 }
         else if editing { std.num.min(2, available) }
-        else if app.screen is .Allow && available < 9 { 4 }
         else { std.num.min(available, app.menu.labels.len() + 3) }
     let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
     let height = available - controls - count
-    if app.screen is .Allow && app.review is .Start { app.transcript.show_latest(cols) }
+    let warning = if app.transcript.is_empty() { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
+    // Give the startup warning space before the header and footer, never the input.
+    if app.screen is .Chat && count == 0 && height < warning.len() {
+        top = 1
+        if rows - controls < warning.len() { controls = 1 }
+        height = rows - controls
+    }
     let content = app.transcript.render(cols, height)
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
-    if height > 0 && app.transcript.is_empty() { out.push(welcome(top, height, cells)) }
+    if height > 0 && !warning.is_empty() { out.push(welcome(warning, top, height, cells)) }
     else { out.push("\x1b[${top};1H$content") }
     let row = rows + 1 - controls
     if !editing {
-        if app.screen is .Allow {
-            if app.transcript.scrolled() {
-                app.review = .Reading
-                out.push("\x1b[${row};1H")
-                out.push(tui.label("PgDn to review Bash · Esc deny", cells))
-                return out
-            }
-            app.review = .Ready
-        }
         out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")
         return out
     }

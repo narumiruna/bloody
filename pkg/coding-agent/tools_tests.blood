@@ -18,6 +18,53 @@ test "approval preview shows complete validated arguments and escapes terminal c
     assert preview(call("write", r#"{"path":"p","content":"full text"}"#)) == r#"write path="p" content="full text""#
 }
 
+test "Auto runs high risk when approved and skips low risk without a process" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-auto") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let yes = call("bash", r#"{"reason":"Write marker","risk":"high","approved":true,"command":"printf ok > marker"}"#)
+            assert preview(yes, .Auto) == r#"bash reason="Write marker" risk="high" approved=true command="printf ok > marker""#
+            assert Approval.Auto.execute(yes, project, root) == "Exit status: 0\n"
+            assert std.sys.Fs.read_text("$root/marker")? == "ok"
+            let no = call("bash", r#"{"reason":"Not needed","risk":"low","approved":false,"command":"> marker"}"#)
+            assert Approval.Auto.execute(no, project, root) == "Skipped by model: Not needed"
+            assert std.sys.Fs.read_text("$root/marker")? == "ok"
+            assert Approval.Yolo.execute(no, project, root) == INVALID
+            assert Approval.Yolo.execute(call("bash", r#"{"command":"printf yolo > marker"}"#), project, root) == "Exit status: 0\n"
+            assert std.sys.Fs.read_text("$root/marker")? == "yolo"
+        }?
+    }
+}
+
+test "Auto validates the entire call before execution or skip and never falls back to YOLO" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-invalid") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            for args in [
+                r#"{"command":"> marker"}"#
+                r#"{"reason":"x","risk":"medium","command":"> marker"}"#
+                r#"{"reason":"x","risk":"unknown","approved":"true","command":"> marker"}"#
+                r#"{"reason":"x","risk":"low","approved":false,"\u0061pproved":true,"command":"> marker"}"#
+                r#"{"reason":"x","risk":"none","approved":true,"command":"> marker"}"#
+                r#"{"reason":" ","risk":"low","approved":true,"command":"> marker"}"#
+                r#"{"reason":null,"risk":"high","approved":true,"command":"> marker"}"#
+                r#"{"reason":"x","risk":"low","approved":true,"command":""}"#
+                r#"{"reason":"x","risk":"low","approved":true,"command":"> marker\u0000"}"#
+                r#"{"reason":"x","risk":"low","approved":false,"command":""}"#
+                r#"{"reason":"x","risk":"low","approved":false,"command":"> marker\u0000"}"#
+                r#"{"reason":"x","risk":"low","approved":true,"command":"> marker","other":true}"#
+            ] {
+                let bad = call("bash", args)
+                assert preview(bad, .Auto) == INVALID
+                assert Approval.Auto.execute(bad, project, root) == INVALID
+            }
+            assert !std.sys.Fs.exists("$root/marker")?
+        }?
+    }
+}
+
 test "denied and malformed calls never run" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-deny") { root =>

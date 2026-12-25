@@ -1,14 +1,15 @@
 namespace bd
 
 priv enum Job {
-    Model { model: ai.Model, input: Vec<ai.Item>, binding: Option<[u8; 32]> }
-    Tool { call: ai.Call, approved: bool }
+    Model { model: ai.Model, input: Vec<ai.Item>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
+    Tool { call: ai.Call, approval: coding_agent.Approval }
     Login { login: ai.Login, callback: str }
 }
 
 priv enum Reply {
     Model(ai.Completion)
     Tool(str)
+    Skipped(str)
     Login(ai.Credential)
     SignedOut(str)
     Error(str)
@@ -27,19 +28,23 @@ priv fn explain(e: ai.Error) -> str {
 
 priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
-        .Model { model, input, binding } => {
+        .Model { model, input, binding, approval } => {
             let credential = try { current_credential(dir, model.provider, binding)? } catch {
                 StorageError.StorageBusy => return .Error(BUSY_MESSAGE)
                 StorageError.LoginRequired => return .SignedOut("Use /login to sign in again.")
                 StorageError.LoginChanged => return .SignedOut("The login changed. Use /login to start a fresh conversation.")
                 e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")
             }
-            match try ai.respond(model, credential, input, coding_agent.tools()) {
+            match try ai.respond(model, credential, input, coding_agent.tools(approval)) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(explain(e))
             }
         }
-        .Tool { call, approved } => .Tool(coding_agent.execute(call, project, dir, approved))
+        .Tool { call, approval } => {
+            let output = approval.execute(call, project, dir)
+            if call.name == "bash" && output.starts_with("Skipped by model: ") { .Skipped(move output) }
+            else { .Tool(move output) }
+        }
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
             .Err(e) => .Error(explain(e))
@@ -59,6 +64,10 @@ priv fn receive(mut app: App, move reply: Reply) needs { std.sys.Fs } {
         .Model(response) => {
             if !response.text.is_empty() { line(mut app, "  bd  ", response.text) }
             app.session.reply(move response)
+        }
+        .Skipped(output) => {
+            line(mut app, "  skip  ", output)
+            app.session.result(move output)
         }
         .Tool(output) => {
             if output.starts_with("Error:") { line(mut app, "  ! ", output) }
@@ -82,18 +91,14 @@ priv fn schedule(mut app: App) {
                 stop(mut app, "Unknown model. Use /model to select another.")
                 return
             }
-            app.job = .Some(.Model { model, input: app.session.history.clone(), binding: app.binding })
+            app.job = .Some(.Model {
+                model, input: app.session.history.clone(), binding: app.binding, approval: app.settings.approval
+            })
         }
         .Tool(call) => {
-            let preview = coding_agent.preview(call)
-            line(mut app, "  tool  ", preview)
-            if call.name != "bash" || preview.starts_with("Error:") {
-                let approved = call.name == "write" || call.name == "edit"
-                app.job = .Some(.Tool { call, approved })
-                return
-            }
-            app.pending = .Some(move call)
-            choose(mut app, .Allow, "Run unsandboxed shell command?", ["Deny", "Allow once"], 0)
+            let approval = app.settings.approval
+            line(mut app, "  tool  ", coding_agent.preview(call, approval))
+            app.job = .Some(.Tool { call, approval })
         }
     }
 }

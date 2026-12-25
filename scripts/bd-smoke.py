@@ -122,13 +122,42 @@ def result(*items):
     return json.dumps({"status": "completed", "output": items})
 
 
+def bash_round(t, request, item, output):
+    t.respond(result(item))
+    following = json.loads(t.request()[1])
+    assert following["model"] == request["model"]
+    assert json.dumps(following["tools"]) == json.dumps(request["tools"])
+    # No review turn, history rewrite, duplicate output or substituted call ID.
+    assert following["input"] == request["input"] + [
+        {key: value for key, value in item.items() if key != "status"},
+        {"type": "function_call_output", "call_id": item["call_id"], "output": output},
+    ]
+    return following
+
+
 def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
     t.expect("bd  /mock/project")
     t.expect("What would you like to build?")
     t.expect("Project files can be changed automatically")
+    t.expect("Bash approval: YOLO")
+    t.expect("No user prompts. No sandbox.")
+    t.expect("outside the project with your permissions")
     t.expect("/login to sign in")
+    termios.tcsetwinsize(t.slave, (24, 24))
+    t.expect("Bash YOLO: no prompt")
+    t.expect("sandbox")
+    t.expect("outside")
+    t.expect("permissions.")
+    termios.tcsetwinsize(t.slave, (4, 24))
+    t.expect("Bash YOLO: no prompt")
+    t.expect("sandbox. Runs as you")
+    t.expect("outside the project.")
+    termios.tcsetwinsize(t.slave, (5, 40))
+    t.expect("Bash YOLO: no prompt or sandbox")
+    t.expect("outside the project")
+    t.expect("with your permissions.")
     termios.tcsetwinsize(t.slave, (15, 70))
     t.expect("\x1b[14;1H", raw=True)
     t.expect("Ask bd to work on this project")
@@ -200,10 +229,23 @@ def run(t):
     assert home.stat().st_mode & 0o777 == 0o700
     for file in ("settings.json", "auth.json"):
         assert (home / file).stat().st_mode & 0o777 == 0o600
-    assert json.loads((home / "settings.json").read_text()) == {"provider": "openai", "model": "gpt-5.4"}
+    assert json.loads((home / "settings.json").read_text()) == {
+        "provider": "openai", "model": "gpt-5.4", "approval": "yolo",
+    }
     assert not (t.root / "request").exists()
 
+    # Never silently fall back to YOLO for a malformed approval setting.
+    settings = home / "settings.json"
+    saved = json.loads(settings.read_text())
+    settings.write_text(json.dumps({**saved, "approval": "invalid"}))
+    t.start()
+    t.expect("approval must be 'yolo' or 'auto'")
+    assert t.proc.wait(timeout=4) == 1
+    assert not (t.root / "request").exists()
+    del saved["approval"]  # Simulate an upgrade from a settings file without this field.
+    settings.write_text(json.dumps(saved))
     t.start("/mock/parent/project")
+    t.expect("Bash approval: YOLO")
     t.expect("openai / gpt-5.4 ")
     t.send("你好x\x7f\r")
     raw, data = t.request()
@@ -211,7 +253,11 @@ def run(t):
     req = json.loads(data)
     assert req["model"] == "gpt-5.4" and "sk-dummy-private" not in data
     assert req["input"][-1]["content"][0]["text"] == "你好"
-    assert {f["name"] for f in req["tools"]} == {"read", "edit", "bash", "write"}
+    assert [f["name"] for f in req["tools"]] == ["read", "write", "edit", "bash"]
+    assert req["tools"][-1]["parameters"] == {
+        "type": "object", "properties": {"command": {"type": "string"}},
+        "required": ["command"], "additionalProperties": False,
+    }
     termios.tcsetwinsize(t.slave, (18, 82))
     t.expect("\x1b[17;1H", raw=True)
     t.expect("Enter steer")
@@ -230,7 +276,7 @@ def run(t):
         _, data = t.request()
         assert "sk-dummy-private" not in data
         assert json.loads(data)["input"][-1]["output"].startswith("Error:")
-    # A replacement ancestor must not redirect automatic file operations or approved Bash.
+    # A replacement ancestor must not redirect automatic file operations or Bash.
     (t.root / "parent").rename(t.root / "original")
     (t.root / "parent").symlink_to(".")
     (t.root / "project" / "note.txt").write_text("outside")
@@ -239,52 +285,79 @@ def run(t):
     t.respond(result(call("edit", "edit", path="note.txt", old_text="before", new_text="after")))
     assert "Edited" in json.loads(t.request()[1])["input"][-1]["output"]
     t.respond(result(call("read", "read", path="note.txt")))
-    assert json.loads(t.request()[1])["input"][-1]["output"] == "after"
-    t.respond(result(call("bash", "test", command="grep after note.txt")))
+    yolo = json.loads(t.request()[1])
+    assert yolo["input"][-1]["output"] == "after"
+    assert yolo["tools"] == req["tools"]
+    yolo = bash_round(t, yolo, call("bash", "test", command="grep after note.txt"), "Exit status: 0\nafter\n")
     t.expect('bash command="grep after note.txt"')
-    t.expect("Run unsandboxed shell command?")
-    t.expect("→ Deny")
-    t.send(DOWN)
-    t.expect("→ Allow once")
-    termios.tcsetwinsize(t.slave, (0, 0))
-    t.expect("Resize to 32×7")
-    t.send(DOWN + ENTER)
-    t.expect("Resize to 32×7")
+    # A long command and a tiny window must not reintroduce the review screen.
     termios.tcsetwinsize(t.slave, (6, 40))
-    t.expect("Resize to 32×7")
-    t.send(ENTER)
-    t.expect("Resize to 32×7")
-    assert not (t.root / "request").exists()
+    t.expect("\x1b[5;1H", raw=True)
+    long_call = call("bash", "long", command="printf ok # " + "x" * 160)
+    yolo = bash_round(t, yolo, long_call, "Exit status: 0\nok")
     termios.tcsetwinsize(t.slave, (24, 110))
-    t.expect("→ Deny")
-    t.send(DOWN + ENTER)
-    assert json.loads(t.request()[1])["input"][-1]["output"] == "Exit status: 0\nafter\n"
-    termios.tcsetwinsize(t.slave, (7, 32))
-    t.expect("\x1b[6;1H", raw=True)
-    t.respond(result(call("bash", "deny", command="touch denied # " + "x" * 48)))
-    t.expect('bash command="touch denied')
-    t.expect("PgDn to review Bash")
-    t.send(b"\x1b[6~" + DOWN + ENTER)
-    t.expect("Run unsandboxed shell command?")
-    t.expect("→ Deny")
-    assert not (t.root / "request").exists()
-    termios.tcsetwinsize(t.slave, (24, 110))
-    t.expect("→ Deny")
-    t.send(ENTER)
-    assert "denied" in json.loads(t.request()[1])["input"][-1]["output"]
+    t.expect("\x1b[23;1H", raw=True)
     t.respond(result(message("Tests passed")))
     t.expect("Tests passed")
     assert json.loads(t.request()[1])["input"][-1]["content"][0]["text"] == "next"
     t.respond("{}", 403)
     t.expect("choose another model")
-    assert not any((t.root / "original/project" / name).exists() for name in ("skipped", "denied"))
+    project = t.root / "original/project"
+    assert not (project / "skipped").exists()
     assert (t.root / "project/note.txt").read_text() == "outside"
-    assert (t.root / "original/project/note.txt").read_text() == "after"
+    assert (project / "note.txt").read_text() == "after"
+
+    t.send("/settings\r")
+    t.expect("→ Model")
+    t.send(UP + ENTER)
+    t.expect("Approval · Bash runs without a sandbox")
+    t.expect("→ YOLO (default)")
+    t.send(DOWN + ENTER)
+    t.expect("approval  Auto")
+    t.send("check again\r")
+    auto = json.loads(t.request()[1])
+    assert auto["model"] == yolo["model"]
+    assert auto["input"][:len(yolo["input"])] == yolo["input"]
+    assert auto["tools"][:-1] == yolo["tools"][:-1]
+    bash = auto["tools"][-1]
+    assert bash["name"] == "bash" and bash["strict"]
+    params = bash["parameters"]
+    assert not params["additionalProperties"]
+    assert list(params["properties"]) == params["required"] == ["reason", "risk", "approved", "command"]
+    assert params["properties"] == {
+        "reason": {"type": "string"},
+        "risk": {"type": "string", "enum": ["low", "medium", "high", "unknown"]},
+        "approved": {"type": "boolean"},
+        "command": {"type": "string"},
+    }
+    skip = call("bash", "omit", reason="Not requested", risk="low", approved=False, command="touch omitted")
+    auto = bash_round(t, auto, skip, "Skipped by model: Not requested")
+    t.expect("Skipped by model: Not requested")
+    assert not (project / "omitted").exists()
+    approved = call("bash", "allow", reason="Check write", risk="high", approved=True, command="printf yes > marker")
+    bash_round(t, auto, approved, "Exit status: 0\n")
+    assert (project / "marker").read_text() == "yes"
+    assert b"user denied" not in t.transcript and b"Allow once" not in t.transcript
+
+    # Stop a real Bash job and verify the spawned process has been reaped.
+    t.respond(result(call("bash", "cancel", reason="Wait", risk="medium", approved=True,
+                          command="echo $$ > pid; exec sleep 30")))
+    for _ in range(300):
+        if (project / "pid").exists() and (project / "pid").stat().st_size:
+            break
+        time.sleep(0.02)
+    process = Path("/proc") / (project / "pid").read_text().strip()
+    assert process.exists()
+    t.send(b"\x03")
+    t.expect("Stopped.")
+    assert not process.exists()
+    assert not (t.root / "request").exists()
 
     # Another bd instance signs in with a different key for the same provider.
     other = Terminal(t.root)
     try:
         other.start()
+        other.expect("Bash approval: Auto")
         other.expect("openai / gpt-5.4 ")
         other.send("/login\r")
         other.expect("Select authentication method:")
@@ -322,6 +395,7 @@ def run(t):
     raw, data = t.request()
     assert "ChatGPT-Account-Id: dummy" in raw and "sk-dummy-private" not in raw
     assert len(json.loads(data)["input"]) == 2
+    assert json.loads(data)["tools"] == auto["tools"]
     lines = "\n".join(f"line {i}" for i in range(30)) + "\nCodex ready"
     t.respond('data: {"type":"response.completed","response":' + result(message(lines)) + '}\n\n')
     t.expect("Codex ready")

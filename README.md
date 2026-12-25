@@ -328,14 +328,14 @@ bd
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
-- Use Page Up and Page Down to scroll the conversation, including while a task runs or a shell approval is open. Page Down to the end to follow new output again. Shell approval requires a reported window size of at least 32 columns by 7 rows. For a long command, use Page Down to review each page before the approval menu appears. Resizing restarts the review. Esc still denies the command while you scroll.
+- Use Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Page Down to the end to follow new output again. Scrolling and resizing do not pause Bash commands.
 
 ### First session
 
 1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
    - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
-2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method and model and opens the same model picker.
+2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method, model and Bash approval mode. It opens the same model picker.
 3. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
 
 | Key | Behavior |
@@ -349,16 +349,25 @@ The three commands are local. Use them while idle. If another `bd` is updating `
 
 ### What bd can access
 
-**Project file changes run automatically. Review each Bash command carefully. Bash is not sandboxed.** A command can read credentials, access the network, or change files outside the starting directory with your permissions. Model requests include conversation history and tool results. The agent does not install or restart itself. Review the diff before rebuilding.
+**Bash no longer asks you to confirm commands. It runs without a sandbox in both modes.** A command can read credentials, access the network, or change files outside the starting directory with your permissions. Project file changes also run automatically.
+
+At startup, `bd` shows the active mode. While idle, use **/settings → Approval** to select one:
+
+1. **YOLO (default)** runs each valid Bash call immediately. This also applies when upgrading from a version that prompted for each command.
+2. **Auto** lets the same model decide whether to run each command as it proposes it. The model provides a reason, a risk estimate, and a yes/no decision. A skipped call returns `Skipped by model: <reason>` and the task continues. The risk estimate does not block a command. There is no separate review request. **Auto is not a security boundary.**
+
+A saved change applies to the next request without clearing the conversation. Esc cancels the selection. An invalid call returns an error without running the command. Model requests include conversation history and tool results. The agent does not install or restart itself. Review the diff before rebuilding.
 
 - `read` reads regular UTF-8 files inside the starting directory without asking. `write` creates or replaces a file, including missing parent directories. `edit` requires exactly one match and checks for file changes before publishing the result. Avoid simultaneous edits: the check and replacement are not one atomic operation. File tools reject links, `..`, and the bd configuration directory. Reads and edits are limited to 8 MiB.
-- Only `bash` requires **Allow once** for each command. Enter on **Deny** or Esc rejects it. Bash has no interactive input and a 10-minute timeout. Results over 256 KiB show the beginning and end. Large output alone does not stop the command.
+- `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 256 KiB show the beginning and end. Large output alone does not stop the command.
 
-`~/.bd/settings.json` remembers the provider and model. If `bd` warns that it could not sync the directory, the new selection is active but a crash may undo it. `~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and both files at `0600`. If a token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
+`~/.bd/settings.json` remembers the provider, model and `approval` (`"yolo"` or `"auto"`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
+
+`~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and both files at `0600`. If a token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
 
 ### Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, cancellation and terminal restoration. It does not verify live OpenAI access.
 
 ## Generate text from a Blood application
 
@@ -405,13 +414,23 @@ Both examples return `.text` and optional `.usage` after the response completes.
 
 ### Function calls
 
-Use `ai.respond(model, credential, input, tools)` for one Responses request with tools. Each [`ai.Tool`](pkg/ai/tools.blood) has a name, description, and list of required string parameter names. The first version supports flat objects only. For example:
+Use `ai.respond(model, credential, input, tools)` for one Responses request with tools. Each [`ai.Tool`](pkg/ai/tools.blood) has a name, description, and ordered list of required parameter names. Arguments form a flat object. Each parameter is a string by default. For example:
 
 ```blood
 let tools = [ai.Tool { name: "read", description: "Read a project file", parameters: ["path"] }]
 let input: Vec<ai.Item> = [.Message(ai.Message { role: .User, content: "Read README.md" })]
 let reply = ai.respond(model, credential, input, tools)?
 ```
+
+For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:
+
+```blood
+let tool = ai.Tool { name: "choose", description: "Choose a size", parameters: ["size", "apply"] }
+tool.types.insert("size", .StringEnum(["small", "large"]))
+tool.types.insert("apply", .Boolean)
+```
+
+`ai.validate_call` returns a string map. For a boolean parameter, it accepts only JSON `true` or `false` (not quoted strings) and returns the corresponding text `"true"` or `"false"`.
 
 A reply can contain text, calls, or both. Keep assistant text in the history and append each `.Call` with one matching `.Output { call_id, output }`. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](pkg/agent/loop.blood) and [the coding tools](pkg/coding-agent/tools.blood).
 
