@@ -1,0 +1,132 @@
+namespace host
+
+priv const RACE: str = "Promise.race([Tools.lookup(1), Tools.lookup(2)])"
+
+priv fn start_promises(mut h: Fixture) -> Event needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let message = program_request(h, "start", "")
+    request(mut h.worker, message)?
+}
+
+priv fn call_log(event: Event) -> Vec<str> {
+    ["${c.id}:${c.name}(${std.json.encode(c.arg)})" for c in event.calls]
+}
+
+priv fn restore_waiting(mut h: Fixture, waiting: Event) needs { std.sys.Process, std.sys.Clock } fails { Failure, std.json.Bad } {
+    stop(mut h.worker)?
+    let message = program_request(h, "restore", ",\"snapshot\":${std.json.encode(waiting.snapshot)}")
+    // Check the wire fields: even an empty pending array must replace the synchronous id.
+    let line = send(mut h.worker, "$message\n")?
+    let ready = std.json.Cursor.new(line)
+    if ready.field("status")?.as_str()? != "ready" || ready.get_field("id")?.is_some() ||
+       ready.get_field("calls")?.is_some() || ready.field("pending")?.decode<Vec<u64>>()? != waiting.pending ||
+       ready.field("pc")?.as_u64()? != waiting.pc || ready.field("steps")?.as_u64()? != waiting.steps ||
+       ready.field("used")?.as_u64()? != waiting.used {
+        fail Failure { code: "invalid_restore" }
+    }
+}
+
+test "the Promise example returns ordered JSON for mixed read results across workers" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/promises.blood")?
+        let h = fixture(src)?
+        defer cleanup(move h)
+        let initial = start_promises(mut h)?
+        assert call_log(initial) == ["1:list(null)"]
+        let reads = request(mut h.worker, r#"{"op":"resume","id":1,"value":["a","b"]}"#)?
+        assert call_log(reads) == [r#"2:read("a")"#, r#"3:read("b")"#]
+        let partial = request(mut h.worker, r#"{"op":"resume","id":3,"error":true}"#)?
+        assert partial.pending == [2] && partial.calls.is_empty()
+        restore_waiting(mut h, partial)?
+        let line = send(mut h.worker, "{\"op\":\"resume\",\"id\":2,\"value\":\"中文 TODO\"}\n")?
+        let done = std.json.Cursor.new(line)
+        assert done.field("status")?.as_str()? == "done"
+        let values = done.field("value")?.decode<std.json.Value>()?
+        assert values.len() == 2
+        assert values.at(0)?.get("status")?.as_str() == .Some("fulfilled")
+        assert values.at(0)?.get("value")?.as_str() == .Some("中文 TODO")
+        assert values.at(1)?.get("status")?.as_str() == .Some("rejected")
+        assert values.at(1)?.get("reason")?.as_str() == .Some("tool_error")
+        stop(mut h.worker)?
+    }
+}
+
+test "Promise.all keeps an out-of-order reply across worker replacement without replay" {
+    provide { std.sys.Host } {
+        let h = fixture("let pair = await Promise.all([Tools.lookup(1), Tools.lookup(2)]); pair[0] + pair[1]")?
+        defer cleanup(move h)
+        let initial = start_promises(mut h)?
+        assert initial.status == "waiting" && initial.pending == [1, 2]
+        assert call_log(initial) == ["1:lookup(1)", "2:lookup(2)"]
+        assert initial.first == 0 && initial.steps > 0 && !initial.snapshot.is_empty()
+
+        let second = r#"{"op":"resume","id":2,"value":4}"#
+        let partial = request(mut h.worker, second)?
+        assert partial.status == "waiting" && partial.pending == [1]
+        assert partial.calls.is_empty() && partial.snapshot != initial.snapshot
+        restore_waiting(mut h, partial)?
+        let duplicate = request(mut h.worker, second)?
+        assert duplicate.status == "failed" && duplicate.code == "stale_reply"
+        let malformed = request(mut h.worker, r#"{"op":"resume","id":1}"#)?
+        assert malformed.code == "message"
+        let done = request(mut h.worker, r#"{"op":"resume","id":1,"value":2}"#)?
+        assert done.status == "done" && done.value == 6
+        stop(mut h.worker)?
+    }
+}
+
+test "a then callback issues only its new call and keeps earlier pending IDs live" {
+    provide { std.sys.Host } {
+        let h = fixture("Promise.all([Tools.lookup(1), Tools.lookup(2).then(x => Tools.lookup(x + 1))])")?
+        defer cleanup(move h)
+        let initial = start_promises(mut h)?
+        assert initial.status == "waiting" && initial.pending == [1, 2]
+        let next = request(mut h.worker, r#"{"op":"resume","id":2,"value":4}"#)?
+        assert next.status == "waiting" && next.pending == [1, 3]
+        assert call_log(next) == ["3:lookup(5)"]
+        let partial = request(mut h.worker, r#"{"op":"resume","id":1,"value":2}"#)?
+        assert partial.status == "waiting" && partial.pending == [3] && partial.calls.is_empty()
+        // The example host expects a number, but Promise.all returns a JSON array.
+        let line = send(mut h.worker, "{\"op\":\"resume\",\"id\":3,\"value\":10}\n")?
+        let done = std.json.Cursor.new(line)
+        assert done.field("status")?.as_str()? == "done"
+        assert done.field("value")?.decode<Vec<i32>>()? == [2, 10]
+        stop(mut h.worker)?
+    }
+}
+
+test "Promise.race accepts either restored ID and rejects the losing reply" {
+    provide { std.sys.Host } {
+        for winner in [1u64, 2u64] {
+            let h = fixture(RACE)?
+            defer cleanup(move h)
+            let waiting = start_promises(mut h)?
+            assert waiting.status == "waiting" && waiting.pending == [1, 2]
+            restore_waiting(mut h, waiting)?
+            let done = request(mut h.worker, "{\"op\":\"resume\",\"id\":$winner,\"value\":42}")?
+            assert done.status == "done" && done.value == 42
+            let late = request(mut h.worker, "{\"op\":\"resume\",\"id\":${3 - winner},\"value\":7}")?
+            assert late.status == "failed" && late.code == "stale_reply"
+            stop(mut h.worker)?
+        }
+    }
+}
+
+test "cancel releases a restored run even when an empty race has no pending tools" {
+    provide { std.sys.Host } {
+        for source in ["Promise.race([])", RACE] {
+            let h = fixture(source)?
+            defer cleanup(move h)
+            let waiting = start_promises(mut h)?
+            assert waiting.status == "waiting"
+            if source != RACE { assert waiting.calls.is_empty() && waiting.pending.is_empty() }
+            restore_waiting(mut h, waiting)?
+            let cancelled = request(mut h.worker, r#"{"op":"cancel"}"#)?
+            assert cancelled.status == "failed" && cancelled.code == "cancelled"
+            let late = request(mut h.worker, r#"{"op":"resume","id":1,"value":2}"#)?
+            assert late.code == "stale_reply"
+            let fresh = request(mut h.worker, r#"{"op":"start","source":"7","allow":[]}"#)?
+            assert fresh.status == "done" && fresh.value == 7
+            stop(mut h.worker)?
+        }
+    }
+}

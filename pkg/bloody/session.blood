@@ -1,0 +1,190 @@
+namespace bloody
+
+// Sources are retained only when they introduce top-level bindings. Value IDs
+// are local to this compact heap, never to an old scheduler or pending call.
+@derive(std.Json)
+priv struct Committed {
+    sources: Vec<str> = []
+    roots: Vec<u64> = []
+    values: Vec<Item> = [.Scalar(.None)]
+}
+
+pub struct Session {
+    priv id: u64
+    priv turn: u64 = 0
+    priv tools: Vec<Tool>
+    priv saved: Committed = Committed {}
+    priv active: Option<Run> = .None
+    priv source: str = ""
+    priv closed: bool = false
+}
+
+pub fn open_session(id: u64, tools: Vec<Tool>) -> Session fails { Fault } {
+    let _ = validate_tools(tools)?
+    Session { id, tools: tools.clone() }
+}
+
+pub fn Session.id(s: Session) -> u64 { s.id }
+pub fn Session.turn(s: Session) -> u64 { s.turn }
+pub fn Session.busy(s: Session) -> bool { s.active.is_some() }
+
+priv fn Session.idle(s: Session) fails { Fault } {
+    if s.closed { fail Fault { code: "closed" } }
+    if s.busy() { fail Fault { code: "busy" } }
+}
+
+pub fn Session.reset(mut s: Session) fails { Fault } {
+    s.idle()?
+    s.saved = Committed {}
+}
+
+pub fn Session.close(mut s: Session) fails { Fault } {
+    s.reset()?
+    s.tools.clear()
+    s.closed = true
+}
+
+priv fn Session.identity(s: Session) -> str {
+    digest("${s.id}:${s.turn}:${std.json.encode(s.tools)}")
+}
+
+pub fn Session.save(s: Session) -> str fails { Fault } {
+    s.idle()?
+    let body = std.json.encode(s.saved)
+    "S1:${s.identity()}:${digest(body)}:$body"
+}
+
+/// As for Run snapshots, the host must authenticate the state and check freshness.
+pub fn load_session(id: u64, turn: u64, tools: Vec<Tool>, state: str) -> Session fails { Fault } {
+    let s = open_session(id, tools)?
+    s.turn = turn
+    if state.len() > MAX_SNAPSHOT { fail Fault { code: "session_limit" } }
+    if state.len() <= HEADER || !state.starts_with("S1:${s.identity()}:") || state.byte(HEADER - 1) != ':' {
+        fail Fault { code: "snapshot" }
+    }
+    let body = state[HEADER..]
+    if digest(body) != state[68..HEADER - 1] { fail Fault { code: "snapshot" } }
+    let saved = std.json.decode<Committed>(body) ?? fail Fault { code: "snapshot" }
+    if saved.sources.len() > MAX_ITEMS || saved.roots.len() > MAX_ITEMS || saved.values.is_empty() ||
+        !(saved.values[0] is .Scalar(.None)) { fail Fault { code: "snapshot" } }
+    let p = session_program(saved.sources, "", tools, "")?
+    if p.globals.len() != saved.roots.len() { fail Fault { code: "snapshot" } }
+    for root in saved.roots { if root >= saved.values.len() { fail Fault { code: "snapshot" } } }
+    s.saved = move saved
+    move s
+}
+
+priv fn Session.prepare(s: Session, turn: u64, src: str) -> Program fails { Fault } {
+    s.idle()?
+    if s.turn == std.u64.MAX || turn != s.turn + 1 { fail Fault { code: "stale_reply" } }
+    preflight(src)?
+    let key = digest("${digest(s.save()?)}:${digest(src)}")
+    session_program(s.saved.sources, src, s.tools, key)?
+}
+
+// Slots for globals have fixed cell indices. Local bindings in calls and loops
+// still allocate fresh cells, so local temporaries never overwrite a global.
+priv fn Session.begin(s: Session, move p: Program, limits: Limits) -> Run fails { Fault } {
+    if !valid_limits(limits) { fail Fault { code: "limits" } }
+    let m = Machine { state: State { limits } }
+    spend(mut m, p.slots * 8)?
+    m.cells = [std.u64.MAX for _ in 0..p.slots]
+    for i in 0..s.saved.roots.len() { m.cells[p.globals[i]] = s.saved.roots[i] }
+    for item in s.saved.values { let _ = put(mut m, item.clone())? }
+    Run { program: move p, machine: move m }
+}
+
+// Array and object children are older immutable nodes. Copy each reachable
+// value once, retaining aliases. Top-level closures use stable global cells;
+// closures escaping function calls, promises and resolver handles cannot persist.
+priv fn retain(p: Program, m: Machine, mut saved: Committed, mut ids: Vec<u64>, id: u64, depth: u64) -> u64 fails { Fault } {
+    if id >= ids.len() || depth > MAX_DEPTH { fail Fault { code: "session_value" } }
+    if ids[id] != std.u64.MAX { return ids[id] }
+    let item: Item = match m.values[id] {
+        .Scalar(_) | .Bool(_) | .Null | .Number(_) => m.values[id].clone()
+        .Array(items) => {
+            let out: Vec<u64> = []
+            for child in items { out.push(retain(p, m, mut saved, mut ids, child, depth + 1)?) }
+            .Array(move out)
+        }
+        .Object(fields) => {
+            let out: Vec<Entry> = []
+            for field in fields {
+                let value = retain(p, m, mut saved, mut ids, field.value, depth + 1)?
+                out.push(Entry { key: field.key.clone(), value })
+            }
+            .Object(move out)
+        }
+        .Function { head, .. } => {
+            let .Async(.Closure { base, end, .. }) = p.code[head] else { fail Fault { code: "session_value" } }
+            if end >= p.code.len() { fail Fault { code: "session_value" } }
+            let .Async(.Bind { slot, .. }) = p.code[end] else { fail Fault { code: "session_value" } }
+            if !p.globals.contains(slot) { fail Fault { code: "session_value" } }
+            .Function { head, captures: [i for i in 0..base] }
+        }
+        _ => fail Fault { code: "session_value" }
+    }
+    ids[id] = saved.values.len()
+    saved.values.push(move item)
+    ids[id]
+}
+
+priv fn Session.commit(mut s: Session, run: Run) fails { Fault } {
+    let saved = Committed { sources: s.saved.sources.clone() }
+    if run.program.globals.len() > s.saved.roots.len() { saved.sources.push(s.source.clone()) }
+    let m = run.machine
+    let ids: Vec<u64> = [std.u64.MAX for _ in 0..m.values.len()]
+    ids[0] = 0
+    for slot in run.program.globals {
+        let id = retain(run.program, m, mut saved, mut ids, m.cells[slot], 0)?
+        saved.roots.push(id)
+    }
+    if !fits(saved) { fail Fault { code: "session_limit" } }
+    s.saved = move saved
+}
+
+priv fn Session.transition(mut s: Session, move run: Run, move event: Event) -> Event {
+    if event is .Waiting { s.active = .Some(move run); return move event }
+    defer { s.source = "" }
+    if event is .Done {
+        try { s.commit(run)? } catch { Fault { code, .. } => return .Failed(code.clone()) }
+    }
+    move event
+}
+
+pub fn Session.eval(mut s: Session, turn: u64, src: str, limits: Limits = Limits {}) -> Event fails { Fault } {
+    let p = s.prepare(turn, src)?
+    let run = s.begin(move p, limits)?
+    s.source = src.clone()
+    s.turn = turn
+    let event = async_turn(mut run, 0, .None)
+    s.transition(move run, move event)
+}
+
+pub fn Session.waiting(s: Session, turn: u64) -> view Run fails { Fault } {
+    if turn != s.turn { fail Fault { code: "stale_reply" } }
+    let .Some(run) = s.active else { fail Fault { code: "stale_reply" } }
+    run
+}
+
+pub fn Session.resume(mut s: Session, turn: u64, id: u64, move reply: Reply) -> Event fails { Fault } {
+    if !s.waiting(turn)?.accepts(id) { fail Fault { code: "stale_reply" } }
+    let run = s.active.take() ?? fail Fault { code: "stale_reply" }
+    let event = run.resume(id, move reply)?
+    s.transition(move run, move event)
+}
+
+pub fn Session.cancel(mut s: Session, turn: u64) fails { Fault } {
+    let _ = s.waiting(turn)?
+    s.active = .None
+    s.source = ""
+}
+
+/// Requires the original idle checkpoint. Loading it alone cannot resume a turn.
+pub fn Session.restore_turn(mut s: Session, turn: u64, src: str, snapshot: str) fails { Fault } {
+    let p = s.prepare(turn, src)?
+    let run = restore(move p, snapshot)?
+    s.turn = turn
+    s.source = src.clone()
+    s.active = .Some(move run)
+}

@@ -1,0 +1,77 @@
+namespace bloody
+
+test "snapshot compression counts the envelope and keeps the original on fallback" {
+    let raw = "aaaaaaaaaa"
+    let stream = std.compress.deflate.deflate(raw)
+    assert stream.len() < raw.len()
+    assert std.bytes.to_str(std.compress.deflate.inflate_raw(stream, raw.len())?)? == raw
+    assert (try std.compress.deflate.inflate_raw(stream, raw.len() - 1)).is_err()
+    assert pack_snapshot(raw)? == raw
+    assert pack_snapshot("B1:0123456789abcdef")? == "B1:0123456789abcdef"
+    assert unpack_snapshot(raw)? == raw
+}
+
+test "snapshot compression bounds raw input, declared length and actual expansion separately" {
+    let exact = std.text.repeat("x", MAX_SNAPSHOT)
+    assert exact.len() == 16384 && unpack_snapshot(exact)? == exact
+    let packed = pack_snapshot(exact)?
+    assert packed.starts_with("Z1:16384:") && unpack_snapshot(packed)? == exact
+    assert codec_error(try pack_snapshot("${exact}x")) == "snapshot_limit"
+    assert codec_error(try unpack_snapshot("${exact}x")) == "snapshot_limit"
+    assert codec_error(try unpack_snapshot("Z1:16385:AQIA/f9vaw")) == "snapshot_limit"
+    // A raw DEFLATE stream for 16,385 'x' bytes with a false, in-range declaration.
+    let over = "Z1:16384:7cExAQAAAMKg2otvDB+gAAAAAAAAAAAAAAAAAAAAgLsB"
+    assert codec_error(try unpack_snapshot(over)) == "snapshot_limit"
+}
+
+test "snapshot compression admits exactly 16384 envelope bytes including Base64" {
+    // One stored block: 12,276 bytes + 5 header bytes -> 16,375 Base64 bytes.
+    let raw = std.text.repeat("a", 12276)
+    let stored = std.compress.deflate.deflate_level(raw, 0)
+    let encoded = std.enc.base64_str(stored, .StandardNoPad)
+    let exact = "Z1:12276:$encoded"
+    assert exact.len() == 16384 && unpack_snapshot(exact)? == raw
+    assert codec_error(try unpack_snapshot("${exact}A")) == "snapshot_limit"
+}
+
+test "snapshot compression rejects malformed lengths, Base64, UTF-8 and incomplete or trailing streams" {
+    // Stored block containing 'ok'. The final Base64 digit has four unused bits.
+    assert unpack_snapshot("Z1:2:AQIA/f9vaw")? == "ok"
+    for bad in ["Z1:", "Z1:2", "Z1::AQIA/f9vaw", "Z1:0:AwA", "Z1:+2:AQIA/f9vaw", "Z1:02:AQIA/f9vaw",
+                "Z1:2x:AQIA/f9vaw", "Z1:18446744073709551616:AQIA/f9vaw", "Z1:3:AQIA/f9vaw", "Z1:2:",
+                "Z1:2:AQIA/f9va!", "Z1:2:AQIA/f9vax", "Z1:2:AQIA/f9vaw==", "Z1:2:AQIA/f9vaw\n",
+                "Z1:2:AQIA/f9v", "Z1:2:AQIA/f9vawA", "Z1:2:AQIA/f9vawMA", "Z1:2:AQIA/v9vaw", "Z1:1:AQEA/v//"] {
+        assert codec_error(try unpack_snapshot(bad)) == "snapshot"
+    }
+    assert (try unpack_snapshot("Z1:1:AQIA/f9vaw")).is_err()
+}
+
+test "compact snapshots preserve trusted identity, checksums, pending IDs, continuation and budgets" {
+    let src = "let pair = await Promise.all([Tools.lookup(1), Tools.lookup(2)]); Tools.lookup(pair[0] + pair[1])"
+    let (run, _) = start(compile(src, lookup_tools())?, Limits { calls: 3 })
+    assert run.pending_ids() == [1, 2]
+    assert run.resume(2, .Ok(.Int(4)))? == Event.Waiting([])
+    let raw = run.dump()?
+    let packed = run.dump_compact()?
+    assert packed.starts_with("Z1:") && packed.len() < raw.len()
+    assert std.json.encode(packed).len() < std.json.encode(raw).len()
+    assert codec_error(try restore(compile("$src ", lookup_tools())?, packed)) == "snapshot"
+    assert codec_error(try restore(compile(src, lookup_tools())?, packed.replace("Z1:", "Z2:"))) == "snapshot"
+    // Still valid JSON and DEFLATE; only the original snapshot checksum is stale.
+    let changed = pack_snapshot("$raw ")?
+    assert changed.starts_with("Z1:")
+    assert codec_error(try restore(compile(src, lookup_tools())?, changed)) == "snapshot"
+
+    let plain = restore(compile(src, lookup_tools())?, raw)?
+    let compact = restore(compile(src, lookup_tools())?, packed)?
+    assert compact.dump()? == raw && compact.pending_ids() == [1]
+    assert (try compact.resume(2, .Error)).is_err()
+    let next = plain.resume(1, .Ok(.Int(2)))?
+    assert next == Event.Waiting([Call { id: 3, name: "lookup", arg: .Int(6) }])
+    assert compact.resume(1, .Ok(.Int(2)))? == next
+    assert compact.dump()? == plain.dump()? && compact.pending_ids() == [3]
+    let done = plain.resume(3, .Ok(.Int(12)))?
+    assert done == Event.Done(.Int(12)) && compact.resume(3, .Ok(.Int(12)))? == done
+    assert compact.call_id() == 3 && compact.steps() == plain.steps() && compact.used() == plain.used()
+    assert codec_error(try compact.dump_compact()) == "not_waiting"
+}

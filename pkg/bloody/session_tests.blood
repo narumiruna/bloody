@@ -1,0 +1,89 @@
+namespace bloody
+
+test "idle session checkpoints keep lexical captures and data identity, not temporary runs" {
+    let s = open_session(32, lookup_tools())?
+    let init = "let x=1; fn add(n) { x=x+n; return x }; let obj={a:true}; let alias=obj; x"
+    assert s.eval(1, init)? == Event.Done(.Int(1))
+    let idle = s.save()?
+    assert idle.starts_with("S1:")
+    let other = load_session(32, 1, lookup_tools(), idle)?
+    assert other.eval(2, "[obj==alias, obj.a, add(2)]")? == Event.Done(.Json("[true,true,3]"))
+    assert s.eval(2, "add(7)")? == Event.Done(.Int(8))
+    assert other.eval(3, "x")? == Event.Done(.Int(3))
+    let next = load_session(32, 2, lookup_tools(), s.save()?)?
+    assert next.eval(3, "fn twice(n) {return add(n+n)}; twice(1)")? == Event.Done(.Int(10))
+    let size = next.save()?.len()
+    for turn in 4u64..24u64 { assert next.eval(turn, "twice(1)")? == Event.Done(.Int(10 + 2 * (turn - 3).to_i32())) }
+    assert next.save()?.len() == size
+    assert (try load_session(32, 2, lookup_tools(), idle)).is_err()
+    assert (try load_session(33, 1, lookup_tools(), idle)).is_err()
+    assert (try load_session(32, 1, [], idle)).is_err()
+    assert (try load_session(32, 1, lookup_tools(), "$idle ")).is_err()
+}
+
+test "interrupted session bound to the exact prior checkpoint resumes only the active turn" {
+    let s = open_session(9, lookup_tools())?
+    assert s.eval(1, "let x=1; async fn more(n) {return await Tools.lookup(n)}; x")? == Event.Done(.Int(1))
+    let idle = s.save()?
+    let src = "x=x+1; let a=await Promise.all([more(x),more(x+1)]); x=x+a[0]+a[1]; x"
+    let calls = s.eval(2, src, Limits { calls: 2 })?
+    assert calls == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }, Call { id: 2, name: "lookup", arg: .Int(3) }])
+    assert s.busy() && (try s.save()).is_err() && (try s.reset()).is_err() && (try s.close()).is_err()
+    assert (try s.eval(3, "x")).is_err()
+    assert s.resume(2, 2, .Ok(.Int(6)))? == Event.Waiting([])
+    let snapshot = s.waiting(2)?.dump_compact()?
+    let fresh = load_session(9, 1, lookup_tools(), idle)?
+    assert (try fresh.restore_turn(2, "$src ", snapshot)).is_err()
+    let wrong = open_session(9, lookup_tools())?
+    let _ = wrong.eval(1, "let x=2; async fn more(n) {return await Tools.lookup(n)}; x")?
+    assert (try wrong.restore_turn(2, src, snapshot)).is_err()
+    fresh.restore_turn(2, src, snapshot)?
+    assert fresh.waiting(2)?.pending_ids() == [1]
+    assert (try fresh.resume(1, 1, .Error)).is_err() && (try fresh.resume(2, 2, .Error)).is_err()
+    assert fresh.resume(2, 1, .Ok(.Int(4)))? == Event.Done(.Int(12))
+    assert s.resume(2, 1, .Ok(.Int(4)))? == Event.Done(.Int(12))
+    assert fresh.save()? == s.save()? && fresh.eval(3, "[x,a]")? == Event.Done(.Json("[12,[4,6]]"))
+}
+
+test "runtime errors, nonpersistable handles and cancellation roll back mutations" {
+    let s = open_session(1, lookup_tools())?
+    assert s.eval(1, "let x=5; x")? == Event.Done(.Int(5))
+    assert s.eval(2, "x=6; throw 1")? == Event.Failed("unhandled_rejection")
+    assert s.eval(3, "x=7; let p=Promise.resolve(1); await p")? == Event.Failed("session_value")
+    assert s.eval(4, "x=8; let k=Promise.withResolvers(); 1")? == Event.Failed("session_value")
+    assert s.eval(5, "x=9; await Tools.lookup(x)")? is .Waiting
+    s.cancel(5)?
+    assert s.eval(6, "x=10; x", Limits { output: 1 })? == Event.Failed("output_limit")
+    assert s.eval(7, "x")? == Event.Done(.Int(5))
+    assert (try s.eval(8, "let x=7")).is_err() && s.turn() == 7
+    assert s.eval(8, "x=9; await Tools.lookup(x)")? is .Waiting
+    assert s.resume(8, 1, .Error)? == Event.Failed("tool_error")
+    assert s.eval(9, "x")? == Event.Done(.Int(5))
+    s.reset()?
+    assert s.turn() == 9 && (try s.eval(10, "x")).is_err()
+    assert s.eval(10, "let x=4; x")? == Event.Done(.Int(4))
+    s.close()?
+    assert (try s.eval(11, "x")).is_err() && (try s.save()).is_err()
+}
+
+test "retained storage has a separate ceiling and a failed commit is atomic" {
+    let s = open_session(1, [])?
+    let text = std.text.repeat("a", 1000)
+    let init = "let name1=\"$text\"; let n=1; n"
+    assert s.eval(1, init)? == Event.Done(.Int(1))
+    let source = "n=2; let rows=[${std.text.repeat("1,", 16)}].map(i => name1.trim()); 0"
+    assert s.eval(2, source)? == Event.Failed("session_limit")
+    assert (try s.eval(3, "rows")).is_err()
+    assert s.eval(3, "name1.length+n")? == Event.Done(.Int(1001))
+    assert s.save()?.len() <= MAX_SNAPSHOT
+}
+
+test "session caps global bindings and charges retained values to each turn" {
+    let full = open_session(2, [])?
+    let declarations = ""
+    for i in 0..MAX_ITEMS { declarations.push("let x$i=1;") }
+    assert full.eval(1, declarations)? == Event.Done(.None)
+    assert codec_error(try full.eval(2, "let extra=1")) == "session_limit"
+    assert (try full.eval(2, "x1", Limits { bytes: 1 })).is_err()
+    assert full.eval(2, "x1")? == Event.Done(.Int(1))
+}

@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: changenote-release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match Changenote's temporary Git repositories to the checkout
+        run: echo "GIT_DEFAULT_HASH=$(git rev-parse --show-object-format)" >> "$GITHUB_ENV"
+      - uses: changenote/action@2e026574151eaa6157d2be6e1dc597e6ca8e4a98 # v0.6.0
+        with:
+          version: v0.18.0
+          push-git-tags: 'true'
+          create-github-releases: 'true'

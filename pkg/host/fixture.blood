@@ -1,0 +1,161 @@
+namespace host
+
+@derive(std.Json)
+priv struct ToolCall { id: u64, name: str, arg: std.json.Value }
+
+@derive(std.Json)
+priv struct Event {
+    status: str
+    id: u64 = 0
+    name: str = ""
+    arg: std.json.Value = .Null
+    calls: Vec<ToolCall> = []
+    pending: Vec<u64> = []
+    snapshot: str = ""
+    value: i64 = 0
+    code: str = ""
+    at: u64 = 0
+    first: u64 = 0
+    pc: u64 = 0
+    steps: u64 = 0
+    used: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct Key { run: u64, call: u64 }
+
+priv struct Fixture {
+    worker: Worker
+    run_id: u64
+    source: str
+    allow: Vec<str> = ["lookup", "list", "read"]
+    paths: Vec<str> = ["a", "b", "c"]
+    current: Event = Event { status: "new" }
+    pending: bool = false
+    log: Vec<str> = []
+    first: Vec<u64> = []
+    steps: Vec<u64> = []
+    restores: u64 = 0
+    timing: Timing = Timing {}
+}
+
+priv fn example(name: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if name != "lookup" && name != "filter" { fail Failure { code: "example" } }
+    std.sys.Fs.read_text("examples/$name.blood") ?? fail Failure { code: "source" }
+}
+
+priv fn fixture(source: str, timeout_ns: u64 = 5000000000) -> Fixture needs { std.sys.Clock, std.sys.Random } fails { Failure } {
+    let run_id = std.rand.below(std.u64.MAX) ?? fail Failure { code: "random" }
+    let worker = Worker { deadline: std.sys.Clock.now() + timeout_ns }
+    Fixture { worker, run_id, source: source.clone() }
+}
+
+priv fn cleanup(move h: Fixture) needs { std.sys.Process } {
+    abort_worker(move h.worker)
+}
+
+priv fn request(mut w: Worker, message: str) -> Event needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let line = send(mut w, "$message\n")?
+    std.json.decode<Event>(line) ?? fail Failure { code: "response" }
+}
+
+priv fn program_request(h: Fixture, op: str, extra: str) -> str {
+    "{\"op\":\"$op\",\"source\":${std.json.encode(h.source)},\"allow\":${std.json.encode(h.allow)}$extra}"
+}
+
+priv fn advance(mut h: Fixture, message: str) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let next = request(mut h.worker, message)?
+    if next.status == "call" || next.status == "done" {
+        if next.first != h.current.pc { fail Failure { code: "replay" } }
+        h.first.push(next.first)
+        h.steps.push(next.steps)
+    } else if next.status != "failed" { fail Failure { code: "response" } }
+    h.pending = next.status == "call"
+    h.current = move next
+}
+
+priv fn start(mut h: Fixture, limits: str = "{}") needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    if h.current.status != "new" { fail Failure { code: "already_started" } }
+    let message = program_request(h, "start", ",\"limits\":$limits")
+    advance(mut h, message)?
+}
+
+priv fn key(h: Fixture) -> Key { Key { run: h.run_id, call: h.current.id } }
+
+priv fn authorize(mut h: Fixture, ticket: Key, stale: str) needs { std.sys.Clock, std.sys.Process } fails { Failure } {
+    if !h.pending || ticket != key(h) { fail Failure { code: stale.clone() } }
+    if std.sys.Clock.now() >= h.worker.deadline {
+        h.pending = false
+        if h.worker.child.take() is .Some(child) { child.abort() }
+        fail Failure { code: "deadline" }
+    }
+    if !h.allow.contains(h.current.name) {
+        h.pending = false
+        fail Failure { code: "denied" }
+    }
+}
+
+priv fn restart(mut h: Fixture, ticket: Key) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    authorize(mut h, ticket, "stale_snapshot")?
+    h.pending = false
+    stop(mut h.worker)?
+    let message = program_request(h, "restore", ",\"snapshot\":${std.json.encode(h.current.snapshot)}")
+    let ready = request(mut h.worker, message)?
+    if ready.status == "failed" { fail Failure { code: ready.code.clone() } }
+    if ready.status != "ready" || ready.id != ticket.call || ready.pc != h.current.pc ||
+       ready.steps != h.current.steps || ready.used != h.current.used {
+        fail Failure { code: "invalid_restore" }
+    }
+    h.restores = h.restores + 1
+    h.pending = true
+}
+
+priv fn value<T: std.Json>(result: T) -> str { "\"value\":${std.json.encode(result)}" }
+
+priv fn dispatch(mut h: Fixture, ticket: Key) -> str needs { std.sys.Clock, std.sys.Process } fails { Failure } {
+    authorize(mut h, ticket, "stale_snapshot")?
+    let call = h.current
+    h.log.push("${call.name}(${std.json.encode(call.arg)})")
+    if call.name == "lookup" && call.arg is .Number(n) {
+        let arg = std.num.parse_i32(n.text) ?? fail Failure { code: "argument" }
+        return value(arg.to_i64() * 2)
+    }
+    if call.name == "list" && call.arg is .Null { return value(h.paths) }
+    if call.name == "read" && call.arg is .Str(path) && h.paths.contains(path) {
+        if path == "a" { return value("TODO: review") }
+        if path == "b" { return value("已完成") }
+        if path == "c" { return value("中文 TODO 清單") }
+    }
+    "\"error\":true"
+}
+
+priv fn resume(mut h: Fixture, ticket: Key, answer: str) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    authorize(mut h, ticket, "stale_reply")?
+    h.pending = false
+    advance(mut h, "{\"op\":\"resume\",\"id\":${ticket.call},$answer}")?
+}
+
+priv fn run(mut h: Fixture, pauses: Vec<u64>, limits: str = "{}") -> i64 needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let t = std.sys.Clock.now()
+    start(mut h, limits)?
+    h.timing.first = std.sys.Clock.now() - t
+    while h.pending {
+        let ticket = key(h)
+        let paused = pauses.contains(ticket.call)
+        if paused {
+            h.timing.size = h.current.snapshot.len()
+            t = std.sys.Clock.now()
+            restart(mut h, ticket)?
+            h.timing.restart = std.sys.Clock.now() - t
+        }
+        t = std.sys.Clock.now()
+        let answer = dispatch(mut h, ticket)?
+        h.timing.tools = h.timing.tools + (std.sys.Clock.now() - t)
+        t = std.sys.Clock.now()
+        resume(mut h, ticket, answer)?
+        if paused { h.timing.reply = std.sys.Clock.now() - t }
+    }
+    stop(mut h.worker)?
+    if h.current.status != "done" { fail Failure { code: h.current.code.clone() } }
+    h.current.value
+}

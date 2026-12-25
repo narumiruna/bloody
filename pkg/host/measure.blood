@@ -1,0 +1,47 @@
+namespace host
+
+@derive(Copy)
+priv struct Timing {
+    check: u64 = 0
+    first: u64 = 0
+    restart: u64 = 0
+    reply: u64 = 0
+    tools: u64 = 0
+    size: u64 = 0
+}
+
+priv fn sample(source: str, pause: u64, expected: i64) -> Timing needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let probe = fixture(source)?
+    defer cleanup(move probe)
+    let t = std.sys.Clock.now()
+    let message = program_request(probe, "check", "")
+    let checked = request(mut probe.worker, message)?
+    let elapsed = std.sys.Clock.now() - t
+    if checked.status != "checked" { fail Failure { code: "check" } }
+    stop(mut probe.worker)?
+
+    let h = fixture(source)?
+    defer cleanup(move h)
+    if run(mut h, [pause])? != expected || h.restores != 1 { fail Failure { code: "result" } }
+    Timing { check: elapsed, ..h.timing }
+}
+
+priv fn median(move values: Vec<u64>) -> u64 {
+    values.sort()
+    values[values.len() / 2]
+}
+
+priv fn measure() needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    std.sys.Stdio.write_out("example check_us first_us restart_us resume_us tools_us snapshot_bytes\n")?
+    for item in [("lookup", 2u64, 44i64), ("filter", 3u64, 2i64)] {
+        let src = example(item.0)?
+        let runs: Vec<Timing> = [sample(src, item.1, item.2)? for _ in 0..21]
+        let check = median([r.check for r in runs]) / 1000
+        let first = median([r.first for r in runs]) / 1000
+        let restart = median([r.restart for r in runs]) / 1000
+        let reply = median([r.reply for r in runs]) / 1000
+        let tools = median([r.tools for r in runs]) / 1000
+        let size = median([r.size for r in runs])
+        std.sys.Stdio.write_out("${item.0} $check $first $restart $reply $tools $size\n")?
+    }
+}

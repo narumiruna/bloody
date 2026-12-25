@@ -1,0 +1,138 @@
+namespace bloody
+
+priv fn type_error(mut m: Machine) -> Outcome fails { Fault } {
+    Outcome { value: text_value(mut m, "TypeError")?, rejected: true }
+}
+
+priv fn truthy(m: Machine, id: u64) -> bool {
+    match m.values[id] {
+        .Null | .Scalar(.None) => false
+        .Bool(b) => b
+        .Number(raw) => (compare_numbers(raw, "0") ?? 0) != 0
+        .Scalar(.Int(n)) => n != 0
+        .Scalar(.Count(n)) => n != 0
+        .Scalar(.Text(s)) => !s.is_empty()
+        _ => true
+    }
+}
+
+priv fn array_length(m: Machine, id: u64) -> u64 fails { Fault } {
+    match m.values[id] {
+        .Array(items) => items.len()
+        .Scalar(.Strings(items)) => items.len()
+        _ => fail Fault { code: "type" }
+    }
+}
+
+priv fn element(mut m: Machine, id: u64, n: u64) -> u64 fails { Fault } {
+    if n >= array_length(m, id)? { return 0 }
+    if m.values[id] is .Array(items) { return items[n] }
+    let .Scalar(.Strings(items)) = m.values[id] else { fail Fault { code: "type" } }
+    let s = items[n].clone()
+    put(mut m, .Scalar(.Text(move s)))?
+}
+
+priv fn field(mut m: Machine, id: u64, key: str) -> u64 fails { Fault } {
+    if m.values[id] is .Object(fields) {
+        for entry in fields { if entry.key == key { return entry.value } }
+        return 0
+    }
+    if key == "length" {
+        let n = if m.values[id] is .Scalar(.Text(s)) { s.len() } else { array_length(m, id)? }
+        return put(mut m, .Scalar(.Int(n.to_i32())))?
+    }
+    match m.values[id] {
+        .Kit(target) => {
+            if key == "promise" { return put(mut m, .Promise(target))? }
+            if key == "resolve" || key == "reject" { return put(mut m, .Resolver { id: target, reject: key == "reject" })? }
+        }
+        .Settled(result) => {
+            if key == "status" { return text_value(mut m, if result.rejected { "rejected" } else { "fulfilled" })? }
+            if (key == "reason" && result.rejected) || (key == "value" && !result.rejected) { return result.value }
+        }
+        .Aggregate(errors) => {
+            if key == "errors" { return errors }
+            if key == "name" { return text_value(mut m, "AggregateError")? }
+            if key == "message" { return text_value(mut m, "All promises were rejected")? }
+        }
+        .Scalar(.Text(s)) => { if s == "TypeError" && key == "name" { return id } }
+        _ => {}
+    }
+    0
+}
+
+priv fn chain(mut m: Machine, mut t: Turn, method: Method, receiver: u64, args: Vec<u64>) -> Outcome fails { Fault } {
+    let .Promise(source) = m.values[receiver] else { return type_error(mut m)? }
+    let target = new_promise(mut m)?
+    let good = if method is .Catch { 0u64 } else { argument(args, 0) }
+    let bad = if method is .Then { argument(args, 1) } else { argument(args, 0) }
+    observe(mut m, mut t, source, .Chain { target, good, bad, cleanup: method is .Finally })?
+    Outcome { value: put(mut m, .Promise(target))? }
+}
+
+priv fn method_call(p: Program, mut m: Machine, mut t: Turn, method: Method, receiver: u64, args: Vec<u64>, depth: u64) -> Outcome fails { Fault } {
+    if t.sync_array && method is .Then | .Catch | .Finally { return type_error(mut m)? }
+    let first = argument(args, 0)
+    let target = match method {
+        .Then | .Catch | .Finally => return chain(mut m, mut t, method, receiver, args)?
+        .Apply => return invoke(p, mut m, mut t, receiver, args, depth)?
+        .WithResolvers => {
+            let id = new_promise(mut m)?
+            return Outcome { value: put(mut m, .Kit(id))? }
+        }
+        .Resolve => {
+            if m.values[first] is .Promise { return Outcome { value: first } }
+            as_promise(mut m, mut t, first)?
+        }
+        .Reject => {
+            let id = new_promise(mut m)?
+            resolve(mut m, mut t, id, Outcome { value: first, rejected: true })?
+            id
+        }
+        .Try => {
+            let id = new_promise(mut m)?
+            let rest = args.slice(1, args.len())
+            let result = invoke(p, mut m, mut t, first, rest, depth)?
+            resolve(mut m, mut t, id, result)?
+            id
+        }
+        .New => {
+            if !callable(m, first) { return type_error(mut m)? }
+            let id = new_promise(mut m)?
+            let good = put(mut m, .Resolver { id, reject: false })?
+            let bad = put(mut m, .Resolver { id, reject: true })?
+            let result = invoke(p, mut m, mut t, first, [good, bad], depth)?
+            if result.rejected { resolve(mut m, mut t, id, result)? }
+            id
+        }
+        .Combine(kind) => {
+            if m.values[first] is .Scalar(.Text(s)) {
+                let text = s.clone()
+                let items: Vec<u64> = []
+                for scalar in text.chars() {
+                    if items.len() == MAX_ITEMS { fail Fault { code: "collection_limit" } }
+                    items.push(text_value(mut m, std.text.from_scalar(scalar))?)
+                }
+                combine(mut m, mut t, kind, items)?
+            } else if (try array_length(m, first)) is .Ok(n) {
+                let items: Vec<u64> = []
+                for i in 0..n { items.push(element(mut m, first, i)?) }
+                combine(mut m, mut t, kind, items)?
+            } else {
+                let id = new_promise(mut m)?
+                let error = type_error(mut m)?
+                resolve(mut m, mut t, id, error)?
+                id
+            }
+        }
+        .Split | .Replace | .Trim | .JoinText => return string_call(mut m, method, receiver, args)?
+        .Map | .Filter | .Find | .Reduce => return array_call(p, mut m, mut t, method, receiver, args, depth)?
+        .Contains => {
+            let .Scalar(.Text(text)) = m.values[receiver] else { return type_error(mut m)? }
+            let .Scalar(.Text(needle)) = m.values[first] else { return type_error(mut m)? }
+            let found: i32 = if text.contains(needle) { 1 } else { 0 }
+            return Outcome { value: put(mut m, .Scalar(.Int(found)))? }
+        }
+    }
+    Outcome { value: put(mut m, .Promise(target))? }
+}

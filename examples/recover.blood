@@ -1,0 +1,6 @@
+async fn lookup(n) {
+    try { return await Tools.lookup(n) }
+    catch (reason) { return 0 }
+}
+let values = await Promise.all([lookup(7), lookup(9)])
+values.reduce((sum, n) => sum + n, 0)

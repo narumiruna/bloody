@@ -1,0 +1,44 @@
+namespace bloody
+
+priv fn array_call(p: Program, mut m: Machine, mut t: Turn, method: Method, receiver: u64, args: Vec<u64>, depth: u64) -> Outcome fails { Fault } {
+    let callback = argument(args, 0)
+    if !callable(m, callback) { return type_error(mut m)? }
+    let n = array_length(m, receiver)?
+    let sync = !(method is .Map)
+    if sync && m.values[callback] is .Function { head, .. } {
+        let .Async(.Closure { asynchronous, .. }) = p.code[head] else { fail Fault { code: "instruction" } }
+        if asynchronous { return type_error(mut m)? }
+    }
+    // A nested map must not re-enable tool calls inside a predicate or reducer.
+    let outer = t.sync_array
+    t.sync_array = outer || sync
+    defer { t.sync_array = outer }
+
+    let reducing = method is .Reduce
+    let use_first = reducing && args.len() == 1
+    if use_first && n == 0 { return type_error(mut m)? }
+    let acc = argument(args, 1)
+    let items: Vec<u64> = []
+    for i in 0..n {
+        tick(mut m)?
+        let value = element(mut m, receiver, i)?
+        if use_first && i == 0 { acc = value; continue }
+        let index = put(mut m, .Scalar(.Int(i.to_i32())))?
+        let inputs: Vec<u64> = if reducing { [acc, value, index, receiver] } else { [value, index, receiver] }
+        let result = invoke(p, mut m, mut t, callback, inputs, depth)?
+        if result.rejected { return result }
+        if method is .Map { items.push(result.value) }
+        else if reducing {
+            if m.values[result.value] is .Promise { return type_error(mut m)? }
+            acc = result.value
+        } else {
+            let .Bool(keep) = m.values[result.value] else { return type_error(mut m)? }
+            if !keep { continue }
+            if method is .Find { return Outcome { value } }
+            items.push(value)
+        }
+    }
+    if method is .Find { return Outcome {} }
+    if reducing { return Outcome { value: acc } }
+    Outcome { value: put(mut m, .Array(move items))? }
+}

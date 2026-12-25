@@ -1,0 +1,46 @@
+namespace bloody
+
+priv const FILTER: str = r#"let paths = Tools.list()
+let hits: u64 = 0
+for path in paths {
+    if Tools.read(path).contains("TODO") { hits = hits + 1 }
+}
+hits"#
+
+priv fn files() -> Vec<Tool> {
+    [Tool { name: "list", input: .None, output: .Strings }, Tool { name: "read", input: .Str, output: .Str }]
+}
+
+test "restored loop matches trusted Blood including both branches and Unicode" {
+    let paths: Vec<str> = ["a", "b", "c"]
+    let docs: Vec<str> = ["TODO: review", "已完成", "中文 TODO 清單"]
+    let hits: u64 = 0
+    for text in docs {
+        if text.contains("TODO") { hits = hits + 1 }
+    }
+    let (run, call) = start(compile(FILTER, files())?)
+    assert call == Event.ToolCall { id: 1, name: "list", arg: .None }
+    let event = run.resume(1, .Ok(.Strings(paths.clone())))?
+    for i in 0..paths.len() {
+        assert event == Event.ToolCall { id: i + 2, name: "read", arg: .Text(paths[i].clone()) }
+        let data = run.dump()?
+        run = restore(compile(FILTER, files())?, data)?
+        event = run.resume(i + 2, .Ok(.Text(docs[i].clone())))?
+    }
+    assert hits == 2
+    assert event == Event.Done(.Count(hits))
+}
+
+test "empty collection, conditional locals and checked assignment" {
+    let (empty, _) = start(compile(FILTER, files())?)
+    assert empty.resume(1, .Ok(.Strings([])))? == Event.Done(.Count(0))
+    let (_, found) = start(compile(r#"let n: u64 = 0; if "中文".contains("文") { n = n + 1 }; n"#, [])?)
+    assert found == Event.Done(.Count(1))
+    for bad in ["paths", "Tools.read(2)", "Tools.lookup(7)", "18446744073709551616"] {
+        assert (try compile(FILTER.replace("hits + 1", bad), files())).is_err()
+    }
+    assert (try compile("let x = 1; for y in x { x = 2 }; x", [])).is_err()
+    assert (try compile("let a = Tools.list(); for x in a { }; Tools.read(x)", files())).is_err()
+    let (_, overflow) = start(compile("let n: u64 = 18446744073709551615; n + 1", [])?)
+    assert overflow == Event.Failed("overflow")
+}

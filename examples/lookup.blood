@@ -1,0 +1,2 @@
+let first = Tools.lookup(7)
+first + Tools.lookup(first + 1)

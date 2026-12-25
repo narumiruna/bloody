@@ -1,0 +1,6 @@
+let paths = Tools.list()
+let hits: u64 = 0
+for path in paths {
+    if Tools.read(path).contains("TODO") { hits = hits + 1 }
+}
+hits

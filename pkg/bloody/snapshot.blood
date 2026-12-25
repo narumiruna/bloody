@@ -1,0 +1,84 @@
+namespace bloody
+
+pub const MAX_SNAPSHOT: u64 = 16384
+
+// Count without allocating the payload. Both formats use <tag>:<key>:<checksum>:.
+priv const HEADER: u64 = 133
+
+priv fn fits<T: std.Json>(s: T) -> bool {
+    let scratch: [u8; 1] = [0]
+    let n = 0u64
+    std.Json.to_json(s, mut scratch, mut n)
+    n + HEADER <= MAX_SNAPSHOT
+}
+
+priv fn tag(p: Program) -> str {
+    if p.session { return "T1" }
+    if !p.promises { return "B1" }
+    if !p.catches.is_empty() { return "J1" }
+    for tool in p.tools { if structured(tool.input) || structured(tool.output) { return "J1" } }
+    for op in p.code {
+        if op is .Async(command) {
+            match command {
+                .Record(_) | .Data(.Null) | .Data(.Bool(_)) | .Data(.Number(_)) | .Compare(_) | .Short { .. } | .Boolean | .Not => return "J1"
+                .Invoke { method, .. } if method is .Filter | .Reduce | .Find => return "J1"
+                _ => {}
+            }
+        }
+    }
+    "P1"
+}
+
+pub fn Run.dump(r: Run) -> str fails { Fault } {
+    if !r.waiting { fail Fault { code: "not_waiting" } }
+    let body = if r.program.promises { std.json.encode(r.machine) } else { std.json.encode(r.machine.state) }
+    if body.len() + HEADER > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+    "${tag(r.program)}:${r.program.key}:${digest(body)}:$body"
+}
+
+pub fn Run.dump_compact(r: Run) -> str fails { Fault } {
+    pack_snapshot(r.dump()?)?
+}
+
+priv fn check_pending(p: Program, m: Machine) fails { Fault } {
+    if m.values.is_empty() || m.promises.is_empty() || m.promises[0].result.is_some() || m.state.pc > p.code.len() {
+        fail Fault { code: "snapshot" }
+    }
+    let last = 0u64
+    for call in m.pending {
+        if call.id <= last || call.id > m.state.calls || call.tool >= p.tools.len() ||
+           call.target >= m.promises.len() || m.promises[call.target].locked {
+            fail Fault { code: "snapshot" }
+        }
+        last = call.id
+    }
+}
+
+/// Only for trusted host storage. The checksum detects accidental changes, not forgery.
+pub fn restore(move program: Program, data: str) -> Run fails { Fault } {
+    if data.starts_with("Z1:") { return restore_plain(move program, unpack_snapshot(data)?)? }
+    restore_plain(move program, data)?
+}
+
+priv fn restore_plain(move program: Program, data: str) -> Run fails { Fault } {
+    if data.len() > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+    if data.len() <= HEADER || !data.starts_with("${tag(program)}:${program.key}:") || data.byte(HEADER - 1) != ':' {
+        fail Fault { code: "snapshot" }
+    }
+    let body = data[HEADER..]
+    if digest(body) != data[68..HEADER - 1] { fail Fault { code: "snapshot" } }
+    let machine = if program.promises {
+        std.json.decode<Machine>(body) ?? fail Fault { code: "snapshot" }
+    } else {
+        let state = std.json.decode<State>(body) ?? fail Fault { code: "snapshot" }
+        if state.locals.len() != program.slots || state.calls == 0 { fail Fault { code: "snapshot" } }
+        let _ = pending(program, state)?
+        Machine { state }
+    }
+    let s = machine.state
+    if !valid_limits(s.limits) || s.used > s.limits.bytes || s.calls > s.limits.calls || s.calls > s.steps || s.steps > s.limits.steps {
+        fail Fault { code: "snapshot" }
+    }
+    if program.promises { check_pending(program, machine)? }
+    Run { program, machine, waiting: true }
+}

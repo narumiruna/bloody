@@ -1,0 +1,5 @@
+Package {
+    name: "host"
+    entry: "host.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+}

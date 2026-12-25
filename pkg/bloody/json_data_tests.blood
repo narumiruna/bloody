@@ -1,0 +1,191 @@
+namespace bloody
+
+priv fn codec_machine() -> Machine {
+    Machine { state: State { limits: Limits {} }, values: [Item.Scalar(.None)] }
+}
+
+priv fn codec_error<T>(move result: Result<T, Fault>) -> str {
+    match move result { .Err(e) => e.code.clone(), .Ok(_) => "" }
+}
+
+test "numeric probe: raw JSON preserves integer limits and exponent spelling" {
+    let source = "[18446744073709551615,-9223372036854775808,9.00719925474099300E+15,1e999]"
+    let cursor = std.json.Cursor.new(source)
+    assert cursor.index(0)?.as_u64()? == std.u64.MAX
+    assert cursor.index(1)?.as_i64()? == std.i64.MIN
+    let token = cursor.index(2)?
+    assert std.text.from_utf8_slice(token.raw()?)? == "9.00719925474099300E+15"
+    let overflow = cursor.index(3)?
+    assert std.text.from_utf8_slice(overflow.raw()?)? == "1e999"
+    assert !std.f64.is_finite(std.num.parse_f64("1e999")?)
+    assert codec_error(try number_item("1e999")) == "number"
+
+    assert number_item("-2147483648")? is .Scalar(.Int(lo)) && lo == std.i32.MIN
+    assert number_item("2147483647")? is .Scalar(.Int(hi)) && hi == std.i32.MAX
+    assert number_item("2147483648")? is .Scalar(.Count(n)) && n == 2147483648u64
+    assert number_item("18446744073709551615")? is .Scalar(.Count(top)) && top == std.u64.MAX
+    assert number_item("-0")? is .Scalar(.Int(zero)) && zero == 0
+    let m = codec_machine()
+    for raw in ["-2147483649", "-9223372036854775808", "-0.00", "9.00719925474099300E+15", "1.7976931348623157e308", "1e-10000"] {
+        let id = decode_data(mut m, raw)?
+        assert m.values[id] is .Number(saved) && saved == raw
+        assert encode_data(m, id)? == raw
+        assert finish(m, Outcome { value: id })? == Event.Done(.Json(raw.clone()))
+    }
+}
+
+test "raw numbers reject invalid grammar, out-of-range integers, exponents and non-finite values" {
+    for raw in ["", " 1", "1 ", "+1", "01", "-01", ".5", "1.", "1e", "1E-", "1,2", "1[]", "null", "NaN", "Infinity",
+                "-9223372036854775809", "18446744073709551616", "1.7976931348623159e308", "-1e999", "1e-10001", "1e-2147483648"] {
+        assert codec_error(try number_item(raw)) == "number"
+        assert codec_error(try compare_numbers("0", raw)) == "number"
+    }
+    let exact = "1.${std.text.repeat("0", MAX_STRING - 2)}"
+    assert compare_numbers(exact, "1")? == 0
+    assert codec_error(try number_item("${exact}0")) == "number"
+}
+
+test "numeric order compares original digits, including underflow and equal scaled decimals" {
+    for pair in [("-9223372036854775808", "-9223372036854775807.999"), ("-2", "-1.9999999999999999999"),
+                 ("-1e-999", "0"), ("0", "1e-999"), ("1.23", "1.230000000000000001"), ("9.99", "10"),
+                 ("9007199254740992.0", "9007199254740993"), ("18446744073709551614", "18446744073709551615"),
+                 ("18446744073709551615", "18446744073709551615.0001")] {
+        assert compare_numbers(pair.0, pair.1)? == -1
+        assert compare_numbers(pair.1, pair.0)? == 1
+    }
+    for pair in [("0", "-0.000e+12"), ("-0.0012000", "-12E-4"), ("123", "1.2300e+2"),
+                 ("18446744073709551615", "1.8446744073709551615e19")] {
+        assert compare_numbers(pair.0, pair.1)? == 0
+    }
+}
+
+test "tool data preserves field order, Unicode, escaping and empty values independently of final output" {
+    let m = codec_machine()
+    let raw = r#" { "z": [true, false, null, {}, [], ""], "\u0061": "\uD83C\uDF4E", "": 0, "q\"\\": "\n\t\u0000" } "#
+    let expected = r#"{"z":[true,false,null,{},[],""],"a":"🍎","":0,"q\"\\":"\n\t\u0000"}"#
+    let id = decode_data(mut m, raw)?
+    m.state.limits.output = expected.len()
+    assert finish(m, Outcome { value: id })? == Event.Done(.Json(expected.clone()))
+    m.state.limits.output = expected.len() - 1
+    assert codec_error(try finish(m, Outcome { value: id })) == "output_limit"
+    assert encode_data(m, id)? == expected
+    let repeated = put(mut m, .Array([id, id]))?
+    assert encode_data(m, repeated)? == "[$expected,$expected]"
+}
+
+test "invalid documents, decoded duplicate keys and memory faults leave no partial reply" {
+    let m = codec_machine()
+    let seed = decode_data(mut m, "42")?
+    let used = m.state.used
+    for raw in ["", " ", "true false", "{}[]", "[1,]", "[1 2]", "[1", "{", "[0,01]", "[1e999]", "[18446744073709551616]",
+                r#"{"a":1,}"#, r#"{"\ud800":0}"#, r#"["\uDC00"]"#, r#""\q""#] {
+        assert (try decode_data(mut m, raw)).is_err()
+    }
+    for raw in [r#"{"a":1,"a":2}"#, r#"[{"a":1,"\u0061":2}]"#, r#"{"🍎":true,"\ud83c\udf4e":false}"#] {
+        assert codec_error(try decode_data(mut m, raw)) == "duplicate"
+    }
+    m.state.limits.bytes = used + 8
+    assert codec_error(try decode_data(mut m, "[1]")) == "memory_limit"
+    assert m.values.len() == seed + 1 && m.state.used == used
+    assert encode_data(m, seed)? == "42"
+}
+
+test "decoded UTF-8 limit applies to keys and values, including escaped surrogate pairs" {
+    let m = codec_machine()
+    let escaped = std.text.repeat(r#"\ud83c\udf4e"#, MAX_STRING / 4)
+    let plain = std.text.repeat("🍎", MAX_STRING / 4)
+    let id = decode_data(mut m, "{\"$escaped\":\"$escaped\"}")?
+    assert encode_data(m, id)? == "{\"$plain\":\"$plain\"}"
+    assert codec_error(try decode_data(mut m, "{\"${escaped}x\":0}")) == "string_limit"
+    assert codec_error(try decode_data(mut m, "\"x$escaped\"")) == "string_limit"
+    assert codec_error(try decode_data(mut m, "\"${plain}x\"")) == "string_limit"
+    m.values.push(.Object([Entry { key: "${plain}x", value: id }]))
+    assert codec_error(try encode_data(m, m.values.len() - 1)) == "string_limit"
+    m.values.push(.Scalar(.Text("${plain}x")))
+    assert codec_error(try encode_data(m, m.values.len() - 1)) == "string_limit"
+}
+
+test "collection and container depth limits include objects and empty innermost arrays" {
+    let m = codec_machine()
+    let array = std.text.repeat("0,", MAX_ITEMS - 1)
+    let keys = ["\"k$i\":0" for i in 0..MAX_ITEMS]
+    let fields = std.text.join(keys, ",")
+    let deep = "${std.text.repeat("[", MAX_DEPTH)}${std.text.repeat("]", MAX_DEPTH)}"
+    for text in ["[${array}0]", "{$fields}", deep.clone()] {
+        let id = decode_data(mut m, text)?
+        assert encode_data(m, id)? == text
+    }
+    assert codec_error(try decode_data(mut m, "[${array}0,1]")) == "collection_limit"
+    assert codec_error(try decode_data(mut m, "{$fields,\"last\":1}")) == "collection_limit"
+    assert codec_error(try decode_data(mut m, "[$deep]")) == "depth_limit"
+    let last = m.values.len() - 1
+    let over = put(mut m, .Object([Entry { key: "x", value: last }]))?
+    assert codec_error(try encode_data(m, over)) == "depth_limit"
+    m.values.push(.Array([last for _ in 0..MAX_ITEMS + 1]))
+    assert codec_error(try encode_data(m, m.values.len() - 1)) == "collection_limit"
+    m.values.push(.Object([Entry { key: "$i", value: last } for i in 0..MAX_ITEMS + 1]))
+    assert codec_error(try encode_data(m, m.values.len() - 1)) == "collection_limit"
+}
+
+test "the node cap counts every expanded value, including repeated legacy string lists" {
+    let m = codec_machine()
+    // Root + 15 rows of 64 nodes + one row of 63 nodes = 1024.
+    let row = "[${std.text.repeat("0,", 62)}0]"
+    let short = "[${std.text.repeat("0,", 61)}0]"
+    let prefix = std.text.repeat("$row,", 15)
+    let exact = "[$prefix$short]"
+    let root = decode_data(mut m, exact)?
+    assert m.values.len() == MAX_DATA_NODES + 1
+    assert encode_data(m, root)? == exact
+    assert codec_error(try decode_data(mut m, "[$prefix$row]")) == "node_limit"
+    let list = put(mut m, .Scalar(.Strings(["" for _ in 0..63])))?
+    let over = put(mut m, .Array([list for _ in 0..16]))?
+    assert codec_error(try encode_data(m, over)) == "node_limit"
+    assert codec_error(try finish(m, Outcome { value: over })) == "node_limit"
+}
+
+test "tool byte limits apply to the original input and each emitted reference" {
+    let m = codec_machine()
+    m.state.limits.output = 0
+    let block = std.text.repeat("x", MAX_STRING)
+    let prefix = std.text.repeat("\"$block\",", 15)
+    let tail = std.text.repeat("a", MAX_SNAPSHOT - prefix.len() - 4)
+    let exact = "[$prefix\"$tail\"]"
+    assert exact.len() == MAX_SNAPSHOT
+    let root = decode_data(mut m, exact)?
+    assert encode_data(m, root)? == exact
+    assert codec_error(try decode_data(mut m, "$exact ")) == "snapshot_limit"
+    let shared = text_value(mut m, block)?
+    let refs = [shared for _ in 0..15]
+    refs.push(text_value(mut m, "${tail}x")?)
+    let over = put(mut m, .Array(move refs))?
+    assert codec_error(try encode_data(m, over)) == "snapshot_limit"
+}
+
+test "tool data rejects nested control records, undefined, cycles and invalid references" {
+    let m = codec_machine()
+    let hidden: Vec<Item> = [.Scalar(.None), .Scalar(.Json("null")), .Promise(0), .Kit(0), .Resolver { id: 0, reject: false },
+                             .Function { head: 0, captures: [] }, .Settled(Outcome {}), .Aggregate(0)]
+    for item in move hidden {
+        let child = put(mut m, move item)?
+        let list = put(mut m, .Array([child]))?
+        let id = put(mut m, .Object([Entry { key: "child", value: list }]))?
+        assert codec_error(try encode_data(m, id)) == "argument_type"
+    }
+    let missing = put(mut m, .Array([0]))?
+    assert finish(m, Outcome {})? == Event.Done(.None)
+    assert finish(m, Outcome { value: missing })? == Event.Done(.Json("[null]"))
+    let cycle = m.values.len()
+    m.values.push(.Object([Entry { key: "self", value: cycle }]))
+    assert codec_error(try encode_data(m, cycle)) == "cycle"
+    assert codec_error(try finish(m, Outcome { value: cycle })) == "cycle"
+    let invalid = put(mut m, .Array([std.u64.MAX]))?
+    assert codec_error(try encode_data(m, invalid)) == "reference"
+    let value = decode_data(mut m, "null")?
+    m.values.push(.Object([Entry { key: "a", value }, Entry { key: "a", value }]))
+    assert codec_error(try encode_data(m, m.values.len() - 1)) == "duplicate"
+    for spelling in ["true", "1,2", "1e999"] {
+        m.values.push(.Number(spelling.clone()))
+        assert codec_error(try encode_data(m, m.values.len() - 1)) == "number"
+    }
+}

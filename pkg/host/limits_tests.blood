@@ -1,0 +1,152 @@
+namespace host
+
+@derive(Copy, std.Json)
+priv struct Budget { steps: u64, calls: u64, bytes: u64, output: u64 }
+
+test "restarts never reset instruction, request, memory or output limits" {
+    provide { std.sys.Host } {
+        let lookup = Budget { steps: 9, calls: 2, bytes: 72, output: 2 }
+        let filter = Budget { steps: 31, calls: 4, bytes: 256, output: 1 }
+        for item in [("lookup", lookup, 44i64), ("filter", filter, 2i64)] {
+            let src = example(item.0)?
+            let exact = item.1
+            let pauses: Vec<u64> = [i + 1 for i in 0..exact.calls]
+            let h = fixture(src)?
+            defer cleanup(move h)
+            assert run(mut h, pauses, std.json.encode(exact))? == item.2
+            assert h.current.used == exact.bytes && h.current.steps == exact.steps
+            assert h.restores == exact.calls
+            for pair in [(Budget { steps: exact.steps - 1, ..exact }, "step_limit"),
+                         (Budget { calls: exact.calls - 1, ..exact }, "call_limit"),
+                         (Budget { bytes: exact.bytes - 1, ..exact }, "memory_limit"),
+                         (Budget { output: exact.output - 1, ..exact }, "output_limit")] {
+                let limited = fixture(src)?
+                defer cleanup(move limited)
+                assert error_code(try run(mut limited, pauses, std.json.encode(pair.0))) == pair.1
+                assert limited.log.len() == pair.0.calls
+                assert !limited.pending
+            }
+        }
+        for pair in [("steps", "step_limit"), ("bytes", "memory_limit"), ("calls", "call_limit")] {
+            let h = fixture(example("lookup")?)?
+            defer cleanup(move h)
+            assert error_code(try run(mut h, [], "{\"${pair.0}\":0}")) == pair.1
+            assert h.log.is_empty()
+        }
+    }
+}
+
+test "the protocol checks source length and depth before dispatch" {
+    provide { std.sys.Host } {
+        let nested = "${std.text.repeat("Tools.lookup(", 32)}0${std.text.repeat(")", 32)}"
+        let exact = "$nested${std.text.repeat(" ", 4096 - nested.len())}"
+        let h = fixture(exact)?
+        defer cleanup(move h)
+        start(mut h)?
+        assert h.current.status == "call"
+        stop(mut h.worker)?
+        for pair in [("$exact ", "source_limit"), ("Tools.lookup($nested)", "depth_limit")] {
+            let bad = fixture(pair.0)?
+            defer cleanup(move bad)
+            assert error_code(try run(mut bad, [])) == pair.1
+            assert !bad.pending && bad.log.is_empty()
+        }
+    }
+}
+
+test "replies check item counts and UTF-8 lengths including escapes" {
+    provide { std.sys.Host } {
+        let src = example("filter")?
+        let h = fixture(src)?
+        defer cleanup(move h)
+        start(mut h)?
+        let paths: Vec<str> = ["a" for _ in 0..64]
+        let first = key(h)
+        resume(mut h, first, value(paths))?
+        assert h.current.name == "read"
+        let text = "${std.text.repeat("中", 341)}\n"
+        let second = key(h)
+        resume(mut h, second, value(text))?
+        assert h.current.id == 3
+        let third = key(h)
+        resume(mut h, third, value("$text!"))?
+        assert h.current.code == "string_limit"
+        let late = request(mut h.worker, r#"{"op":"resume","id":3,"value":"late"}"#)?
+        assert late.code == "stale_reply"
+        stop(mut h.worker)?
+        paths.push("a")
+        let long: Vec<str> = [std.text.repeat("a", 1025)]
+        for pair in [(value(paths), "collection_limit"), (value(long), "string_limit"),
+                     ("\"value\":[\"a\",2]", "reply_type")] {
+            let bad = fixture(src)?
+            defer cleanup(move bad)
+            start(mut bad)?
+            let id = key(bad)
+            resume(mut bad, id, pair.0)?
+            assert bad.current.code == pair.1 && !bad.pending
+            stop(mut bad.worker)?
+        }
+    }
+}
+
+// Keep the meter's decimal width fixed while filling the last path.
+priv fn fill_snapshot(mut h: Fixture, pad: u64) needs { std.sys.Clock, std.sys.Process } fails { Failure } {
+    let paths: Vec<str> = [std.text.repeat("a", 1024) for _ in 0..15]
+    paths.push(std.text.repeat("x", pad))
+    start(mut h)?
+    let ticket = key(h)
+    resume(mut h, ticket, value(paths))?
+}
+
+test "a full snapshot round-trips; oversized or damaged data never dispatches" {
+    provide { std.sys.Host } {
+        let src = "let paths = Tools.list(); Tools.lookup(7)"
+        let probe = fixture(src)?
+        defer cleanup(move probe)
+        fill_snapshot(mut probe, 0)?
+        let pad = 16384 - probe.current.snapshot.len()
+        stop(mut probe.worker)?
+
+        let h = fixture(src)?
+        defer cleanup(move h)
+        fill_snapshot(mut h, pad)?
+        let data = h.current.snapshot.clone()
+        assert data.len() == 16384
+        let ticket = key(h)
+        restart(mut h, ticket)?
+        resume(mut h, ticket, value(14i32))?
+        assert h.current.status == "done" && h.current.value == 14
+        for pair in [("${data}x", "snapshot_limit"), (data[0..data.len() - 1].clone(), "snapshot"),
+                     (data.replace("B1:", "B2:"), "snapshot"), (data.replace("xxx", "xyz"), "snapshot")] {
+            let message = program_request(h, "restore", ",\"snapshot\":${std.json.encode(pair.0)}")
+            let event = request(mut h.worker, message)?
+            assert event.status == "failed" && event.code == pair.1
+        }
+        stop(mut h.worker)?
+
+        let overflow = fixture(src)?
+        defer cleanup(move overflow)
+        fill_snapshot(mut overflow, pad + 1)?
+        assert overflow.current.code == "snapshot_limit" && !overflow.pending
+        stop(mut overflow.worker)?
+    }
+}
+
+test "JSON Lines accepts 65536 bytes but rejects oversize, multiple documents and invalid UTF-8" {
+    provide { std.sys.Host } {
+        let message = r#"{"op":"start","source":"7","allow":[]}"#
+        let full = "$message${std.text.repeat(" ", 65536 - message.len())}"
+        for pair in [(full.clone(), "done"), ("$full ", "message_limit"), ("$message$message", "message"), ("", "message")] {
+            let h = fixture("")?
+            defer cleanup(move h)
+            let payload = std.bytes.Bytes.new()
+            if pair.0.is_empty() { payload.push_byte(255) } else { payload.push_str(pair.0) }
+            payload.push_byte('\n')
+            let line = send(mut h.worker, payload.view_of())?
+            let event = std.json.decode<Event>(line)?
+            if pair.1 == "done" { assert event.status == "done" && event.value == 7 }
+            else { assert event.status == "failed" && event.code == pair.1 }
+            stop(mut h.worker)?
+        }
+    }
+}

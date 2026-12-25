@@ -1,0 +1,166 @@
+namespace cli
+
+priv const MAX_MESSAGE: u64 = 65536
+
+priv fn failed(code: str, at: u64) -> str {
+    "{\"status\":\"failed\",\"code\":${std.json.encode(code)},\"at\":$at}"
+}
+
+priv fn write_value(mut out: std.json.Writer, key: str, value: bloody.Value) fails { std.json.Bad } {
+    match value {
+        .Int(n) => out.field_i64(key, n.to_i64())
+        .Count(n) => out.field_u64(key, n)
+        .None => out.field_null(key)
+        .Text(s) => out.field_str(key, s)
+        .Strings(items) => out.field(key, items)
+        .Json(text) => out.field_raw(key, text)?
+    }
+}
+
+priv fn call_fields(mut out: std.json.Writer, id: u64, name: str, arg: bloody.Value) fails { std.json.Bad } {
+    out.field_u64("id", id)
+    out.field_str("name", name)
+    // The host's signature distinguishes no argument (.None) from explicit JSON null.
+    write_value(mut out, "arg", arg)?
+}
+
+priv fn write_event(mut out: std.json.Writer, event: bloody.Event) fails { std.json.Bad } {
+    match event {
+        .Failed(code) => { out.field_str("status", "failed"); out.field_str("code", code); out.field_u64("at", 0) }
+        .Done(value) => {
+            out.field_str("status", "done")
+            write_value(mut out, "value", value)?
+        }
+        .ToolCall { id, name, arg } => {
+            out.field_str("status", "call")
+            call_fields(mut out, id, name, arg)?
+        }
+        .Waiting(calls) => {
+            out.field_str("status", "waiting")
+            out.key("calls")
+            out.begin_array()
+            for call in calls {
+                out.begin_object()
+                call_fields(mut out, call.id, call.name, call.arg)?
+                out.end_object()
+            }
+            out.end_array()
+        }
+    }
+}
+
+priv fn write_trace(mut out: std.json.Writer, run: bloody.Run, waiting: bool, compact: bool) fails { bloody.Fault } {
+    if waiting {
+        if run.is_async() { out.field("pending", run.pending_ids()) }
+        out.field_str("snapshot", if compact { run.dump_compact()? } else { run.dump()? })
+    }
+    out.field_u64("first", run.first_pc())
+    out.field_u64("pc", run.next_pc())
+    out.field_u64("steps", run.steps())
+    out.field_u64("used", run.used())
+}
+
+priv fn render(mut session: Option<bloody.Run>, move run: bloody.Run, event: bloody.Event, compact: bool) -> str fails { std.json.Bad, bloody.Fault } {
+    if event is .Failed(code) { return failed(code, 0) }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    write_event(mut out, event)?
+    let waiting = event is .ToolCall | .Waiting
+    write_trace(mut out, run, waiting, compact)?
+    out.end_object()
+    if waiting { session = .Some(move run) }
+    out.finish()
+}
+
+priv fn request_limits(doc: std.json.Cursor) -> bloody.Limits fails { std.json.Bad } {
+    match doc.get_field("limits")? {
+        .Some(c) => c.decode<bloody.Limits>()?
+        .None => bloody.Limits {}
+    }
+}
+
+priv fn request(mut session: Option<bloody.Run>, mut repl: Option<bloody.Session>, line: str) -> str fails { std.json.Bad, bloody.Fault } {
+    let input = std.json.Cursor.new(line)
+    input.skip_value()?
+    if !input.at_end() { return failed("message", 0) }
+    let doc = std.json.Cursor.new(line)
+    let op = bounded(doc.field("op")?, 16, "message")?
+    let compact = doc.bool_or("compact", false)?
+    if repl.is_some() || doc.get_field("session")?.is_some() {
+        if session.is_some() { return failed("busy", 0) }
+        return session_request(mut repl, doc, op, compact)?
+    }
+    if op == "cancel" {
+        if session.is_none() { return failed("stale_reply", 0) }
+        session = .None
+        return failed("cancelled", 0)
+    }
+    if op == "resume" {
+        let id = doc.field("id")?.as_u64()?
+        let .Some(run) = session.take() else { return failed("stale_reply", 0) }
+        let kind = try { run.reply_kind(id)? } catch {
+            bloody.Fault { code, at } => {
+                session = .Some(move run)
+                return failed(code, at)
+            }
+        }
+        // A malformed message can be retried. A bad reply type or size ends the run.
+        let answer = try { reply(doc, kind)? } catch {
+            bloody.Fault { code, at } if code != "message" => return failed(code, at)
+            bloody.Fault { .. } | std.json.Bad { .. } => {
+                session = .Some(move run)
+                return failed("message", 0)
+            }
+        }
+        let event = run.resume(id, move answer)?
+        return render(mut session, move run, event, compact)?
+    }
+    if session.is_some() || (op != "start" && op != "restore" && op != "check") { return failed("message", 0) }
+    let tools = signatures(doc)?
+    let src = bounded(doc.field("source")?, bloody.MAX_SOURCE, "source_limit")?
+    let program = bloody.compile(src, tools)?
+    if op == "check" { return "{\"status\":\"checked\"}" }
+    if op == "restore" {
+        let snapshot = bounded(doc.field("snapshot")?, bloody.MAX_SNAPSHOT, "snapshot_limit")?
+        let run = bloody.restore(move program, snapshot)?
+        let pending = if run.is_async() { "\"pending\":${std.json.encode(run.pending_ids())}" }
+                      else { "\"id\":${run.call_id()}" }
+        let ready = "{\"status\":\"ready\",$pending,\"pc\":${run.next_pc()},\"steps\":${run.steps()},\"used\":${run.used()}}"
+        session = .Some(move run)
+        return ready
+    }
+    let limits = request_limits(doc)?
+    let (run, event) = bloody.start(move program, limits)
+    render(mut session, move run, event, compact)?
+}
+
+priv fn handle(mut session: Option<bloody.Run>, mut repl: Option<bloody.Session>, line: std.bytes.Bytes) -> str {
+    try { request(mut session, mut repl, line.to_str()?)? } catch {
+        bloody.Fault { code, at } => failed(code, at)
+        std.json.Bad { .. } | std.Malformed { .. } => failed("message", 0)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let session: Option<bloody.Run> = .None
+    let repl: Option<bloody.Session> = .None
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if byte == '\n' {
+                let result = handle(mut session, mut repl, line)
+                std.sys.Stdio.write_out("$result\n")?
+                line.clear()
+            } else {
+                if line.len() == MAX_MESSAGE {
+                    std.sys.Stdio.write_out("${failed("message_limit", 0)}\n")?
+                    return
+                }
+                line.push_byte(byte)
+            }
+        }
+        chunk.clear()
+    }
+    if !line.is_empty() { std.sys.Stdio.write_out("${failed("message", 0)}\n")? }
+}

@@ -1,0 +1,31 @@
+namespace host
+
+priv fn recover_script(src: str, replace: bool) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure, std.json.Bad } {
+    let h = fixture(src)?
+    defer cleanup(move h)
+    let first = request(mut h.worker, program_request(h, "start", ",\"compact\":true"))?
+    let calls = call_log(first)
+    if first.status != "waiting" || !first.snapshot.starts_with("Z1:") || first.pending != [1,2] { fail Failure { code: "start" } }
+    if replace { replace_worker(mut h.worker, src, r#"[{"name":"lookup","input":"i32","output":"i32"},{"name":"list","input":"none","output":"strings"},{"name":"read","input":"str","output":"str"}]"#, first)? }
+    let wait = request(mut h.worker, r#"{"op":"resume","id":2,"value":18,"compact":true}"#)?
+    if !wait.calls.is_empty() || wait.pending != [1] { fail Failure { code: "partial" } }
+    if replace {
+        stop(mut h.worker)?
+        let ready = request(mut h.worker, program_request(h, "restore", ",\"snapshot\":${std.json.encode(wait.snapshot)}"))?
+        if ready.status != "ready" || ready.pending != [1] || !ready.calls.is_empty() { fail Failure { code: "replay" } }
+    }
+    let done = request(mut h.worker, r#"{"op":"resume","id":1,"error":true}"#)?
+    if done.status != "done" || done.value != 18 { fail Failure { code: "recovery" } }
+    stop(mut h.worker)?
+    calls.push("${done.value}:${done.steps}:${done.used}")
+    move calls
+}
+
+test "failed lookups resume in a named function handler on a fresh worker without replay" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/recover.blood")?
+        let log = recover_script(src, false)?
+        assert log[0] == "1:lookup(7)" && log[1] == "2:lookup(9)"
+        assert recover_script(src, true)? == log
+    }
+}

@@ -1,0 +1,31 @@
+namespace bloody
+
+// Z1:<raw byte count>:<unpadded standard Base64 of one raw DEFLATE stream>.
+// Compress the entire snapshot so restore still verifies its identity and checksum.
+priv fn pack_snapshot(raw: str) -> str fails { Fault } {
+    if raw.len() > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+    let compressed = std.compress.deflate.deflate_level(raw, 1)
+    let envelope = "Z1:${raw.len()}:"
+    let size = envelope.len() + std.enc.base64_encoded_len(compressed.len(), .StandardNoPad)
+    // Every envelope byte is JSON-safe. Only the two surrounding quotes cost extra.
+    if size >= raw.len() || size + 2 >= std.json.str_encoded_len(raw) { return raw.clone() }
+    "$envelope${std.enc.base64_str(compressed, .StandardNoPad)}"
+}
+
+priv fn unpack_snapshot(data: str) -> str fails { Fault } {
+    if data.len() > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+    if !data.starts_with("Z1:") { return data.clone() }
+    let parts = std.text.split_once(data[3..], ":") ?? fail Fault { code: "snapshot" }
+    let n = std.num.parse_u64(parts.before) ?? fail Fault { code: "snapshot" }
+    if n == 0 || parts.before != "$n" { fail Fault { code: "snapshot" } }
+    if n > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+    let compressed = std.enc.base64_decode_vec(parts.after, .StandardNoPad) ?? fail Fault { code: "snapshot" }
+    // Bound inflation itself, not only the resulting string. Never accept a stream prefix.
+    let options = std.compress.deflate.Options { max_out: n, size_hint: n }
+    let decoded = try { std.compress.deflate.inflate_consumed(compressed, options, MAX_SNAPSHOT)? } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail Fault { code: "snapshot_limit" }
+        _ => fail Fault { code: "snapshot" }
+    }
+    if decoded.consumed != compressed.len() || decoded.bytes.len() != n { fail Fault { code: "snapshot" } }
+    std.bytes.to_str(decoded.bytes) ?? fail Fault { code: "snapshot" }
+}

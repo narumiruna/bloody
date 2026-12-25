@@ -1,0 +1,11 @@
+.blood/
+/host
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/cli
+/apps/cli/cli

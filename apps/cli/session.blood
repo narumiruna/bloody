@@ -1,0 +1,74 @@
+namespace cli
+
+priv fn session_event(s: bloody.Session, event: bloody.Event, compact: bool) -> str fails { std.json.Bad, bloody.Fault } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("session", s.id())
+    out.field_u64("turn", s.turn())
+    write_event(mut out, event)?
+    if event is .Waiting { write_trace(mut out, s.waiting(s.turn())?, true, compact)? }
+    out.end_object()
+    out.finish()
+}
+
+priv fn session_request(mut repl: Option<bloody.Session>, doc: std.json.Cursor, op: str, compact: bool) -> str fails { std.json.Bad, bloody.Fault } {
+    let id = doc.field("session")?.as_u64()?
+    if op == "open" || op == "load" || op == "resume_turn" {
+        if repl.is_some() { return failed("busy", 0) }
+        let tools = signatures(doc)?
+        let s = if op == "open" { bloody.open_session(id, tools)? } else {
+            let turn = doc.field("turn")?.as_u64()?
+            let state = bounded(doc.field("state")?, bloody.MAX_SNAPSHOT, "session_limit")?
+            if op == "resume_turn" {
+                if turn == 0 { return failed("stale_reply", 0) }
+                let s = bloody.load_session(id, turn - 1, tools, state)?
+                let source = bounded(doc.field("source")?, bloody.MAX_SOURCE, "source_limit")?
+                let snapshot = bounded(doc.field("snapshot")?, bloody.MAX_SNAPSHOT, "snapshot_limit")?
+                s.restore_turn(turn, source, snapshot)?
+                let run = s.waiting(turn)?
+                let pending = std.json.encode(run.pending_ids())
+                let response = "{\"status\":\"ready\",\"session\":$id,\"turn\":$turn,\"pending\":$pending,\"pc\":${run.next_pc()},\"used\":${run.used()},\"steps\":${run.steps()}}"
+                repl = .Some(move s)
+                return response
+            }
+            bloody.load_session(id, turn, tools, state)?
+        }
+        let turn = s.turn()
+        repl = .Some(move s)
+        return "{\"status\":\"idle\",\"session\":$id,\"turn\":$turn}"
+    }
+    let .Some(s) = repl.take() else { return failed("stale_reply", 0) }
+    let keep = true
+    defer { if keep { repl = .Some(move s) } }
+    if id != s.id() { return failed("stale_reply", 0) }
+    if doc.get_field("tools")?.is_some() || doc.get_field("allow")?.is_some() { return failed("signature", 0) }
+    let current = s.turn()
+    if op == "save" {
+        let state = std.json.encode(s.save()?)
+        return "{\"status\":\"saved\",\"session\":$id,\"turn\":$current,\"state\":$state}"
+    }
+    if op == "reset" {
+        s.reset()?
+        return "{\"status\":\"idle\",\"session\":$id,\"turn\":$current}"
+    }
+    if op == "close" {
+        s.close()?
+        keep = false
+        return "{\"status\":\"closed\",\"session\":$id,\"turn\":$current}"
+    }
+    let turn = doc.field("turn")?.as_u64()?
+    if op == "cancel" { s.cancel(turn)?; return failed("cancelled", 0) }
+    let event = if op == "eval" {
+        let src = bounded(doc.field("source")?, bloody.MAX_SOURCE, "source_limit")?
+        s.eval(turn, src, request_limits(doc)?)?
+    } else if op == "resume" {
+        let call = doc.field("id")?.as_u64()?
+        let kind = s.waiting(turn)?.reply_kind(call)?
+        let answer = try { reply(doc, kind)? } catch {
+            bloody.Fault { code, at } if code != "message" => { s.cancel(turn)?; return failed(code, at) }
+            _ => ?
+        }
+        s.resume(turn, call, move answer)?
+    } else { return failed("message", 0) }
+    session_event(s, event, compact)?
+}

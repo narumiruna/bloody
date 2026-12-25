@@ -1,0 +1,95 @@
+namespace bloody
+
+test "filter preserves order and find stops at the first match with live captures" {
+    let src = r#"let xs = [4, 1, 3, 1]
+let visited = 0
+let hits = xs.filter((x, i, all) => {
+    visited = visited + 1
+    return i + 1 == visited && x < all[0]
+})
+let searched = 0
+let first = xs.find((x, i, all) => {
+    searched = searched + 1
+    return i > 0 && x < all[0]
+})
+[xs, hits, first, visited, searched]"#
+    assert result_of(src)? == Event.Done(.Json("[[4,1,3,1],[1,3,1],1,4,2]"))
+    assert result_of("[].filter(() => { throw 1 })")? == Event.Done(.Json("[]"))
+    assert result_of("[].find(() => { throw 1 })")? == Event.Done(.None)
+    assert result_of("[1,2].find(x => x > 2)")? == Event.Done(.None)
+}
+
+test "reduce folds left with the original indices and distinguishes an omitted seed" {
+    assert result_of("[1,2,3].reduce((a, x) => [a, x])")? == Event.Done(.Json("[[1,2],3]"))
+    assert result_of("[2,3,4].reduce((a, x, i, xs) => a + x + i + xs[0])")? == Event.Done(.Int(16))
+    assert result_of("[2,3,4].reduce((a, x, i, xs) => a + x + i + xs.length, 1)")? == Event.Done(.Int(22))
+    assert result_of("[7].reduce(() => { throw 1 })")? == Event.Done(.Int(7))
+    assert result_of("[].reduce(() => { throw 1 }, 9)")? == Event.Done(.Int(9))
+    assert result_of("[].reduce(() => { throw 1 }, undefined)")? == Event.Done(.None)
+}
+
+test "array callback contract errors are catchable TypeErrors" {
+    for expr in ["[].reduce((a, x) => a + x)", "[].filter(1)", "[].find(async x => true)", "[1].reduce(0)",
+        "[1].filter(x => x)", "[1].find(x => null)", "[1].filter(x => Promise.resolve(true))",
+        "[1].find(x => Promise.resolve(false))", "[1,2].reduce((a, x) => Promise.resolve(x))"] {
+        assert result_of("Promise.try(() => $expr).catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+    }
+}
+
+test "predicates and reducers reject async closures before running them and preserve thrown values" {
+    for call in ["filter(f)", "find(f)", "reduce(f, 0)"] {
+        let run = "Promise.try(() => [1].$call)"
+        let src = "let n = 0; let f = async () => { n = 1; return true }; $run.catch(e => [e.name,n])"
+        assert result_of(src)? == Event.Done(.Json(r#"["TypeError",0]"#))
+        assert result_of("let f = () => { throw 7 }; $run.catch(e => e + 1)")? == Event.Done(.Int(8))
+    }
+}
+
+test "synchronous callbacks cannot dispatch or schedule tools, but recovery can" {
+    for expr in ["[1].filter(x => Tools.lookup(x))", "[1].find(x => [x].map(y => Tools.lookup(y)))",
+        "[1].filter(x => Promise.resolve(x).then(y => Tools.lookup(y)))", "[1].reduce((a, x) => Tools.lookup(x), 0)"] {
+        let src = "Promise.try(() => $expr).catch(e => Tools.lookup(9))"
+        let (run, event) = start(compile(src, lookup_tools())?, Limits { calls: 1 })
+        assert event == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(9) }])
+        assert run.resume(1, .Ok(.Int(18)))? == Event.Done(.Int(18))
+    }
+}
+
+test "async map still produces promises for Promise.all before a synchronous reduction" {
+    let src = "let xs = await Promise.all([1,2,3].map(async (x, i, all) => x + i + all.length)); xs.reduce((a, x) => a + x, 0)"
+    assert result_of(src)? == Event.Done(.Int(18))
+}
+
+test "restoring before array operations preserves callback bindings and does not replay the tool" {
+    let src = r#"let size = 1
+let longer = path => path.length > size
+let paths = await Tools.list()
+size = 2
+let hits = paths.filter(longer)
+[hits, hits.find(x => x.length == 4), hits.reduce((n, x) => n + x.length, 0)]"#
+    let (run, event) = start(compile(src, files())?)
+    assert event == Event.Waiting([Call { id: 1, name: "list", arg: .None }])
+    let restored = restore(compile(src, files())?, run.dump()?)?
+    let paths: Vec<str> = ["ab", "cat", "bear"]
+    let expected = run.resume(1, .Ok(.Strings(paths.clone())))?
+    assert expected == Event.Done(.Json(r#"[["cat","bear"],"bear",7]"#))
+    assert restored.resume(1, .Ok(.Strings(move paths)))? == expected
+    assert restored.call_id() == 1 && restored.steps() == run.steps() && restored.used() == run.used()
+}
+
+test "array traversal, callback frames and retained entries consume bounded budgets" {
+    let src = "[1,2,3].filter(x => true)"
+    let (full, result) = start(compile(src, [])?)
+    let (empty, _) = start(compile("[1,2,3].filter(x => false)", [])?)
+    let (first, _) = start(compile("[1,2,3].find(x => true)", [])?)
+    assert result == Event.Done(.Json("[1,2,3]"))
+    assert full.used() == empty.used() + 24 && full.steps() == empty.steps()
+    assert first.steps() < empty.steps() && first.used() < empty.used()
+    assert result_of(src, Limits { steps: full.steps(), bytes: full.used(), output: 7 })? == result
+    assert result_of(src, Limits { steps: full.steps() - 1 })? == Event.Failed("step_limit")
+    assert result_of(src, Limits { bytes: full.used() - 1 })? == Event.Failed("memory_limit")
+    assert result_of(src, Limits { output: 6 })? == Event.Failed("output_limit")
+    let items = std.text.repeat("1,", MAX_ITEMS)
+    assert result_of("[$items].filter(x => true).length")? == Event.Done(.Int(MAX_ITEMS.to_i32()))
+    assert (try compile("[${items}1].filter(x => true)", [])).is_err()
+}

@@ -1,0 +1,5 @@
+let page = await Tools.search({query: "TODO", limit: 3})
+let hits = page.items.filter(row => row.open && row.score >= 2)
+let first = hits.find(row => row.id == 7)
+let total = hits.reduce((n, row) => n + row.score, 0)
+{first: first, total: total, count: hits.length}

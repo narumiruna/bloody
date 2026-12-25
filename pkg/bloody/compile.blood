@@ -1,0 +1,786 @@
+namespace bloody
+
+// Dynamic values (for example a callback parameter) are checked when consumed.
+@derive(Copy, Eq)
+priv enum Hint { Plain { kind: Kind }, Future { kind: Kind }, FutureObject, Dynamic, Object }
+
+priv fn Hint.accepts(h: Hint, kind: Kind) -> bool {
+    if h == .Dynamic || h == .Plain(kind) { return true }
+    if h is .Plain(k) {
+        if k == .Json || kind == .Json { return true }
+        if kind == .Number && numeric(k) { return true }
+        if kind == .Array && k == .Strings { return true }
+        if kind == .Strings && k == .Array { return true }
+    }
+    false
+}
+
+priv struct Local { name: str, hint: Hint, slot: u64 }
+priv struct Parser {
+    src: str
+    at: u64 = 0
+    locals: Vec<Local> = []
+    program: Program
+    depth: u64 = 0
+    scope: u64 = 0
+    can_await: bool = true
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    if p.at < p.src.len() { p.src.byte(p.at) } else { 0 }
+}
+
+priv fn Parser.space(mut p: Parser) {
+    while p.peek() == ' ' || p.peek() == '\n' || p.peek() == '\r' || p.peek() == '\t' { p.at = p.at + 1 }
+}
+
+priv fn Parser.eat(mut p: Parser, token: str) -> bool {
+    let start = p.at
+    p.space()
+    if !p.src[p.at..].starts_with(token) { p.at = start; return false }
+    p.at = p.at + token.len()
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, token: str) fails { Fault } {
+    if !p.eat(token) { fail Fault { code: "syntax", at: p.at } }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { Fault } {
+    p.space()
+    let start = p.at
+    if !letter(p.peek()) { fail Fault { code: "syntax", at: start } }
+    while letter(p.peek()) || digit(p.peek()) { p.at = p.at + 1 }
+    p.src[start..p.at].clone()
+}
+
+priv fn Parser.literal(mut p: Parser) -> str fails { Fault } {
+    p.expect("\"")?
+    let start = p.at
+    while p.at < p.src.len() && p.peek() != '"' {
+        if p.peek() < 32 || p.peek() == '\\' || p.peek() == '$' { fail Fault { code: "string", at: p.at } }
+        p.at = p.at + 1
+    }
+    let text = p.src[start..p.at].clone()
+    p.expect("\"")?
+    text
+}
+
+priv fn Parser.quoted(mut p: Parser) -> str fails { Fault } {
+    p.space()
+    let at = p.at
+    p.expect("\"")?
+    while p.at < p.src.len() {
+        let c = p.peek()
+        p.at = p.at + 1
+        if c == '\\' && p.at < p.src.len() { p.at = p.at + 1; continue }
+        if c == '"' {
+            let s = std.json.decode<str>(p.src[at..p.at]) ?? fail Fault { code: "string", at }
+            if s.len() > MAX_STRING { fail Fault { code: "string_limit", at } }
+            return s
+        }
+    }
+    fail Fault { code: "string", at }
+}
+
+priv fn Parser.lookup(p: Parser, name: str, at: u64) -> Local fails { Fault } {
+    let i = p.locals.len()
+    while i > 0 {
+        i = i - 1
+        if p.locals[i].name == name { return p.locals[i].clone() }
+    }
+    fail Fault { code: "unknown_name", at }
+}
+
+priv fn Parser.declare(mut p: Parser, name: str, hint: Hint) -> u64 fails { Fault } {
+    if name == "Tools" || name == "let" || name == "if" || name == "for" || name == "in" {
+        fail Fault { code: "reserved", at: p.at }
+    }
+    if p.program.promises && (name == "Promise" || name == "await" || name == "new" || name == "async" ||
+        name == "try" || name == "catch" || name == "fn" || name == "true" || name == "false" || name == "return" || name == "throw" || name == "undefined" || name == "null") {
+        fail Fault { code: "reserved", at: p.at }
+    }
+    for i in p.scope..p.locals.len() {
+        if p.locals[i].name == name { fail Fault { code: "duplicate", at: p.at } }
+    }
+    let slot = p.program.slots
+    p.program.slots = slot + 1
+    p.locals.push(Local { name: name.clone(), hint, slot })
+    slot
+}
+
+priv fn Parser.call(mut p: Parser) -> Hint fails { Fault } {
+    p.expect(".")?
+    let start = p.at
+    let name = p.name()?
+    for i in 0..p.program.tools.len() {
+        if p.program.tools[i].name != name { continue }
+        let input = p.program.tools[i].input
+        p.expect("(")?
+        if input != .None {
+            if p.eat(")") || !p.expr(input)?.accepts(input) { fail Fault { code: "argument_type", at: start } }
+        }
+        p.expect(")")?
+        p.program.code.push(.Call(i))
+        let result = p.program.tools[i].output
+        return if p.program.promises { .Future(result) } else { .Plain(result) }
+    }
+    fail Fault { code: "unknown_tool", at: start }
+}
+
+priv fn Parser.atom(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    p.space()
+    let start = p.at
+    if p.peek() == '"' {
+        let text = p.literal()?
+        p.program.code.push(.Push(.Text(move text)))
+        return .Plain(.Str)
+    }
+    if digit(p.peek()) {
+        while digit(p.peek()) { p.at = p.at + 1 }
+        let digits = p.src[start..p.at]
+        if expected == .U64 {
+            let n = std.num.parse_u64(digits) ?? fail Fault { code: "integer", at: start }
+            p.program.code.push(.Push(.Count(n)))
+            return .Plain(.U64)
+        }
+        let n = std.num.parse_i32(digits) ?? fail Fault { code: "integer", at: start }
+        p.program.code.push(.Push(.Int(n)))
+        return .Plain(.I32)
+    }
+    let name = p.name()?
+    if name == "Tools" { return p.call()? }
+    let local = p.lookup(name, start)?
+    p.program.code.push(.Load(local.slot))
+    local.hint
+}
+
+priv fn numeric(kind: Kind) -> bool { kind == .I32 || kind == .U64 }
+
+priv fn Parser.operand(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    if !p.program.promises { return p.atom(expected)? }
+    p.promise_operand(expected)?
+}
+
+priv fn Parser.expr(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    if !p.program.promises { return p.sum(expected)? }
+    p.logical(expected, false)?
+}
+
+priv fn Parser.logical(mut p: Parser, expected: Kind, conjunction: bool) -> Hint fails { Fault } {
+    let hint = if conjunction { p.comparison(expected, false)? } else { p.logical(expected, true)? }
+    while p.eat(if conjunction { "&&" } else { "||" }) {
+        let jump = p.program.code.len()
+        p.program.code.push(.Jump(0))
+        let _ = if conjunction { p.comparison(.None, false)? } else { p.logical(.None, true)? }
+        p.emit(.Boolean)
+        let end = p.program.code.len()
+        p.program.code[jump] = .Async(.Short { on: !conjunction, end })
+        hint = .Plain(.Bool)
+    }
+    hint
+}
+
+priv fn Parser.comparison(mut p: Parser, expected: Kind, ordered: bool) -> Hint fails { Fault } {
+    let hint = if ordered { p.sum(expected)? } else { p.comparison(expected, true)? }
+    loop {
+        let kind: Comparison = if ordered {
+            if p.eat("<=") { .Le } else if p.eat(">=") { .Ge }
+            else if p.eat("<") { .Lt } else if p.eat(">") { .Gt } else { break }
+        } else if p.eat("==") { .Eq } else if p.eat("!=") { .Ne } else { break }
+        let _ = if ordered { p.sum(.None)? } else { p.comparison(.None, true)? }
+        p.emit(.Compare(kind))
+        hint = .Plain(.Bool)
+    }
+    hint
+}
+
+priv fn Parser.sum(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    let hint = p.operand(expected)?
+    while p.eat("+") {
+        let kind = match hint {
+            .Plain(k) => k
+            .Dynamic => if expected == .U64 { Kind.U64 } else { Kind.I32 }
+            _ => fail Fault { code: "type", at: p.at }
+        }
+        if !numeric(kind) || !p.operand(kind)?.accepts(kind) { fail Fault { code: "type", at: p.at } }
+        p.program.code.push(.Add)
+        hint = .Plain(kind)
+    }
+    hint
+}
+
+priv fn Parser.binding(mut p: Parser) fails { Fault } {
+    if p.program.promises && p.eat("{") { p.resolvers()?; return }
+    let name = p.name()?
+    let expected: Kind = .None
+    if p.eat(":") {
+        let ty = p.name()?
+        if ty == "u64" { expected = .U64 }
+        else if ty == "i32" { expected = .I32 }
+        else { fail Fault { code: "type", at: p.at } }
+    }
+    p.expect("=")?
+    // Reserve the binding before compiling a callback that might refer to
+    // its own result, e.g. let p = ready.then(() => p).
+    let local = p.locals.len()
+    if p.program.promises {
+        let slot = p.declare(name, .Dynamic)?
+        p.emit(.Reserve(slot))
+    }
+    let hint = p.expr(expected)?
+    if expected != .None && !hint.accepts(expected) { fail Fault { code: "type", at: p.at } }
+    if p.program.promises {
+        p.locals[local].hint = if expected == .None { hint } else { .Plain(expected) }
+        p.emit(.Bind { slot: p.locals[local].slot, expected })
+    } else {
+        let slot = p.declare(name, hint)?
+        p.program.code.push(.Store(slot))
+    }
+}
+
+priv fn Parser.loop_body(mut p: Parser) fails { Fault } {
+    let name = p.name()?
+    if p.name()? != "in" { fail Fault { code: "syntax", at: p.at } }
+    let source = p.name()?
+    let list = p.lookup(source, p.at)?
+    if !list.hint.accepts(.Strings) && !(p.program.promises && list.hint == .Object) {
+        fail Fault { code: "type", at: p.at }
+    }
+    let item = p.declare(name, if list.hint == .Plain(.Strings) { .Plain(.Str) } else { .Dynamic })?
+    let index = p.program.slots
+    p.program.slots = index + 1
+    if p.program.promises { p.emit(.Reserve(index)) }
+    p.program.code.push(.Push(.Count(0)))
+    if p.program.promises { p.emit(.Bind { slot: index, expected: .U64 }) }
+    else { p.program.code.push(.Store(index)) }
+    let head = p.program.code.len()
+    p.program.code.push(.Jump(0))
+    p.block(true)?
+    p.program.code.push(.Jump(head))
+    let end = p.program.code.len()
+    p.program.code[head] = .Next { list: list.slot, index, item, end }
+}
+
+priv fn Parser.condition(mut p: Parser) fails { Fault } {
+    if !p.expr(.Str)?.accepts(.Str) { fail Fault { code: "type", at: p.at } }
+    p.expect(".")?
+    p.expect("contains")?
+    p.expect("(")?
+    let needle = p.literal()?
+    p.expect(")")?
+    let branch = p.program.code.len()
+    p.program.code.push(.Jump(0))
+    p.block(true)?
+    let end = p.program.code.len()
+    p.program.code[branch] = .Test { needle, end }
+}
+
+priv fn Parser.block(mut p: Parser, nested: bool) fails { Fault } {
+    if nested { p.expect("{")? }
+    if p.program.promises { p.body(nested, false)?; return }
+    p.space()
+    while letter(p.peek()) {
+        let start = p.at
+        let word = p.name()?
+        let scope = p.locals.len()
+        if word == "let" { p.binding()? }
+        else if word == "for" { p.loop_body()?; p.locals.truncate(scope) }
+        else if word == "if" { p.condition()?; p.locals.truncate(scope) }
+        else if p.eat("=") {
+            let local = p.lookup(word, start)?
+            let .Plain(kind) = local.hint else { fail Fault { code: "type", at: start } }
+            if !numeric(kind) || !p.expr(kind)?.accepts(kind) {
+                fail Fault { code: "type", at: start }
+            }
+            p.program.code.push(.Store(local.slot))
+        } else { p.at = start; break }
+        let end = p.at
+        p.space()
+        if !p.eat(";") && p.peek() != '}' && !p.src[end..p.at].contains("\n") {
+            fail Fault { code: "separator", at: end }
+        }
+        p.space()
+    }
+    if nested { p.expect("}")? }
+}
+
+// Only retry a failed synchronous parse if the script uses extended syntax.
+// This keeps old identifiers, tool names and B1 programs unambiguous.
+priv fn extended_syntax(src: str) -> bool {
+    let i = 0u64
+    let quoted = false
+    while i < src.len() {
+        let c = src.byte(i)
+        i = i + 1
+        if quoted && c == '\\' { return true }
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == '[' || c == '!' || c == '>' || c == '<' || c == '&' || c == '|' || c == '-' { return true }
+        if c == '=' && i < src.len() && (src.byte(i) == '>' || src.byte(i) == '=') { return true }
+        if c == '{' && src[i..].trim().starts_with("}") { return true }
+        if c == ':' && !src[i..].trim().starts_with("i32") && !src[i..].trim().starts_with("u64") { return true }
+        if digit(c) && i < src.len() && (src.byte(i) == '.' || src.byte(i) == 'e' || src.byte(i) == 'E') { return true }
+        if !letter(c) { continue }
+        let start = i - 1
+        while i < src.len() && (letter(src.byte(i)) || digit(src.byte(i))) { i = i + 1 }
+        let word = src[start..i]
+        if word == "throw" || word == "return" || word == "fn" || word == "try" || word == "await" || word == "Promise" || word == "else" || word == "true" || word == "false" || word == "null" || word == "undefined" { return true }
+        if (word == "then" || word == "catch" || word == "finally" || word == "trim" || word == "replace" || word == "split" || word == "join" || word == "length") && src[0..start].trim().ends_with(".") { return true }
+    }
+    // A standalone positive JSON integer can exceed the synchronous i32 range.
+    let token = src.trim()
+    if token.is_empty() || !digit(token.byte(0)) { return false }
+    let _ = std.num.parse_u64(token) ?? return false
+    true
+}
+
+priv fn Parser.emit(mut p: Parser, move command: Command) { p.program.code.push(.Async(move command)) }
+
+priv fn Parser.word(mut p: Parser, token: str) -> bool {
+    let at = p.at
+    if !p.eat(token) { return false }
+    if !letter(p.peek()) && !digit(p.peek()) { return true }
+    p.at = at
+    false
+}
+
+priv fn Parser.enter(mut p: Parser) fails { Fault } {
+    if p.depth > MAX_DEPTH { fail Fault { code: "depth_limit", at: p.at } }
+    p.depth = p.depth + 1
+}
+
+priv fn Parser.arguments(mut p: Parser, end: str) -> u64 fails { Fault } {
+    let n = 0u64
+    while !p.eat(end) {
+        if n == MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+        let _ = p.expr(.None)?
+        n = n + 1
+        if !p.eat(",") { p.expect(end)?; break }
+    }
+    n
+}
+
+priv fn Parser.invoke(mut p: Parser, method: Method, min: u64, max: u64) fails { Fault } {
+    p.expect("(")?
+    let count = p.arguments(")")?
+    if count < min || count > max { fail Fault { code: "arity", at: p.at } }
+    p.emit(.Invoke { method, count })
+}
+
+priv fn Parser.resolvers(mut p: Parser) fails { Fault } {
+    let names: Vec<str> = []
+    loop {
+        let name = p.name()?
+        if name != "promise" && name != "resolve" && name != "reject" { fail Fault { code: "syntax", at: p.at } }
+        names.push(move name)
+        if p.eat("}") { break }
+        p.expect(",")?
+    }
+    p.expect("=")?
+    let _ = p.expr(.None)?
+    for name in names {
+        let slot = p.declare(name, if name == "promise" { .Future(.None) } else { .Object })?
+        p.emit(.Reserve(slot))
+        p.emit(.Dup)
+        p.emit(.Field(name.clone()))
+        p.emit(.Bind { slot, expected: .None })
+    }
+    p.emit(.Drop)
+}
+
+priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
+    p.expect(".")?
+    let at = p.at
+    let name = p.name()?
+    if name == "withResolvers" { p.invoke(.WithResolvers, 0, 0)?; return .Object }
+    if name == "resolve" {
+        p.expect("(")?
+        if p.eat(")") { p.emit(.Invoke { method: .Resolve, count: 0 }); return .FutureObject }
+        let hint = p.expr(.None)?
+        let _ = p.eat(",")
+        p.expect(")")?
+        p.emit(.Invoke { method: .Resolve, count: 1 })
+        return match hint {
+            .Plain(k) | .Future(k) => .Future(k)
+            .Object | .FutureObject => .FutureObject
+            .Dynamic => .Future(.None)
+        }
+    }
+    else if name == "reject" { p.invoke(.Reject, 0, 1)? }
+    else if name == "try" { p.invoke(.Try, 1, MAX_ITEMS)? }
+    else {
+        let kind: Join = if name == "all" { .All } else if name == "allSettled" { .Settled }
+            else if name == "any" { .Any } else if name == "race" { .Race }
+            else { fail Fault { code: "unknown_method", at } }
+        p.invoke(.Combine(kind), 1, 1)?
+        if kind == .All || kind == .Settled { return .Future(.Array) }
+    }
+    .Future(.None)
+}
+
+priv fn Parser.member(mut p: Parser) -> Hint fails { Fault } {
+    let at = p.at
+    let name = p.name()?
+    let after = p.at
+    if !p.eat("(") { p.emit(.Field(move name)); return .Dynamic }
+    p.at = after
+    if name == "then" { p.invoke(.Then, 0, 2)? }
+    else if name == "catch" { p.invoke(.Catch, 0, 1)? }
+    else if name == "finally" { p.invoke(.Finally, 0, 1)? }
+    else if name == "map" { p.invoke(.Map, 1, 1)?; return .Plain(.Array) }
+    else if name == "trim" { p.invoke(.Trim, 0, 0)?; return .Plain(.Str) }
+    else if name == "split" { p.invoke(.Split, 1, 1)?; return .Plain(.Strings) }
+    else if name == "replace" { p.invoke(.Replace, 2, 2)?; return .Plain(.Str) }
+    else if name == "join" { p.invoke(.JoinText, 1, 1)?; return .Plain(.Str) }
+    else if name == "filter" { p.invoke(.Filter, 1, 1)?; return .Plain(.Array) }
+    else if name == "find" { p.invoke(.Find, 1, 1)?; return .Dynamic }
+    else if name == "reduce" { p.invoke(.Reduce, 1, 2)?; return .Dynamic }
+    else if name == "contains" { p.invoke(.Contains, 1, 1)?; return .Plain(.I32) }
+    else if name == "resolve" || name == "reject" {
+        p.emit(.Field(move name))
+        p.invoke(.Apply, 0, 1)?
+        return .Dynamic
+    } else { fail Fault { code: "unknown_method", at } }
+    .Future(.None)
+}
+
+// This lookahead changes only the cursor. On a miss '(' starts a grouped expression.
+priv fn Parser.parameters(mut p: Parser, named: bool = false) -> Vec<str> fails { Fault } {
+    let names: Vec<str> = []
+    if p.eat("(") {
+        while !p.eat(")") {
+            if names.len() == MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+            names.push(p.name()?)
+            if !p.eat(",") { p.expect(")")?; break }
+        }
+    } else if !named { names.push(p.name()?) }
+    else { fail Fault { code: "syntax", at: p.at } }
+    if !named { p.expect("=>")? }
+    names
+}
+
+priv fn Parser.callback(mut p: Parser, names: Vec<str>, asynchronous: bool) fails { Fault } {
+    let scope = p.scope
+    let can_await = p.can_await
+    p.scope = p.locals.len()
+    p.can_await = asynchronous
+    let base = p.program.slots
+    for name in names { let _ = p.declare(name, .Dynamic)? }
+    let head = p.program.code.len()
+    p.program.code.push(.Jump(0))
+    if p.eat("{") { p.body(true, true)? }
+    else { let _ = p.expr(.None)?; p.emit(.Return(false)) }
+    let end = p.program.code.len()
+    p.program.code[head] = .Async(.Closure { base, count: names.len(), end, asynchronous })
+    p.locals.truncate(p.scope)
+    p.can_await = can_await
+    p.scope = scope
+}
+
+priv fn Parser.record(mut p: Parser) fails { Fault } {
+    let keys: Vec<str> = []
+    while !p.eat("}") {
+        if keys.len() >= MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+        p.space()
+        let key = if p.peek() == '"' { p.quoted()? } else { p.name()? }
+        if keys.contains(key) { fail Fault { code: "duplicate", at: p.at } }
+        let _ = string_cost(key)?
+        keys.push(move key)
+        p.expect(":")?
+        let _ = p.expr(.None)?
+        if !p.eat(",") { p.expect("}")?; break }
+    }
+    p.emit(.Record(move keys))
+}
+
+priv fn Parser.number(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    let at = p.at
+    let _ = p.eat("-")
+    while digit(p.peek()) { p.at = p.at + 1 }
+    if p.peek() == '.' && p.at + 1 < p.src.len() && digit(p.src.byte(p.at + 1)) {
+        p.at = p.at + 1
+        while digit(p.peek()) { p.at = p.at + 1 }
+    }
+    if p.peek() == 'E' || p.peek() == 'e' {
+        p.at = p.at + 1
+        if p.peek() == '-' || p.peek() == '+' { p.at = p.at + 1 }
+        while digit(p.peek()) { p.at = p.at + 1 }
+    }
+    let raw = p.src[at..p.at].clone()
+    let value = if expected == .U64 {
+        let n = std.num.parse_u64(raw) ?? fail Fault { code: "integer", at }
+        Item.Scalar(.Count(n))
+    } else { number_item(raw) ?? fail Fault { code: "integer", at } }
+    let kind = data_kind(value)
+    p.emit(.Data(move value))
+    .Plain(kind)
+}
+
+priv fn Parser.primary(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    p.space()
+    if p.word("Promise") { return p.static_method()? }
+    if p.word("new") { p.expect("Promise")?; p.invoke(.New, 1, 1)?; return .Future(.None) }
+    if p.word("undefined") { p.program.code.push(.Push(.None)); return .Object }
+    if p.word("null") { p.emit(.Data(.Null)); return .Plain(.Null) }
+    if p.word("true") { p.emit(.Data(.Bool(true))); return .Plain(.Bool) }
+    if p.word("false") { p.emit(.Data(.Bool(false))); return .Plain(.Bool) }
+    if p.eat("{") { p.record()?; return .Plain(.Object) }
+    if p.peek() == '"' {
+        let s = p.quoted()?
+        p.program.code.push(.Push(.Text(move s)))
+        return .Plain(.Str)
+    }
+    if digit(p.peek()) || p.peek() == '-' { return p.number(expected)? }
+    if p.eat("[") {
+        let count = p.arguments("]")?
+        p.emit(.Array(count))
+        return .Plain(.Array)
+    }
+    if p.peek() == '(' || letter(p.peek()) {
+        let start = p.at
+        let asynchronous = p.word("async")
+        if (try p.parameters()) is .Ok(names) {
+            p.callback(names, asynchronous)?
+            return .Object
+        }
+        p.at = start
+        if p.eat("(") {
+            let hint = p.expr(expected)?
+            p.expect(")")?
+            return hint
+        }
+    }
+    p.atom(expected)?
+}
+
+priv fn Parser.promise_operand(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
+    p.enter()?
+    if p.eat("!") {
+        let _ = p.promise_operand(.None)?
+        p.emit(.Not)
+        p.depth = p.depth - 1
+        return .Plain(.Bool)
+    }
+    if p.word("await") {
+        if !p.can_await { fail Fault { code: "await", at: p.at } }
+        let hint = p.promise_operand(expected)?
+        p.emit(.Await)
+        p.depth = p.depth - 1
+        if hint is .Future(k) { return if k == .None { .Dynamic } else { .Plain(k) } }
+        if hint is .FutureObject { return .Object }
+        return hint
+    }
+    let hint = p.primary(expected)?
+    loop {
+        // A new line can start a list literal or a grouped expression.
+        let before = p.at
+        p.space()
+        let separated = p.src[before..p.at].contains("\n") && (p.peek() == '[' || p.peek() == '(')
+        p.at = before
+        if separated { break }
+        if p.eat("[") {
+            let _ = p.expr(.I32)?
+            p.expect("]")?
+            p.emit(.Index)
+            hint = .Dynamic
+        } else if p.eat(".") { hint = p.member()? }
+        else if p.eat("(") {
+            let n = p.arguments(")")?
+            p.emit(.Invoke { method: .Apply, count: n })
+            hint = .Dynamic
+        } else { break }
+    }
+    p.depth = p.depth - 1
+    hint
+}
+
+// Try blocks start at statement boundaries, so their saved operand height is
+// always zero. The saved frame PC identifies the handler even after restore.
+priv fn Parser.protected_block(mut p: Parser) fails { Fault } {
+    let scope = p.locals.len()
+    let first = p.program.code.len()
+    p.block(true)?
+    p.locals.truncate(scope)
+    let skip = p.program.code.len()
+    p.program.code.push(.Jump(0))
+    let handler = skip + 1
+    if p.program.catches.len() < skip {
+        p.program.catches.reserve(skip - p.program.catches.len())
+        while p.program.catches.len() < skip { p.program.catches.push(0) }
+    }
+    let pc = first
+    while pc < skip {
+        if p.program.code[pc] is .Async(.Closure { end, .. }) { pc = end; continue }
+        if p.program.catches[pc] == 0 { p.program.catches[pc] = handler }
+        pc = pc + 1
+    }
+    if !p.word("catch") { fail Fault { code: "syntax", at: p.at } }
+    p.expect("(")?
+    let name = p.name()?
+    p.expect(")")?
+    let outer = p.scope
+    p.scope = scope
+    let slot = p.declare(name, .Dynamic)?
+    p.emit(.Reserve(slot))
+    p.emit(.Bind { slot, expected: .None })
+    p.block(true)?
+    p.scope = outer
+    p.locals.truncate(scope)
+    let end = p.program.code.len()
+    p.program.code[skip] = .Jump(end)
+}
+
+priv fn Parser.named_function(mut p: Parser) -> bool fails { Fault } {
+    let start = p.at
+    let asynchronous = p.word("async")
+    if !p.word("fn") { p.at = start; return false }
+    let name = p.name()?
+    let slot = p.declare(name, .Object)?
+    p.emit(.Reserve(slot))
+    let params = p.parameters(true)?
+    p.space()
+    if p.peek() != '{' { fail Fault { code: "syntax", at: p.at } }
+    p.callback(params, asynchronous)?
+    p.emit(.Bind { slot, expected: .None })
+    true
+}
+
+priv fn Parser.async_statement(mut p: Parser) -> bool fails { Fault } {
+    let start = p.at
+    let scope = p.locals.len()
+    if p.word("try") { p.protected_block()? }
+    else if p.named_function()? { return false }
+    else if p.word("let") { p.binding()? }
+    else if p.word("for") { p.loop_body()?; p.locals.truncate(scope) }
+    else if p.word("if") {
+        let _ = p.expr(.None)?
+        let branch = p.program.code.len()
+        p.program.code.push(.Jump(0))
+        p.block(true)?
+        p.locals.truncate(scope)
+        if p.word("else") {
+            let skip = p.program.code.len()
+            p.program.code.push(.Jump(0))
+            p.program.code[branch] = .Async(.Branch(skip + 1))
+            p.block(true)?
+            p.locals.truncate(scope)
+            let end = p.program.code.len()
+            p.program.code[skip] = .Jump(end)
+        } else {
+            let end = p.program.code.len()
+            p.program.code[branch] = .Async(.Branch(end))
+        }
+    } else if p.word("throw") || p.word("return") {
+        let rejected = p.src[start..p.at] == "throw"
+        if !rejected && (p.eat(";") || p.eat("}")) {
+            p.at = p.at - 1
+            p.program.code.push(.Push(.None))
+        } else { let _ = p.expr(.None)? }
+        p.emit(.Return(rejected))
+    } else {
+        if letter(p.peek()) {
+            let name = p.name()?
+            if p.eat("=") && p.peek() != '>' && p.peek() != '=' {
+                let local = p.lookup(name, start)?
+                let kind = match local.hint { .Plain(k) => k, _ => Kind.None }
+                if !numeric(kind) || !p.expr(kind)?.accepts(kind) { fail Fault { code: "type", at: start } }
+                p.program.code.push(.Store(local.slot))
+                return false
+            }
+            p.at = start
+        }
+        let _ = p.expr(.None)?
+        return true
+    }
+    false
+}
+
+priv fn Parser.body(mut p: Parser, nested: bool, callback: bool) fails { Fault } {
+    p.space()
+    while p.at < p.src.len() && p.peek() != '}' {
+        let expression = p.async_statement()?
+        let end = p.at
+        p.space()
+        if !p.eat(";") && p.at < p.src.len() && p.peek() != '}' && !p.src[end..p.at].contains("\n") {
+            fail Fault { code: "separator", at: end }
+        }
+        p.space()
+        if expression {
+            if !nested && p.at == p.src.len() { p.emit(.Return(false)); return }
+            p.emit(.Drop)
+        }
+    }
+    if nested { p.expect("}")? }
+    if callback || !nested { p.program.code.push(.Push(.None)); p.emit(.Return(false)) }
+}
+
+priv fn validate_tools(tools: Vec<Tool>) -> bool fails { Fault } {
+    if tools.len() > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+    let names = Set.new<str>()
+    let extended = false
+    for tool in tools {
+        if structured(tool.input) || structured(tool.output) { extended = true }
+        let _ = string_cost(tool.name)?
+        if tool.output == .None || tool.name.is_empty() || !names.insert(tool.name.clone()) { fail Fault { code: "signature" } }
+        for i in 0..tool.name.len() {
+            let c = tool.name.byte(i)
+            if !letter(c) && (i == 0 || !digit(c)) { fail Fault { code: "signature" } }
+        }
+    }
+    extended
+}
+
+// Recompile declarations for stable function addresses, but execute only the
+// new fragment. Turn boundaries must not change an older trailing expression.
+priv fn session_program(history: Vec<str>, src: str, tools: Vec<Tool>, key: str) -> Program fails { Fault } {
+    let program = Program { key: key.clone(), tools: tools.clone(), code: [], slots: 0, promises: true, session: true }
+    let p = Parser { src: "", program }
+    for fragment in history {
+        preflight(fragment)?
+        p.src = fragment.clone()
+        p.at = 0
+        p.parse()?
+    }
+    p.program.entry = p.program.code.len()
+    preflight(src)?
+    p.src = src.clone()
+    p.at = 0
+    p.parse()?
+    if p.locals.len() > MAX_ITEMS { fail Fault { code: "session_limit" } }
+    for local in p.locals { p.program.globals.push(local.slot) }
+    move p.program
+}
+
+pub fn compile(src: str, tools: Vec<Tool>) -> Program fails { Fault } {
+    preflight(src)?
+    let extended = validate_tools(tools)?
+    let key = digest("${digest(src)}${std.json.encode(tools)}")
+    let p = Parser { src: src.clone(), program: Program { key, tools: tools.clone(), code: [], slots: 0 } }
+    if extended { p.program.promises = true; p.parse()?; return move p.program }
+    try { p.parse()? } catch {
+        Fault { code, at } => {
+            if !extended_syntax(src) { fail Fault { code: code.clone(), at } }
+            p.at = 0
+            p.locals.clear()
+            p.program.code.clear()
+            p.program.slots = 0
+            p.program.promises = true
+            p.parse()?
+        }
+    }
+    move p.program
+}
+
+priv fn Parser.parse(mut p: Parser) fails { Fault } {
+    p.block(false)?
+    if !p.program.promises {
+        let .Plain(kind) = p.expr(.None)? else { fail Fault { code: "type", at: p.at } }
+        if !numeric(kind) { fail Fault { code: "type", at: p.at } }
+    }
+    p.space()
+    if p.at != p.src.len() { fail Fault { code: "syntax", at: p.at } }
+}

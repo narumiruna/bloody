@@ -1,0 +1,77 @@
+namespace host
+
+@derive(Show)
+priv struct Failure { code: str }
+
+priv struct Worker {
+    child: Option<std.sys.IoChild> = .None
+    deadline: u64
+}
+
+priv fn remaining(w: Worker) -> u64 needs { std.sys.Clock } fails { Failure } {
+    let now = std.sys.Clock.now()
+    if now >= w.deadline { fail Failure { code: "deadline" } }
+    w.deadline - now
+}
+
+priv fn io_failure(kind: std.sys.IoKind) -> Failure {
+    if kind is .TimedOut { Failure { code: "deadline" } }
+    else { Failure { code: "worker_io" } }
+}
+
+priv fn spawn(ns: u64) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.argv_command([
+        "prlimit", "--as=268435456", "--cpu=2", "--nofile=32", "--core=0", "--", "./cli"
+    ])
+    cmd.timeout_ns = ns
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => fail Failure { code: "spawn" }
+    }
+}
+
+priv fn exchange(mut child: std.sys.IoChild, line: [u8], ns: u64) -> str fails { Failure, std.sys.IoError } {
+    child.write_all(line)?
+    let out = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut out, ns)? > 0 {
+        if out.len() > 65537 { fail Failure { code: "response_limit" } }
+        if out.view_of()[out.len() - 1] == '\n' {
+            return out.to_str() ?? fail Failure { code: "response" }
+        }
+    }
+    fail Failure { code: "unexpected_eof" }
+}
+
+priv fn send(mut w: Worker, line: [u8]) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let ns = remaining(w)?
+    let child = match w.child.take() {
+        .Some(c) => move c
+        .None => spawn(ns)?
+    }
+    let result = try { exchange(mut child, line, ns)? } catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            fail io_failure(kind)
+        }
+        Failure { code } => {
+            child.abort()
+            fail Failure { code: code.clone() }
+        }
+    }
+    // Refill the linear slot only after a complete response.
+    let old = std.mem.replace(mut w.child, .Some(move child))
+    if move old is .Some(c) { c.abort() }
+    let _ = remaining(w)?
+    result
+}
+
+priv fn stop(mut w: Worker) needs { std.sys.Process } fails { Failure } {
+    let .Some(child) = w.child.take() else { return }
+    let result = try { child.close()? } catch { e => fail io_failure(e.kind) }
+    if result.status != .Code(0) || !result.stdout.is_empty() || !result.stderr.is_empty() {
+        fail Failure { code: "unexpected_worker_output" }
+    }
+}
+
+priv fn abort_worker(move w: Worker) needs { std.sys.Process } {
+    if move w.child is .Some(child) { child.abort() }
+}

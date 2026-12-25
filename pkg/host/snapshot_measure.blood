@@ -1,0 +1,47 @@
+namespace host
+
+@derive(Copy)
+priv struct SnapshotTiming { save: u64, load: u64, bytes: u64, wire: u64, peak: u64 }
+
+// Warm each worker with check. Timings include JSON Lines and compilation, but
+// not process launch. Managed bytes are cumulative, so done is the high mark.
+priv fn snapshot_sample(src: str, compact: bool) -> SnapshotTiming needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let h = fixture(src)?
+    defer cleanup(move h)
+    let check = program_request(h, "check", "")
+    let start = program_request(h, "start", if compact { ",\"compact\":true" } else { "" })
+    if request(mut h.worker, check)?.status != "checked" { fail Failure { code: "check" } }
+    let t = std.sys.Clock.now()
+    let wait = request(mut h.worker, start)?
+    let save = std.sys.Clock.now() - t
+    if wait.status != "waiting" && wait.status != "call" { fail Failure { code: "wait" } }
+    stop(mut h.worker)?
+    let restore = program_request(h, "restore", ",\"snapshot\":${std.json.encode(wait.snapshot)}")
+    if request(mut h.worker, check)?.status != "checked" { fail Failure { code: "check" } }
+    t = std.sys.Clock.now()
+    let ready = request(mut h.worker, restore)?
+    let load = std.sys.Clock.now() - t
+    if ready.status != "ready" || ready.steps != wait.steps || ready.used != wait.used { fail Failure { code: "restore" } }
+    let done = request(mut h.worker, r#"{"op":"resume","id":1,"value":14}"#)?
+    if done.status != "done" || done.value != 14 { fail Failure { code: "answer" } }
+    stop(mut h.worker)?
+    SnapshotTiming { save, load, bytes: wait.snapshot.len(), wire: std.json.str_encoded_len(wait.snapshot), peak: done.used }
+}
+
+priv fn measure_snapshots() needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let data = std.text.repeat("abc", 256)
+    std.sys.Stdio.write_out("fixture mode bytes wire_bytes start_save_us restore_us peak_managed\n")?
+    for fixture in [("sync", "Tools.lookup(7)"), ("promise", "Tools.lookup(7).then(x => x)"),
+                    ("json", "let doc = {a: [{b: \"$data\"}]}; await Tools.lookup(7)"),
+                    ("handler", "try {return await Tools.lookup(7)} catch (e) {return 0}"),
+                    ("function", "async fn get(n) {return await Tools.lookup(n)}; get(7)")] {
+        for compact in [false, true] {
+            let mode = if compact { "auto" } else { "plain" }
+            let runs: Vec<SnapshotTiming> = [snapshot_sample(fixture.1, compact)? for _ in 0..11]
+            let save = median([r.save for r in runs]) / 1000
+            let load = median([r.load for r in runs]) / 1000
+            let row = runs[0]
+            std.sys.Stdio.write_out("${fixture.0} $mode ${row.bytes} ${row.wire} $save $load ${row.peak}\n")?
+        }
+    }
+}

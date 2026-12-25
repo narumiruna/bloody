@@ -1,0 +1,317 @@
+namespace bloody
+
+priv fn async_turn(mut r: Run, id: u64, move reply: Option<Reply>) -> Event {
+    let t = Turn { ready: std.VecDeque.new<Job>(), unhandled: Set.new<u64>() }
+    r.first = r.machine.state.pc
+    let event = try { pump(r.program, mut r.machine, mut t, id, move reply)? } catch {
+        Fault { code, .. } => Event.Failed(code.clone())
+    }
+    if t.first is .Some(first) { r.first = first }
+    if event is .Waiting && !fits(r.machine) { return .Failed("snapshot_limit") }
+    r.waiting = event is .Waiting
+    event
+}
+
+priv fn pump(p: Program, mut m: Machine, mut t: Turn, id: u64, move reply: Option<Reply>) -> Event fails { Fault } {
+    match move reply {
+        .None => {
+            if m.values.is_empty() { let _ = put(mut m, .Scalar(.None))? }
+            let root = new_promise(mut m)?
+            spend(mut m, p.slots * 8)?
+            let frame = Frame { pc: p.entry, locals: [0u64 for _ in 0..p.slots], target: root }
+            if p.session {
+                for slot in p.globals { frame.locals[slot] = slot }
+            }
+            run_frame(p, mut m, mut t, move frame, 0)?
+        }
+        .Some(answer) => deliver(p, mut m, mut t, id, move answer)?
+    }
+    while t.ready.pop_front() is .Some(job) {
+        tick(mut m)?
+        react(p, mut m, mut t, move job)?
+    }
+    // Handlers installed by another ready job count before a turn ends.
+    for pending_id in t.unhandled.items_view() {
+        if m.promises[pending_id].result is .Some(result) { return finish(m, result)? }
+    }
+    if m.promises[0].result is .Some(result) { return finish(m, result)? }
+    .Waiting(std.mem.take(mut t.calls))
+}
+
+priv fn deliver(p: Program, mut m: Machine, mut t: Turn, id: u64, move reply: Reply) fails { Fault } {
+    for i in 0..m.pending.len() {
+        if m.pending[i].id != id { continue }
+        let call = m.pending.remove(i) ?? fail Fault { code: "stale_reply" }
+        let result = match move reply {
+            .Cancel => fail Fault { code: "cancelled" }
+            .Error => Outcome { rejected: true, value: text_value(mut m, "tool_error")? }
+            .Ok(v) => {
+                Outcome { value: host_result(mut m, p.tools[call.tool].output, move v)? }
+            }
+        }
+        resolve(mut m, mut t, call.target, result)?
+        return
+    }
+    fail Fault { code: "stale_reply" }
+}
+
+priv fn react(p: Program, mut m: Machine, mut t: Turn, move job: Job) fails { Fault } {
+    let result = job.result
+    match move job.action {
+        .Adopt { target, source } => observe(mut m, mut t, source, .Forward(target))?
+        .Forward(target) => settle(mut m, mut t, target, result)
+        .Collect { group, index } => collect(mut m, mut t, group, index, result)?
+        .Resume(frame) => {
+            if result.rejected {
+                if !unwind(p, mut frame, result) { resolve(mut m, mut t, frame.target, result)?; return }
+            } else { frame.stack.push(result.value) }
+            run_frame(p, mut m, mut t, move frame, 0)?
+        }
+        .Preserve { target, original } => resolve(mut m, mut t, target, if result.rejected { result } else { original })?
+        .Chain { target, good, bad, cleanup } => {
+            let handler = if result.rejected { bad } else { good }
+            if !callable(m, handler) { resolve(mut m, mut t, target, result)?; return }
+            let args: Vec<u64> = if cleanup { [] } else { [result.value] }
+            let answer = invoke(p, mut m, mut t, handler, args, 0)?
+            if cleanup && !answer.rejected {
+                // finally returns the cleanup chain, not the cleanup value.
+                // Adopt that chain through the same FIFO as a user-written then.
+                let inner = as_promise(mut m, mut t, answer.value)?
+                let bridge = new_promise(mut m)?
+                observe(mut m, mut t, inner, .Preserve { target: bridge, original: result })?
+                let value = put(mut m, .Promise(bridge))?
+                resolve(mut m, mut t, target, Outcome { value })?
+            } else { resolve(mut m, mut t, target, answer)? }
+        }
+    }
+}
+
+priv fn callable(m: Machine, id: u64) -> bool { m.values[id] is .Function | .Resolver }
+
+priv fn argument(args: Vec<u64>, i: u64) -> u64 { if i < args.len() { args[i] } else { 0 } }
+
+priv fn bind_cell(mut m: Machine, mut f: Frame, slot: u64, value: u64) fails { Fault } {
+    spend(mut m, 8)?
+    f.locals[slot] = m.cells.len()
+    m.cells.push(value)
+}
+
+priv fn invoke(p: Program, mut m: Machine, mut t: Turn, handler: u64, args: Vec<u64>, depth: u64) -> Outcome fails { Fault } {
+    if depth >= MAX_DEPTH { fail Fault { code: "depth_limit" } }
+    if m.values[handler] is .Resolver { id, reject } {
+        resolve(mut m, mut t, id, Outcome { rejected: reject, value: argument(args, 0) })?
+        return Outcome {}
+    }
+    if !callable(m, handler) { return type_error(mut m)? }
+    spend(mut m, 24 + 8 * p.slots)?
+    let .Function { head, captures } = m.values[handler].clone() else { fail Fault { code: "type" } }
+    let .Async(.Closure { base, count, asynchronous, .. }) = p.code[head] else { fail Fault { code: "instruction" } }
+    let frame = Frame { pc: head + 1, locals: move captures }
+    for _ in base..p.slots { frame.locals.push(0) }
+    for i in 0..count { bind_cell(mut m, mut frame, base + i, argument(args, i))? }
+    if asynchronous {
+        if t.sync_array { return type_error(mut m)? }
+        let target = new_promise(mut m)?
+        frame.target = target
+        run_frame(p, mut m, mut t, move frame, depth + 1)?
+        return Outcome { value: put(mut m, .Promise(target))? }
+    }
+    let result = evaluate(p, mut m, mut t, move frame, depth + 1)?
+    let .Some(answer) = result else { fail Fault { code: "await" } }
+    answer
+}
+
+priv fn run_frame(p: Program, mut m: Machine, mut t: Turn, move frame: Frame, depth: u64) fails { Fault } {
+    let target = frame.target
+    if evaluate(p, mut m, mut t, move frame, depth)? is .Some(result) {
+        resolve(mut m, mut t, target, result)?
+    }
+}
+
+@derive(std.Json)
+priv struct Frame { pc: u64 = 0, locals: Vec<u64>, stack: Vec<u64> = [], target: u64 = 0 }
+
+priv fn Frame.pop(mut f: Frame) -> u64 fails { Fault } {
+    f.stack.pop() ?? fail Fault { code: "stack" }
+}
+
+priv fn Frame.args(mut f: Frame, count: u64) -> Vec<u64> fails { Fault } {
+    if count > f.stack.len() { fail Fault { code: "stack" } }
+    let start = f.stack.len() - count
+    let args = f.stack.slice(start, f.stack.len())
+    f.stack.truncate(start)
+    args
+}
+
+priv fn issue(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, tool: u64) fails { Fault } {
+    if t.sync_array { fail Fault { code: "type" } }
+    if m.state.calls >= m.state.limits.calls { fail Fault { code: "call_limit" } }
+    let sig = p.tools[tool]
+    let arg = if sig.input == .None { Value.None } else {
+        host_argument(m, f.pop()?, sig.input)?
+    }
+    spend(mut m, 24 + cost(arg)?)?
+    let target = new_promise(mut m)?
+    let id = m.state.calls + 1
+    m.state.calls = id
+    m.pending.push(Pending { id, tool, target })
+    t.calls.push(Call { id, name: sig.name.clone(), arg })
+    f.stack.push(put(mut m, .Promise(target))?)
+}
+
+// Only a script type error is catchable here. Host validation and budget
+// failures must terminate the run even inside Promise.try or a handler.
+priv fn evaluate(p: Program, mut m: Machine, mut t: Turn, move f: Frame, depth: u64) -> Option<Outcome> fails { Fault } {
+    loop {
+        let result = try { interpret(p, mut m, mut t, mut f, depth)? } catch {
+            Fault { code, .. } if code == "type" => .Some(type_error(mut m)?)
+            _ => ?
+        }
+        if result is .Some(outcome) && outcome.rejected && unwind(p, mut f, outcome) { continue }
+        return result
+    }
+}
+
+priv fn unwind(p: Program, mut f: Frame, result: Outcome) -> bool {
+    if f.pc == 0 || f.pc > p.catches.len() { return false }
+    let handler = p.catches[f.pc - 1]
+    if handler == 0 { return false }
+    f.pc = handler
+    f.stack.clear()
+    f.stack.push(result.value)
+    true
+}
+
+priv fn binding_value(m: Machine, f: Frame, slot: u64) -> u64 fails { Fault } {
+    let value = m.cells[f.locals[slot]]
+    if value == std.u64.MAX { fail Fault { code: "type" } }
+    value
+}
+
+// None means await transferred ownership of the entire frame to a reaction.
+priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: u64) -> Option<Outcome> fails { Fault } {
+    while f.pc < p.code.len() {
+        tick(mut m)?
+        let pc = f.pc
+        if t.first.is_none() { t.first = .Some(pc) }
+        f.pc = pc + 1
+        m.state.pc = f.pc
+        match p.code[pc] {
+            .Push(v) => f.stack.push(put(mut m, .Scalar(v.clone()))?)
+            .Load(i) => {
+                let value = binding_value(m, f, i)?
+                f.stack.push(value)
+            }
+            .Store(i) => {
+                let value = f.pop()?
+                let .Scalar(v) = m.values[value] else { fail Fault { code: "type" } }
+                let cell = f.locals[i]
+                let .Scalar(old) = m.values[m.cells[cell]] else { fail Fault { code: "type" } }
+                if !numeric(value_kind(v)) || value_kind(v) != value_kind(old) { fail Fault { code: "type" } }
+                m.cells[cell] = value
+            }
+            .Add => {
+                let right = f.pop()?
+                let left = f.pop()?
+                let .Scalar(x) = m.values[left] else { return .Some(type_error(mut m)?) }
+                let .Scalar(y) = m.values[right] else { return .Some(type_error(mut m)?) }
+                let sum = add(x, y)?
+                f.stack.push(put(mut m, .Scalar(move sum))?)
+            }
+            .Jump(to) => f.pc = to
+            .Test { .. } => fail Fault { code: "instruction" }
+            .Next { list, index, item, end } => {
+                let cell = f.locals[index]
+                let .Scalar(.Count(cursor)) = m.values[m.cells[cell]] else { fail Fault { code: "type" } }
+                let array = binding_value(m, f, list)?
+                if cursor >= array_length(m, array)? { f.pc = end }
+                else {
+                    let value = element(mut m, array, cursor)?
+                    bind_cell(mut m, mut f, item, value)?
+                    let next = put(mut m, .Scalar(.Count(cursor + 1)))?
+                    m.cells[cell] = next
+                }
+            }
+            .Call(tool) => issue(p, mut m, mut t, mut f, tool)?
+            .Async(command) => match command {
+                .Data(item) => f.stack.push(put(mut m, item.clone())?)
+                .Record(keys) => {
+                    let ids = f.args(keys.len())?
+                    f.stack.push(make_record(mut m, keys, ids)?)
+                }
+                .Compare(kind) => {
+                    let right = f.pop()?
+                    let left = f.pop()?
+                    let value = compare_data(m, left, right, kind)?
+                    f.stack.push(put(mut m, .Bool(value))?)
+                }
+                .Not | .Boolean => {
+                    let value = truthy(m, f.pop()?)
+                    f.stack.push(put(mut m, .Bool(if command is .Not { !value } else { value }))?)
+                }
+                .Short { on, end } => {
+                    if truthy(m, f.pop()?) == on {
+                        f.stack.push(put(mut m, .Bool(on))?)
+                        f.pc = end
+                    }
+                }
+                .Reserve(slot) => {
+                    if !p.session || !p.globals.contains(slot) { bind_cell(mut m, mut f, slot, std.u64.MAX)? }
+                }
+                .Dup => {
+                    let value = f.pop()?
+                    f.stack.push(value)
+                    f.stack.push(value)
+                }
+                .Bind { slot, expected } => {
+                    let value = f.pop()?
+                    if expected != .None {
+                        let .Scalar(v) = m.values[value] else { fail Fault { code: "type" } }
+                        if value_kind(v) != expected { fail Fault { code: "type" } }
+                    }
+                    m.cells[f.locals[slot]] = value
+                }
+                .Closure { base, end, .. } => {
+                    let captures = f.locals.slice(0, base)
+                    f.stack.push(put(mut m, .Function { head: pc, captures })?)
+                    f.pc = end
+                }
+                .Invoke { method, count } => {
+                    let args = f.args(count)?
+                    let receiver = match method {
+                        .Then | .Catch | .Finally | .Apply | .Map | .Filter | .Find | .Reduce | .Contains | .Split | .Replace | .Trim | .JoinText => f.pop()?
+                        _ => 0u64
+                    }
+                    let result = method_call(p, mut m, mut t, method, receiver, args, depth)?
+                    if result.rejected { return .Some(result) }
+                    f.stack.push(result.value)
+                }
+                .Array(count) => {
+                    let args = f.args(count)?
+                    f.stack.push(put(mut m, .Array(move args))?)
+                }
+                .Index => {
+                    let idx = f.pop()?
+                    let array = f.pop()?
+                    let value = subscript(mut m, array, idx)?
+                    f.stack.push(value)
+                }
+                .Field(key) => {
+                    let value = f.pop()?
+                    f.stack.push(field(mut m, value, key)?)
+                }
+                .Await => {
+                    let source = as_promise(mut m, mut t, f.pop()?)?
+                    spend(mut m, 8 * f.stack.len())?
+                    let saved = std.mem.replace(mut f, Frame { locals: [] })
+                    observe(mut m, mut t, source, .Resume(move saved))?
+                    return .None
+                }
+                .Drop => { let _ = f.pop()? }
+                .Return(rejected) => return .Some(Outcome { value: f.pop()?, rejected })
+                .Branch(end) => { if !truthy(m, f.pop()?) { f.pc = end } }
+            }
+        }
+    }
+    fail Fault { code: "instruction" }
+}

@@ -1,0 +1,377 @@
+# Bloody
+
+Bloody is an experimental interpreter for a small subset of [Blood](https://github.com/anomalyco/blood) with Promise support. It lets you stop a worker at a tool call and deliver replies to a new worker **without replaying earlier calls**.
+
+Bloody checks the whole script before it requests a tool. Your application, the *host*, decides which tools to allow and runs them. Bloody is **not a production sandbox**.
+
+## Quick start
+
+On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. Run these commands from the repository root:
+
+```sh
+blood check
+blood build cli.main
+blood build host.main
+./host lookup  # 44
+./host filter  # 2
+```
+
+Both examples replace the worker while a call is pending. The host prints only the final number.
+
+### How `lookup` gets 44
+
+The [lookup script](examples/lookup.blood) uses the result of one call to compute the next argument. The example host doubles each input.
+
+```blood
+let first = Tools.lookup(7)
+first + Tools.lookup(first + 1)
+```
+
+```mermaid
+sequenceDiagram
+    participant A as Worker A
+    participant H as Host
+    participant B as Worker B
+    H->>A: Start script
+    A->>H: Call 1 — lookup(7)
+    H->>A: Reply 14
+    A->>H: Call 2 — lookup(15) + snapshot
+    Note over H: Save snapshot and stop A
+    H->>B: Restore script and snapshot
+    B->>H: Ready for reply 2
+    H->>B: Reply 30
+    B->>H: Done — 14 + 30 = 44
+```
+
+The snapshot already contains `14` and the position of the next instruction. Worker B waits for `30` instead of requesting either lookup again.
+
+### How `filter` keeps its place
+
+The [filter script](examples/filter.blood) counts documents that contain `TODO`:
+
+```blood
+let paths = Tools.list()
+let hits: u64 = 0
+for path in paths {
+    if Tools.read(path).contains("TODO") { hits = hits + 1 }
+}
+hits
+```
+
+The host restarts the worker during the second `read`. Because the snapshot preserves the loop position and `hits`, the host handles one `list` and three `read` calls in total. Two documents match. All three live in memory; the script cannot access the filesystem.
+
+### Run tools concurrently
+
+With Promise syntax, each `Tools` call returns a promise. The host can run independent calls at the same time. This [script](examples/promises.blood) lists the available paths, then requests every read in one batch:
+
+```blood
+let paths = await Tools.list()
+Promise.allSettled(paths.map(path => Tools.read(path)))
+```
+
+Try it with two paths. Reply to the second read first:
+
+```sh
+./cli <<'JSON'
+{"op":"start","source":"let paths = await Tools.list(); Promise.allSettled(paths.map(path => Tools.read(path)))","allow":["list","read"]}
+{"op":"resume","id":1,"value":["a","b"]}
+{"op":"resume","id":3,"error":true}
+{"op":"resume","id":2,"value":"TODO"}
+JSON
+```
+
+The final `value` keeps the input order:
+
+```json
+[{"status":"fulfilled","value":"TODO"},{"status":"rejected","reason":"tool_error"}]
+```
+
+To use the first successful result instead, write `Promise.any([Tools.lookup(1), Tools.lookup(2)])`. The run can finish while a tool is still running. Bloody cannot undo external effects.
+
+### Query structured data
+
+The host can supply a tool catalog instead of the three example tools. For the [search script](examples/search.blood), send `"tools":[{"name":"search","input":"object","output":"object"}]` instead of `allow`. The script cannot add tools.
+
+```blood
+let page = await Tools.search({query: "TODO", limit: 3})
+let hits = page.items.filter(row => row.open && row.score >= 2)
+let first = hits.find(row => row.id == 7)
+let total = hits.reduce((n, row) => n + row.score, 0)
+{first: first, total: total, count: hits.length}
+```
+
+For a reply of `{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"score":9},{"id":9,"open":true,"score":3}]}`, the answer is `{"first":{"id":7,"open":true,"score":2},"total":5,"count":2}`. The host performs one search; filtering and aggregation run in the worker.
+
+## Connect a host
+
+- **From any language:** run [`apps/cli`](apps/cli/) as a child process and exchange JSON over standard input and output.
+- **From Blood:** embed [`pkg/bloody`](pkg/bloody/) directly. The library requires no capabilities.
+
+[`pkg/host`](pkg/host/) is a working example of the first approach. It supplies the tools and manages the worker processes.
+
+### Try the JSON Lines protocol
+
+Send one UTF-8 JSON object per line. Here the second line supplies the tool result that a host would normally compute after receiving the first response:
+
+```sh
+./cli <<'JSON'
+{"op":"start","source":"1 + Tools.lookup(7)","allow":["lookup"]}
+{"op":"resume","id":1,"value":14}
+JSON
+```
+
+The first response is a `call` with `id: 1`, `name: "lookup"`, `arg: 7`, and a `snapshot`. The second is:
+
+```json
+{"status":"done","value":15,"first":3,"pc":4,"steps":4,"used":32}
+```
+
+For synchronous scripts, `first` and `pc` identify the first instruction executed and the next instruction to run. For Promise scripts, they describe the first executed instruction and the position after the last instruction in this turn. A callback can resume at a different position. A turn without instructions keeps the previous position. `steps` and `used` count instructions and managed bytes across the entire run, including restarts.
+
+| Operation | Send | Response |
+| --- | --- | --- |
+| `check` | `source`, `allow` or `tools` | `checked` without execution |
+| `start` | `source`, `allow` or `tools`, optional `limits` and `compact` | `call`, `waiting`, or `done` |
+| `restore` | Original `source`, original catalog, and saved `snapshot` in a fresh worker | `ready` with the pending ID or IDs, **not** another request |
+| `resume` | Pending `id` and one of `value`, `error: true`, or `cancel: true` | `call`, `waiting`, `done`, or `failed` |
+| `cancel` | No other fields | Ends the current wait with `failed` and code `cancelled` |
+
+For Promise scripts, `waiting` has three fields the host must keep distinct:
+
+- `calls`: **new** requests to authorize and dispatch once, each with `id`, `name`, and `arg`. A partial reply may produce no new requests.
+- `pending`: **all** IDs that can still receive a reply, in issue order. Send one `resume` per ID, in any order.
+- `snapshot`: the latest state, including earlier replies, suspended callbacks, and remaining work. On restore, `ready` returns `pending` without reissuing requests.
+
+A tool request reaches the host only if the worker pauses. If the final result is ready in the same turn, the worker does not dispatch unused requests.
+
+A pending promise does not require a pending tool. For example, `Promise.race([])` stays `waiting` with both lists empty. Cancel that run instead of polling it. After `done`, cancellation, or a terminal failure, stop delivering replies. Cancel any external work separately.
+
+The [CLI tool table](apps/cli/input.blood) recognizes `lookup(i32) → i32`, `list() → Vec<str>`, and `read(str) → str`. Include only authorized names in `allow`. Keep this channel private: snapshots can contain intermediate tool results.
+
+### Host-defined tools
+
+Send exactly one of `allow` or `tools` with each `check`, `start`, and `restore`. Each `tools` entry has a unique ASCII identifier `name` and required `input` and `output` tags. Use `none` for **no argument** (input only), `i32`, `u64`, `str`, or `strings` for the original scalar/list paths. The new tags are `object`, `array`, `bool`, `number`, `null`, or `json` (any data value). `none` takes zero arguments; `null` takes one explicit null. Both use `arg: null` on the wire. For multiple parameters, pass one named object. Shape tags check the root kind; the host must still check specific fields, permissions and business rules before executing a tool and delivering its reply.
+
+Structured signatures use the extended interpreter: tool calls return promises even when no other Promise syntax appears. JSON Lines carries ordinary JSON, not strings containing JSON. In Blood, structured arguments and replies use `Value.Json` with one JSON document. Check `run.reply_kind(id)` before constructing a reply. Only data crosses the boundary; capabilities, functions, undefined, and promise handles are not valid tool arguments. Keep tool order and shapes unchanged for restore.
+
+### Embed the Blood library
+
+1. Pass the source and an ordered `Vec<bloody.Tool>` to [`bloody.compile`](pkg/bloody/compile.blood). Each signature specifies a unique name, input kind (`.None` for no argument), and output kind. A `bloody.Fault` reports a code and a zero-based byte offset.
+2. Call [`bloody.start(move program, limits)`](pkg/bloody/run.blood). It returns a `Run` and an `Event`: `.ToolCall { id, name, arg }`, `.Waiting(calls)`, `.Done(value)`, or `.Failed(code)`. For `.Waiting`, dispatch only `calls`. Use `run.pending_ids()` or `run.accepts(id)` to check outstanding requests. Structured answers use `Value.Json(text)` with pre-encoded JSON.
+3. To change workers at a call, save `run.dump()?`. Recompile the same source bytes with the same ordered signatures and call [`bloody.restore(move program, snapshot)?`](pkg/bloody/snapshot.blood). Restore executes no script instructions.
+4. Deliver the result with `run.resume(id, .Ok(value))?`. Use `.Error` for a rejected request or `.Cancel` to end the run. Handle the returned event as in step 2. Drop the `Run` to abandon a wait with no pending ID.
+
+See the [library tests](pkg/bloody/run_tests.blood) for a complete round trip and the [host implementation](pkg/host/fixture.blood) for authorization and process replacement.
+
+### Keep state between turns
+
+A worker holds **one** ordinary run or one session. Use separate workers for independent sessions. The host assigns a unique `session` ID and consecutive `turn` numbers (unsigned integers). Sessions always use the extended interpreter. For example, send these lines to `./cli`:
+
+```jsonl
+{"op":"open","session":7,"allow":["lookup"]}
+{"op":"eval","session":7,"turn":1,"source":"let x=1; fn add(n) { x=x+n; return x }; x"}
+{"op":"save","session":7}
+{"op":"eval","session":7,"turn":2,"source":"add(await Tools.lookup(x))"}
+{"op":"resume","session":7,"turn":2,"id":1,"value":8}
+{"op":"eval","session":7,"turn":3,"source":"x"}
+{"op":"close","session":7}
+```
+
+Turn 1 returns `1`. Turn 2 requests `lookup(1)`. After the reply, turns 2 and 3 both return `9`. Send a reply only after checking that the call is pending and authorized.
+
+| Operation | Fields in addition to `session` | Result |
+| --- | --- | --- |
+| `open` | `allow` or `tools` | `idle` at turn 0 |
+| `eval` | Next `turn`, `source`, optional `limits` and `compact` | `done`, `waiting` or `failed` |
+| `resume` / `cancel` | Current `turn`; for resume, a normal reply with `id` | Continue or abort this turn |
+| `save` | None | `saved` with `turn` and opaque idle `state` (`S1`) |
+| `load` | Saved `turn`, `state`, original catalog | `idle` in a fresh worker |
+| `resume_turn` | Active `turn`, previous idle `state`, exact active `source`, latest `snapshot` and original catalog | `ready` with pending IDs, no dispatch |
+| `reset` / `close` | None | Clear bindings without rewinding the counter / destroy the session |
+
+For a replacement during turn 2, save the idle state **before** starting turn 2. Use that state and the latest waiting snapshot (`T1`, optionally compressed) in `resume_turn`. Do not re-evaluate the script. A stale session, turn or call ID cannot consume a pending reply. While waiting, a second evaluation, save, reset or close fails with `busy`. Cancel first.
+
+In Blood, use [`open_session` or `load_session`](pkg/bloody/session.blood), then `s.eval(turn, source)?`, `s.waiting(turn)?.dump()?`, `s.resume(turn, id, reply)?` and `s.save()?`. To continue a suspended turn, load the previous checkpoint and call `s.restore_turn(turn, source, snapshot)?`.
+
+- Only successful turns commit. A preflight or initialization error leaves the turn number unchanged. Once execution starts, failure or cancellation consumes that number but discards changes to bindings. This cannot undo external effects.
+- Persist top-level data, undefined and directly bound functions, including named async functions. Resolve promises before storing their values. Handles, settlement records, escaping local closures and uninitialized declarations cannot be committed (`session_value`). Up to 64 top-level bindings and 16 KiB of saved state are allowed, including source fragments that introduce bindings. A rejected commit keeps the previous bindings.
+- Limits apply per turn. Retained values count toward its managed-byte budget. Restore continues the original counters. The host must enforce an overall deadline, storage and lifetime quotas, recheck authorization and keep a fresh ledger keyed by session, turn and call ID across replacements. Never reuse session IDs or let the script supply checkpoints. Use a new session if the catalog changes.
+
+### Optional snapshot compression
+
+Use `run.dump_compact()?` or send `"compact":true` on each `start` or `resume` that should return a smaller snapshot. Restore accepts plain snapshots or `Z1:<raw byte count>:<unpadded Base64 of raw DEFLATE>`. Both the envelope and the decoded snapshot must fit 16,384 bytes. The worker keeps the original if the envelope does not reduce both storage and JSON wire bytes. Compression does not change logical limits, restore checks, or the trust model.
+
+Run `./host snapshots` for the median of 11 warm-worker trials per mode. Save includes compilation, execution to first pause, serialization and local JSON Lines I/O. Restore includes compilation in a fresh, warmed worker. Wire bytes include JSON quotes and escaping around the snapshot. Peak managed bytes are the cumulative counter at completion, not RSS. Compression trades CPU for size.
+
+### What the host must protect
+
+- **Snapshot integrity.** Restore only trusted snapshots from the same runtime build. The checksum in `B1` (synchronous), `P1` (Promise), `J1` (extended), `S1` (idle session), or `T1` (session turn) detects corruption, not forgery. Keep credentials and resource handles out of script data. There is no snapshot migration or replay fallback.
+- **Call identity.** Store the run ID, pending call IDs, source, signatures, deadline, and snapshot together. Keep the original until the next transition succeeds. Reject stale snapshots and recheck permissions before restore, dispatch, and resume.
+- **External effects.** Keep a call log. If a tool might already have completed, check its outcome before retrying. Bloody does not retry calls or guarantee exactly-once tool execution.
+
+The example host keeps state in memory. It survives worker restarts, not a crash of the host itself.
+
+## Script reference
+
+Use ASCII identifiers and separate statements with a newline or semicolon. End a synchronous script with a numeric expression.
+
+| Supported | Rules |
+| --- | --- |
+| Numbers | Nonnegative decimal literals default to `i32` unless the context selects `u64`. Addition checks for overflow. |
+| Variables | `let` with optional `: i32` or `: u64`. Only numeric variables can be reassigned. |
+| Strings and lists | Plain UTF-8 literals in synchronous scripts; the extended interpreter also accepts JSON escapes. No interpolation. |
+| Control flow | `for path in paths { … }`, `if text.contains("literal") { … }`, and extended conditions below. |
+| Tools | Static `Tools.name()` or `Tools.name(argument)` calls. No imports, dynamic tool names, or FFI. |
+
+### Data expressions
+
+- Object literals use identifier or JSON string keys. Access fields with `obj.key` or `obj["key"]`. Keys are unique after decoding and retain insertion order. A missing key is `undefined`, distinct from `null`. A key named `map`, `length`, or `then` is data; calling a built-in method requires parentheses.
+- Use `true`, `false`, `!`, `+`, `< <= > >=`, `== !=`, `&&`, and `||` in that precedence order. Logical operators short-circuit and return booleans. Equality does not coerce text to numbers. Containers compare by identity. Only numbers with numbers and strings with strings support ordering. Use `if condition { ... } else { ... }`. Preflight checks tool references even in skipped branches.
+- `filter` and `find` call a synchronous predicate with `(value, index, array)`. Return a boolean. `find` stops at the first match and returns undefined on a miss. `reduce` calls `(accumulator, value, index, array)` in order, starting with the supplied initial value or the first element. Reducing an empty array without an initial value is a type error. These callbacks cannot issue tools or return promises. For asynchronous work use `await Promise.all(items.map(...))` first.
+- JSON integer tokens range from `-9223372036854775808` through `18446744073709551615`. Decimal and exponent forms retain their spelling for output and compare by decimal digits, not rounded floats. They must pass the finite `f64` range check and use an exponent between −10,000 and 10,000. Numeric tokens are at most 1,024 bytes. Addition is still checked `i32` or `u64` arithmetic, not decimal arithmetic.
+- Each structured tool document is limited to 16 KiB, 1,024 expanded values, 32 container levels, 64 entries per container, and 1,024 UTF-8 bytes per decoded key or string. Repeated references count at each occurrence. The snapshot and total managed-byte limits are separate.
+
+### Functions, errors and text
+
+Use `fn name(a, b) { return ... }` or `async fn name(a, b) { return await ... }`. Declarations take effect in order. A function captures live bindings, including its own name for recursion. Parameters can shadow outer bindings. Missing arguments are undefined, extra arguments are ignored, and falling through returns undefined. All frames share one budget; active calls are limited to 32 nested frames.
+
+[Recover from a failed lookup](examples/recover.blood):
+
+```blood
+async fn lookup(n) {
+    try { return await Tools.lookup(n) }
+    catch (reason) { return 0 }
+}
+let values = await Promise.all([lookup(7), lookup(9)])
+values.reduce((sum, n) => sum + n, 0)
+```
+
+`try` handles thrown values, script type errors and **awaited** rejections. Returning a promise without awaiting it passes failure to the caller. Use `throw reason` to rethrow. Bad host replies, cancellation, hard limits and preflight failures cannot be caught. Revoke a tool in the host by stopping the run, not by sending a catchable tool error.
+
+`" 甲,乙 ".trim().split(",").join(" / ")` returns `"甲 / 乙"`. Trim removes Unicode whitespace. Split retains empty fields; an empty separator yields Unicode scalars, not bytes. Join accepts only strings. `"abab".replace("ab", "x")` gives `"xx"`: every non-overlapping literal match is replaced, and an empty search string raises a type error.
+
+### Promise API
+
+Bloody adds JavaScript-style Promise methods to its script language. It does not run JavaScript. Scripts using structured data, extended expressions, functions, `try`, `Promise` calls, `await`, arrow functions, or chain methods use Promise mode throughout, including calls before the first `await`. The final expression is automatically awaited. Arrays, text, numbers, and settlement records can be returned as JSON. Undefined results become `null`.
+
+| API | Behavior |
+| --- | --- |
+| `new Promise((resolve, reject) => { resolve(42) })` | Runs the executor immediately. The first resolution, rejection, or thrown value wins. Returning a value does not settle the promise. |
+| `Promise.withResolvers()` | Returns `promise`, `resolve`, and `reject`. Use fields or `let {promise, resolve, reject} = Promise.withResolvers()`. |
+| `Promise.resolve(value)`, `Promise.reject(reason)` | Adopt a promise or fulfill with a value; reject with a reason. Both arguments are optional. |
+| `Promise.try(fn, arg1, arg2)` | Calls the function now with zero or more arguments. Adopts its result or rejects if it throws. |
+| `p.then(onValue, onError)`, `p.catch(onError)` | Return a new promise. Missing or non-callable handlers pass through the original outcome. A handler can return a value or promise, or `throw` a reason. |
+| `p.finally(cleanup)` | Waits for cleanup and preserves the outcome unless cleanup throws or rejects. |
+| `Promise.all(items)` | Returns values in input order or rejects on the first rejection. |
+| `Promise.allSettled(items)` | Waits for all outcomes. Each record has `status` and either `value` or `reason`. |
+| `Promise.race(items)` | Uses the first fulfillment **or** rejection. An empty race stays pending. |
+| `Promise.any(items)` | Uses the first fulfillment. If none succeed, rejects with an `AggregateError` whose `errors` are in input order. |
+
+The four group methods accept arrays, tool lists, or strings (one item per Unicode scalar). Plain values count as fulfilled. With empty input, `all` and `allSettled` produce `[]` and `any` rejects with an empty error list. A losing promise is still usable if the script awaits it later.
+
+Callbacks use `x => x + 1` or `async x => { return await Tools.lookup(x) }`. Use `return` in block bodies. Use `await` at the top level or inside an `async` callback. Access results with `items[0]`, `items.length`, or `items.map((item, i) => ...)`. There are no custom JavaScript objects, thenables, subclasses, or timers.
+
+Ready callbacks run in first-in, first-out order before a worker pauses. Blood's `std.VecDeque` holds those jobs. Scoped `std.tasks` operations join their children before leaving the scope; they cannot transfer a live wait to another worker. Bloody saves the pending work as data instead.
+
+### Failures
+
+The CLI reports `failed` with a `code` and an `at` byte offset (`0` when not applicable).
+
+- `syntax`, `unknown_tool`, or a statically known `argument_type` error: validation failed before dispatch, even inside an unused callback. Arguments whose type depends on a callback result are checked before issuing that call.
+- `stale_reply`: the ID does not match a pending call, or the run has ended. A mismatched ID leaves the pending call intact.
+- In Promise mode, `error: true` rejects that tool promise with `"tool_error"`. Use `.catch` or `allSettled` to handle it. A rejection without an observer when the ready queue drains ends the run with `tool_error`, `aggregate_error`, or `unhandled_rejection`.
+- `reply_type`, `cancelled`, `overflow`, a synchronous `tool_error`, or an exhausted run budget: the run has ended. Do not send another reply.
+- `snapshot`: the snapshot is damaged or incompatible. `message`: the worker could not accept the protocol message.
+
+### Limits
+
+| Resource | Maximum | Failure code |
+| --- | ---: | --- |
+| Source / nesting | 4,096 UTF-8 bytes / 32 levels | `source_limit` / `depth_limit` |
+| Input line, excluding LF | 65,536 bytes | `message_limit` |
+| String / list or tool table | 1,024 UTF-8 bytes / 64 items | `string_limit` / `collection_limit` |
+| Snapshot, including header | 16,384 bytes | `snapshot_limit` |
+| Steps (including Promise jobs) / tool requests | 10,000 / 64 | `step_limit` / `call_limit` |
+| Managed bytes | 65,536 | `memory_limit` |
+| Output | 20 bytes for a decimal answer; 16,384 JSON bytes in Promise mode | `output_limit` |
+
+Lower `steps`, `calls`, `bytes`, or `output` at start with [`bloody.Limits`](pkg/bloody/limits.blood) or the CLI's `limits` object. The default `output` budget is 16,384 bytes. For synchronous scripts, the runtime caps it at the 20 bytes needed for the largest integer. Values above the configured maxima fail with `limits`. Restoring a snapshot does not reset the counters.
+
+Managed bytes measure work, not process memory. Synchronous slots, values, and list entries cost eight bytes plus UTF-8 payloads. Promise runs also charge for bindings, captured variables, promises, and queued work. Discarding a value does not refund its cost. A large batch can hit the snapshot limit before the tool count limit.
+
+The [example host](pkg/host/worker.blood) enforces one five-second deadline across tool waits and worker restarts. Each worker gets two CPU seconds, 256 MiB of address space, 32 file descriptors, and no core dumps. These limits do not isolate tenants.
+
+## Run the CLI on WASI
+
+Blood 0.0.22 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
+
+```sh
+blood build cli.main
+out=$(mktemp -d)
+trap 'rm -rf -- "$out"' EXIT
+blood build cli.main --target wasm32-wasip1 -o "$out/cli.wasm"
+node scripts/wasi-smoke.mjs ./cli "$out/cli.wasm"
+```
+
+Deploy `cli.wasm` with stdin and stdout connected to the same private JSON Lines channel. Give each run or session its own instance and allow only `fd_read`, `fd_write` and `proc_exit` from `wasi_snapshot_preview1`. Do not provide directories, environment variables, sockets or threads. The [test runner](scripts/wasi-smoke.mjs) caps linear memory at 1,024 pages (64 MiB) in the in-memory module before instantiation. A parent process kills each worker after 10 seconds. These are host controls, not guarantees provided by the artifact. Set equivalent limits in your runtime and separately limit the host process. Node's experimental WASI API alone is not a security boundary.
+
+CI runs the same transcripts on native and WASI workers, including restoring plain and compressed waits, partial Promise batches and sessions in fresh instances in both directions. Interchange requires the same build, source, ordered signatures and snapshot format. Do not assume compatibility across builds.
+
+## Development
+
+Rebuild both executables as in [Quick start](#quick-start) before running the integration tests. They inspect Linux `/proc`. Like [CI](.github/workflows/ci.yml), disable cached test results so changes to the binaries and example scripts take effect.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood lint
+```
+
+For core tests only, run `blood test pkg/bloody --engine vm`. This does not require either executable.
+
+<details>
+<summary>Measure startup, restart, and reply latency</summary>
+
+Run `./host measure` after building. These are example medians of 21 runs on Linux x86-64 with a Ryzen 9 7950X3D, Blood 0.0.22, Clang 21.1.8, and util-linux 2.41.3.
+
+| Script / pause ID | Cold check | First call | Restart to ready | Reply to next event | Total tool time | Snapshot |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| lookup / 2 | 1,080 µs | 1,103 µs | 1,272 µs | 57 µs | 1 µs | 288 B |
+| filter / 3 | 1,101 µs | 1,060 µs | 1,222 µs | 70 µs | 3 µs | 348 B |
+
+Cold check and first call each start a fresh worker and include compilation. Restart includes closing the old worker, starting the new one, recompiling, and restoring. The [measurement code](pkg/host/measure.blood) includes local protocol overhead and reports in-memory tool time separately. It excludes build time and does not flush OS caches.
+
+</details>
+
+<details>
+<summary>Why does Bloody use its own interpreter?</summary>
+
+Blood 0.0.22 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2299) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2762) owns the instruction position and stack. Bloody keeps that state in its own `Run` so it can save it at a tool call.
+
+The [compiler package](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/package.blood) also requires capabilities the core does not have. To reproduce this boundary, run the following in a new, empty temporary directory with Blood 0.0.22. The final command should reject the dependency because it requires `.Net`.
+
+```sh
+curl -fsSL https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.22 -o source.tar.gz
+tar xzf source.tar.gz --strip-components=1 blood-0.0.22/compiler blood-0.0.22/pkg/core blood-0.0.22/pkg/binfmt blood-0.0.22/pkg/diff blood-0.0.22/pkg/verify
+mkdir probe
+echo 'Workspace { members: ["compiler", "pkg/*", "probe"] }' > workspace.blood
+echo 'Package { name: "probe", caps: [], deps: [Dep { name: "blood" }] }' > probe/package.blood
+echo 'namespace probe; pub fn pause(h: blood.eval.Heap) -> u64 { h.cells.len() }' > probe/probe.blood
+blood check probe/
+```
+
+</details>
+
+### Releases
+
+For user-facing changes, use [Changenote 0.18.0](https://github.com/changenote/changenote/releases/tag/v0.18.0) or later. For example:
+
+```sh
+changenote add update-cli --package bloody --bump patch --message "Update the CLI."
+changenote status
+```
+
+Commit the note instead of editing versions by hand. On pushes to `main`, the [release workflow](.github/workflows/release.yml) manages a release PR. The [configuration](.changenote/config.json) keeps the library and CLI at the same version and excludes the test host.
+
+## License
+
+[MIT](LICENSE)

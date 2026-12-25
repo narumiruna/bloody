@@ -1,0 +1,260 @@
+namespace host
+
+priv const SEARCH_TOOLS: str = r#"[{"name":"search","input":"object","output":"object"}]"#
+priv const SEARCH_CALL: str = r#"1:search({"query":"TODO","limit":3})"#
+priv const SEARCH_PAGE: str = r#"{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"score":9},{"id":9,"open":true,"score":3}]}"#
+priv const SEARCH_RESULT: str = r#"{"first":{"id":7,"open":true,"score":2},"total":5,"count":2}"#
+
+priv fn tool_program(source: str, tools: str, snapshot: str = "") -> str {
+    let fields = "\"source\":${std.json.encode(source)},\"tools\":$tools"
+    if snapshot.is_empty() { return "{\"op\":\"start\",$fields}" }
+    "{\"op\":\"restore\",$fields,\"snapshot\":${std.json.encode(snapshot)}}"
+}
+
+priv fn replace_worker(mut w: Worker, source: str, tools: str, waiting: Event) needs { std.sys.Process, std.sys.Clock } fails { Failure, std.json.Bad } {
+    stop(mut w)?
+    let message = tool_program(source, tools, waiting.snapshot)
+    let line = send(mut w, "$message\n")?
+    let ready = std.json.Cursor.new(line)
+    if ready.field("status")?.as_str()? != "ready" || ready.get_field("calls")?.is_some() ||
+       ready.get_field("id")?.is_some() || ready.field("pending")?.decode<Vec<u64>>()? != waiting.pending ||
+       ready.field("steps")?.as_u64()? != waiting.steps || ready.field("used")?.as_u64()? != waiting.used {
+        fail Failure { code: "invalid_restore" }
+    }
+}
+
+// Event.value in the scalar fixture is an i64. Check the complete JSON result instead.
+priv fn done_json(line: str) -> str fails { Failure, std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(line)
+    if doc.field("status")?.as_str()? != "done" || doc.get_field("calls")?.is_some() {
+        fail Failure { code: "response" }
+    }
+    std.bytes.to_str(doc.field("value")?.raw()?)?
+}
+
+// Project the single new request onto the existing host ticket, never from a snapshot.
+priv fn start_search(mut h: Fixture) -> Key needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    if !h.allow.contains("search") { fail Failure { code: "denied" } }
+    let waiting = request(mut h.worker, tool_program(h.source, SEARCH_TOOLS))?
+    if waiting.status != "waiting" || waiting.pending != [1] || call_log(waiting) != [SEARCH_CALL] {
+        fail Failure { code: "search_request" }
+    }
+    h.current = move waiting
+    h.current.id = h.current.calls[0].id
+    h.current.name = h.current.calls[0].name.clone()
+    h.pending = true
+    key(h)
+}
+
+priv fn dispatch_search(mut h: Fixture, ticket: Key) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    authorize(mut h, ticket, "stale_snapshot")?
+    if !h.log.is_empty() { fail Failure { code: "replay" } }
+    h.log = call_log(h.current)
+    SEARCH_PAGE.clone()
+}
+
+priv fn resume_search(mut h: Fixture, ticket: Key, page: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    authorize(mut h, ticket, "stale_reply")?
+    h.pending = false
+    send(mut h.worker, "{\"op\":\"resume\",\"id\":${ticket.call},\"value\":$page}\n")?
+}
+
+test "the search example produces the same exact request and result with or without replacement" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("examples/search.blood")?
+        for replace in [false, true] {
+            let h = fixture(source)?
+            defer cleanup(move h)
+            h.allow = ["search"]
+            let ticket = start_search(mut h)?
+            let page = dispatch_search(mut h, ticket)?
+            if replace {
+                authorize(mut h, ticket, "stale_snapshot")?
+                replace_worker(mut h.worker, h.source, SEARCH_TOOLS, h.current)?
+            }
+            let line = resume_search(mut h, ticket, page)?
+            assert done_json(line)? == SEARCH_RESULT
+            assert h.log == [SEARCH_CALL]
+            stop(mut h.worker)?
+        }
+    }
+}
+
+test "a restored search ticket does not grant permission to dispatch or resume" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("examples/search.blood")?
+        for action in ["dispatch", "resume"] {
+            let h = fixture(source)?
+            defer cleanup(move h)
+            h.allow = ["search"]
+            let ticket = start_search(mut h)?
+            authorize(mut h, ticket, "stale_snapshot")?
+            replace_worker(mut h.worker, h.source, SEARCH_TOOLS, h.current)?
+            if action == "dispatch" {
+                h.allow = []
+                assert error_code(try dispatch_search(mut h, ticket)) == "denied"
+                assert h.log.is_empty()
+            } else {
+                let page = dispatch_search(mut h, ticket)?
+                h.allow = []
+                assert error_code(try resume_search(mut h, ticket, page)) == "denied"
+                assert h.log == [SEARCH_CALL]
+            }
+            assert !h.pending
+            stop(mut h.worker)?
+        }
+    }
+}
+
+test "nested search data survives reverse replies and a partial restore without replay" {
+    provide { std.sys.Host } {
+        let source = r#"Promise.all([Tools.search({query: "one", filters: {open: true, tags: ["x", null]}}), Tools.search({query: "two"})])"#
+        let h = fixture(source)?
+        defer cleanup(move h)
+        let initial = request(mut h.worker, tool_program(source, SEARCH_TOOLS))?
+        assert initial.status == "waiting" && initial.pending == [1, 2]
+        assert call_log(initial) == [r#"1:search({"query":"one","filters":{"open":true,"tags":["x",null]}})"#, r#"2:search({"query":"two"})"#]
+        let second = r#"{"op":"resume","id":2,"value":{"items":[{"id":2,"meta":[null,false]}]}}"#
+        let partial = request(mut h.worker, second)?
+        assert partial.status == "waiting" && partial.calls.is_empty() && partial.pending == [1]
+        assert partial.snapshot != initial.snapshot
+        replace_worker(mut h.worker, source, SEARCH_TOOLS, partial)?
+        let duplicate = request(mut h.worker, second)?
+        assert duplicate.code == "stale_reply"
+        let line = send(mut h.worker, "{\"op\":\"resume\",\"id\":1,\"value\":{\"items\":[{\"id\":1}]}}\n")?
+        assert done_json(line)? == r#"[{"items":[{"id":1}]},{"items":[{"id":2,"meta":[null,false]}]}]"#
+        stop(mut h.worker)?
+    }
+}
+
+test "the host must supply one unambiguous, well formed tool catalog" {
+    provide { std.sys.Host } {
+        let h = fixture("1")?
+        defer cleanup(move h)
+        for fields in [r#""allow":[],"tools":[]"#, r#""tools":[],"t\u006fols":[]"#, r#""allow":[],"allow":[]"#,
+                       r#""allow":["read","read"]"#, r#""tools":null"#, r#""tools":{}"#, r#""tools":[7]"#,
+                       r#""tools":[{"name":"x","input":"str"}]"#,
+                       r#""tools":[{"name":1,"input":"str","output":"str"}]"#,
+                       r#""tools":[{"name":"x","input":"str","output":"str","extra":0}]"#,
+                       r#""tools":[{"name":"x","input":"str","input":"str","output":"str"}]"#,
+                       r#""tools":[{"name":"x","input":"str","output":"str"},{"name":"x","input":"str","output":"i32"}]"#,
+                       r#""tools":[{"name":"","input":"str","output":"str"}]"#,
+                       r#""tools":[{"name":"not.valid","input":"str","output":"str"}]"#,
+                       r#""tools":[{"name":"1x","input":"str","output":"str"}]"#,
+                       r#""tools":[{"name":"x","input":"Object","output":"str"}]"#,
+                       r#""tools":[{"name":"x","input":"none","output":"string"}]"#,
+                       r#""tools":[{"name":"x","input":"none","output":"none"}]"#] {
+            let bad = request(mut h.worker, "{\"op\":\"check\",\"source\":\"1\",$fields}")?
+            assert bad.status == "failed" && (bad.code == "message" || bad.code == "signature")
+        }
+        let missing = request(mut h.worker, r#"{"op":"check","source":"1"}"#)?
+        assert missing.code == "message"
+        let unknown = request(mut h.worker, r#"{"op":"check","source":"1","allow":["search"]}"#)?
+        assert unknown.code == "unknown_tool"
+        let script = r#"let tools = [{name:"search",input:"object",output:"object"}]; await Tools.search({})"#
+        let denied = request(mut h.worker, tool_program(script, "[]"))?
+        assert denied.code == "unknown_tool" && denied.calls.is_empty()
+        let many = ["{\"name\":\"x$i\",\"input\":\"none\",\"output\":\"i32\"}" for i in 0..65]
+        let oversized = request(mut h.worker, tool_program("1", "[${std.text.join(many, ",")} ]"))?
+        assert oversized.code == "collection_limit"
+        stop(mut h.worker)?
+    }
+}
+
+test "wrong object inputs fail before dispatch and invalid replies cannot resume the run" {
+    provide { std.sys.Host } {
+        let h = fixture("await Tools.search({})")?
+        defer cleanup(move h)
+        for bad in ["await Tools.search([])", "await Tools.search()", "Promise.resolve(false).then(x => Tools.search(x))"] {
+            let invalid = request(mut h.worker, tool_program(bad, SEARCH_TOOLS))?
+            assert invalid.code == "argument_type" && invalid.calls.is_empty()
+        }
+        let initial = request(mut h.worker, tool_program(h.source, SEARCH_TOOLS))?
+        assert call_log(initial) == ["1:search({})"]
+        stop(mut h.worker)?
+        let changed = SEARCH_TOOLS.replace("\"output\":\"object\"", "\"output\":\"array\"")
+        let mismatch = request(mut h.worker, tool_program(h.source, changed, initial.snapshot))?
+        assert mismatch.code == "snapshot" && mismatch.calls.is_empty()
+        replace_worker(mut h.worker, h.source, SEARCH_TOOLS, initial)?
+        let invalid = request(mut h.worker, r#"{"op":"resume","id":1,"value":[]}"#)?
+        assert invalid.code == "reply_type" && invalid.calls.is_empty()
+        let late = request(mut h.worker, r#"{"op":"resume","id":1,"value":{}}"#)?
+        assert late.code == "stale_reply"
+        stop(mut h.worker)?
+    }
+}
+
+test "no argument, missing value and explicit JSON null stay distinct by live signature" {
+    provide { std.sys.Host } {
+        let tools = r#"[{"name":"empty","input":"none","output":"u64"},{"name":"literal","input":"null","output":"null"}]"#
+        let h = fixture("Promise.all([Tools.empty(), Tools.literal(null)])")?
+        defer cleanup(move h)
+        for bad in ["await Tools.empty(null)", "await Tools.literal()"] {
+            let invalid = request(mut h.worker, tool_program(bad, tools))?
+            assert invalid.status == "failed" && invalid.calls.is_empty()
+        }
+        let initial = request(mut h.worker, tool_program(h.source, tools))?
+        assert call_log(initial) == ["1:empty(null)", "2:literal(null)"]
+        for bad in [r#"{"op":"resume","id":2}"#, r#"{"op":"resume","id":2,"value":}"#] {
+            let malformed = request(mut h.worker, bad)?
+            assert malformed.code == "message"
+        }
+        let partial = request(mut h.worker, r#"{"op":"resume","id":2,"value":null}"#)?
+        assert partial.pending == [1] && partial.calls.is_empty()
+        replace_worker(mut h.worker, h.source, tools, partial)?
+        let line = send(mut h.worker, "{\"op\":\"resume\",\"id\":1,\"value\":18446744073709551615}\n")?
+        assert done_json(line)? == "[18446744073709551615,null]"
+        stop(mut h.worker)?
+    }
+}
+
+test "typed echo calls transport scalars, string lists and JSON without double encoding" {
+    provide { std.sys.Host } {
+        let h = fixture("")?
+        defer cleanup(move h)
+        for pair in [("i32", "7"), ("u64", "18446744073709551615"), ("str", r#""hello""#),
+                     ("strings", r#"["a","b"]"#), ("array", "[1,null,true]"), ("bool", "false"),
+                     ("number", "1.25"), ("json", r#"{"a":[false,null]}"#)] {
+            let tools = "[{\"name\":\"echo\",\"input\":\"${pair.0}\",\"output\":\"${pair.0}\"}]"
+            let source = "await Tools.echo(${pair.1})"
+            let call = request(mut h.worker, tool_program(source, tools))?
+            assert call_log(call) == ["1:echo(${pair.1})"]
+            let line = send(mut h.worker, "{\"op\":\"resume\",\"id\":1,\"value\":${pair.1}}\n")?
+            assert done_json(line)? == pair.1
+        }
+        stop(mut h.worker)?
+    }
+}
+
+test "raw JSON reply bytes are capped before conversion" {
+    provide { std.sys.Host } {
+        let h = fixture("await Tools.search({})")?
+        defer cleanup(move h)
+        for size in [16384u64, 16385u64] {
+            let start = request(mut h.worker, tool_program(h.source, SEARCH_TOOLS))?
+            assert start.status == "waiting"
+            let spaces = std.text.repeat(" ", size - 2)
+            let line = send(mut h.worker, "{\"op\":\"resume\",\"id\":1,\"value\":{$spaces}}\n")?
+            if size == 16384 { assert done_json(line)? == "{}" }
+            else { assert std.json.decode<Event>(line)?.code == "snapshot_limit" }
+        }
+        stop(mut h.worker)?
+    }
+}
+
+test "legacy allow order still restores the synchronous builtin protocol" {
+    provide { std.sys.Host } {
+        let h = fixture("Tools.lookup(7)")?
+        defer cleanup(move h)
+        h.allow = ["read", "lookup", "list"]
+        start(mut h)?
+        assert h.current.status == "call" && h.current.name == "lookup" && h.current.id == 1
+        let ticket = key(h)
+        h.allow = ["lookup", "list", "read"]
+        restart(mut h, ticket)?
+        let answer = dispatch(mut h, ticket)?
+        resume(mut h, ticket, answer)?
+        assert h.current.status == "done" && h.current.value == 14 && h.log == ["lookup(7)"]
+        stop(mut h.worker)?
+    }
+}

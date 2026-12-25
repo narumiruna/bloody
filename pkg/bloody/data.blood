@@ -1,0 +1,99 @@
+namespace bloody
+
+priv fn structured(kind: Kind) -> bool {
+    kind is .Object | .Array | .Number | .Bool | .Null | .Json
+}
+
+priv fn data_kind(item: Item) -> Kind {
+    match item {
+        .Scalar(v) => value_kind(v)
+        .Bool(_) => .Bool
+        .Null => .Null
+        .Number(_) => .Number
+        .Array(_) => .Array
+        .Object(_) => .Object
+        _ => .None
+    }
+}
+
+priv fn matches_kind(kind: Kind, item: Item) -> bool {
+    let got = data_kind(item)
+    got == kind || (kind == .Json && got != .None) || (kind == .Number && numeric(got)) ||
+        (kind == .Array && got == .Strings)
+}
+
+priv fn host_argument(m: Machine, id: u64, kind: Kind) -> Value fails { Fault } {
+    if kind == .Strings && m.values[id] is .Array(items) {
+        let texts: Vec<str> = []
+        for item in items {
+            let .Scalar(.Text(text)) = m.values[item] else { fail Fault { code: "argument_type" } }
+            texts.push(text.clone())
+        }
+        return .Strings(move texts)
+    }
+    if !matches_kind(kind, m.values[id]) { fail Fault { code: "argument_type" } }
+    if structured(kind) { return .Json(encode_data(m, id)?) }
+    let .Scalar(v) = m.values[id] else { fail Fault { code: "argument_type" } }
+    v.clone()
+}
+
+priv fn host_result(mut m: Machine, kind: Kind, move v: Value) -> u64 fails { Fault } {
+    if structured(kind) {
+        let .Json(text) = v else { fail Fault { code: "reply_type" } }
+        let id = decode_data(mut m, text)?
+        if !matches_kind(kind, m.values[id]) { fail Fault { code: "reply_type" } }
+        return id
+    }
+    if value_kind(v) != kind { fail Fault { code: "reply_type" } }
+    put(mut m, .Scalar(move v))?
+}
+
+priv fn make_record(mut m: Machine, keys: Vec<str>, ids: Vec<u64>) -> u64 fails { Fault } {
+    let fields: Vec<Entry> = []
+    for i in 0..keys.len() { fields.push(Entry { key: keys[i].clone(), value: ids[i] }) }
+    put(mut m, .Object(move fields))?
+}
+
+priv fn subscript(mut m: Machine, id: u64, idx: u64) -> u64 fails { Fault } {
+    match m.values[idx] {
+        .Scalar(.Text(key)) => {
+            let name = key.clone()
+            field(mut m, id, name)?
+        }
+        .Scalar(.Int(n)) => if n < 0 { 0u64 } else { element(mut m, id, n.to_u64())? }
+        .Scalar(.Count(n)) => element(mut m, id, n)?
+        _ => fail Fault { code: "type" }
+    }
+}
+
+priv fn decimal(item: Item) -> str fails { Fault } {
+    match item {
+        .Scalar(.Int(n)) => "$n"
+        .Scalar(.Count(n)) => "$n"
+        .Number(text) => text.clone()
+        _ => fail Fault { code: "type" }
+    }
+}
+
+priv fn compare_data(m: Machine, left: u64, right: u64, op: Comparison) -> bool fails { Fault } {
+    let a = m.values[left]
+    let b = m.values[right]
+    let order: i32 = if (numeric(data_kind(a)) || a is .Number) && (numeric(data_kind(b)) || b is .Number) {
+        compare_numbers(decimal(a)?, decimal(b)?)?
+    } else if a is .Scalar(.Text(x)) && b is .Scalar(.Text(y)) {
+        if x == y { 0 } else if x < y { -1 } else { 1 }
+    } else {
+        if op != .Eq && op != .Ne { fail Fault { code: "type" } }
+        let equal = left == right || (a is .Bool(x) && b is .Bool(y) && x == y) ||
+            (a is .Null && b is .Null) || (a is .Scalar(.None) && b is .Scalar(.None))
+        if equal { 0 } else { 1 }
+    }
+    match op {
+        .Eq => order == 0
+        .Ne => order != 0
+        .Lt => order < 0
+        .Le => order <= 0
+        .Gt => order > 0
+        .Ge => order >= 0
+    }
+}

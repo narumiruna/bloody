@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
+        with:
+          version: 0.0.22
+      - run: blood check
+      - run: blood build cli.main
+      - run: blood build host.main
+      - run: blood test
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 26.15.1
+      - name: Test native and WASI CLI parity
+        run: |
+          out=$(mktemp -d)
+          trap 'rm -rf -- "$out"' EXIT
+          blood build cli.main --target wasm32-wasip1 -o "$out/cli.wasm"
+          node scripts/wasi-smoke.mjs ./cli "$out/cli.wasm"

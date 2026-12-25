@@ -1,0 +1,183 @@
+namespace host
+
+priv fn error_code<T>(move result: Result<T, Failure>) -> str {
+    match move result { .Err(e) => e.code.clone(), .Ok(_) => "" }
+}
+
+test "lookup resumes at either call without replay" {
+    provide { std.sys.Host } {
+        let cases: Vec<Vec<u64>> = [[], [1], [2], [1, 2]]
+        for pauses in cases {
+            let h = fixture(example("lookup")?)?
+            defer cleanup(move h)
+            assert run(mut h, pauses)? == 44
+            assert h.log == ["lookup(7)", "lookup(15)"]
+            assert h.first == [0, 2, 8]
+            assert h.steps == [2, 8, 9]
+            assert h.restores == pauses.len()
+            let stale = Key { run: h.run_id, call: 1 }
+            assert error_code(try restart(mut h, stale)) == "stale_snapshot"
+        }
+    }
+}
+
+test "preflight failure after a valid call dispatches nothing" {
+    provide { std.sys.Host } {
+        for tail in ["Tools.nope(1)", "Tools.lookup(\"7\")", "1 * 2"] {
+            let h = fixture("let x = Tools.lookup(7)\n$tail")?
+            defer cleanup(move h)
+            assert (try run(mut h, [])).is_err()
+            assert h.current.status == "failed"
+            assert h.current.at >= 24
+            assert h.log.is_empty()
+        }
+    }
+}
+
+test "filter keeps its cursor and accumulator through each restart" {
+    provide { std.sys.Host } {
+        let cases: Vec<Vec<u64>> = [[], [3], [1, 2, 3, 4]]
+        for pauses in cases {
+            let h = fixture(example("filter")?)?
+            defer cleanup(move h)
+            assert run(mut h, pauses)? == 2
+            assert h.log == ["list(null)", "read(\"a\")", "read(\"b\")", "read(\"c\")"]
+            assert h.first == [0, 1, 9, 9, 9]
+            assert h.steps == [1, 9, 18, 23, 31]
+            assert h.restores == pauses.len()
+        }
+        let h = fixture(example("filter")?)?
+        defer cleanup(move h)
+        h.paths = []
+        assert run(mut h, [1])? == 0
+        assert h.log == ["list(null)"]
+    }
+}
+
+test "missing and revoked grants prevent restore, dispatch and resume" {
+    provide { std.sys.Host } {
+        let denied = fixture(example("filter")?)?
+        defer cleanup(move denied)
+        denied.allow = ["list"]
+        assert error_code(try run(mut denied, [])) == "unknown_tool"
+        assert denied.log.is_empty()
+        for action in ["restart", "dispatch", "resume"] {
+            let h = fixture(example("filter")?)?
+            defer cleanup(move h)
+            start(mut h)?
+            let listing = key(h)
+            let answer = dispatch(mut h, listing)?
+            resume(mut h, listing, answer)?
+            let read = key(h)
+            h.allow = ["list"]
+            let code = if action == "restart" { error_code(try restart(mut h, read)) }
+                       else if action == "dispatch" { error_code(try dispatch(mut h, read)) }
+                       else { error_code(try resume(mut h, read, value("late"))) }
+            assert code == "denied"
+            assert h.log == ["list(null)"]
+            assert !h.pending
+            stop(mut h.worker)?
+        }
+    }
+}
+
+test "stale tickets do not advance; bad types, errors and cancellation terminate" {
+    provide { std.sys.Host } {
+        for pair in [(value("bad"), "reply_type"), ("\"error\":true", "tool_error"), ("\"cancel\":true", "cancelled")] {
+            let h = fixture(example("filter")?)?
+            defer cleanup(move h)
+            start(mut h)?
+            let ticket = key(h)
+            for stale in [Key { run: std.u64.MAX, call: 1 }, Key { run: h.run_id, call: 2 }] {
+                assert error_code(try resume(mut h, stale, "\"value\":[]")) == "stale_reply"
+            }
+            restart(mut h, ticket)?
+            resume(mut h, ticket, pair.0)?
+            assert h.current.code == pair.1
+            assert !h.pending
+            let late = request(mut h.worker, r#"{"op":"resume","id":1,"value":[]}"#)?
+            assert late.code == "stale_reply"
+            assert h.log.is_empty()
+            stop(mut h.worker)?
+        }
+    }
+}
+
+test "model stream contains only the numeric answer" {
+    provide { std.sys.Host } {
+        for pair in [("lookup", "44\n"), ("filter", "2\n")] {
+            let cmd = std.sys.command("./host")
+            cmd.args.push(pair.0.clone())
+            cmd.timeout_ns = 10000000000
+            let out = std.sys.Process.run(cmd)?
+            assert out.stdout == pair.1
+            assert out.stderr.is_empty()
+        }
+    }
+}
+
+test "a rejected read ends the workflow" {
+    provide { std.sys.Host } {
+        let source = example("filter")?.replace("Tools.read(path)", "Tools.read(\"missing\")")
+        let h = fixture(source)?
+        defer cleanup(move h)
+        assert error_code(try run(mut h, [2])) == "tool_error"
+        assert h.log == ["list(null)", "read(\"missing\")"]
+        assert !h.pending
+    }
+}
+
+test "the same deadline covers worker restarts and tool wait" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        let h = fixture(example("lookup")?, 250000000)?
+        defer cleanup(move h)
+        let deadline = h.worker.deadline
+        start(mut h)?
+        let one = key(h)
+        std.sys.Clock.Test.advance(std.time.millis(50))
+        restart(mut h, one)?
+        let answer = dispatch(mut h, one)?
+        resume(mut h, one, answer)?
+        let two = key(h)
+        restart(mut h, two)?
+        assert h.worker.deadline == deadline
+        assert remaining(h.worker)? == 200000000
+        std.sys.Clock.Test.advance(std.time.millis(201))
+        assert error_code(try resume(mut h, two, value(30i32))) == "deadline"
+        assert error_code(try resume(mut h, two, value(30i32))) == "stale_reply"
+        assert h.log == ["lookup(7)"]
+        assert !h.pending && h.worker.child.is_none()
+    }
+}
+
+priv fn check_limits(h: Fixture) needs { std.sys.Fs } fails { Failure } {
+    let .Some(child) = h.worker.child else { fail Failure { code: "no_worker" } }
+    let limits = std.sys.Fs.read_text("/proc/${child.pid()}/limits") ?? fail Failure { code: "limits" }
+    let rows = [std.text.join(std.text.split_whitespace(line), " ") for line in limits.lines()]
+    for expected in ["Max cpu time 2 2 seconds", "Max core file size 0 0 bytes",
+                     "Max open files 32 32 files", "Max address space 268435456 268435456 bytes"] {
+        if !rows.contains(expected) { fail Failure { code: expected.clone() } }
+    }
+}
+
+test "the original and replacement workers have the same OS resource limits" {
+    provide { std.sys.Host } {
+        let h = fixture(example("lookup")?)?
+        defer cleanup(move h)
+        start(mut h)?
+        check_limits(h)?
+        let ticket = key(h)
+        restart(mut h, ticket)?
+        check_limits(h)?
+        stop(mut h.worker)?
+    }
+}
+
+test "a worker blocked waiting for a complete line times out and is reaped" {
+    provide { std.sys.Host } {
+        let h = fixture("", 100000000)?
+        defer cleanup(move h)
+        assert error_code(try send(mut h.worker, "{")) == "deadline"
+        assert h.worker.child.is_none()
+    }
+}

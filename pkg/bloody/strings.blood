@@ -1,0 +1,100 @@
+namespace bloody
+
+// Preview the exact scalar cost before allocating. put charges it once when
+// the result enters the graph. Only a split adds per-string headers.
+priv fn string_budget(mut state: State, bytes: u64, visits: u64 = 0, parts: u64 = 0) fails { Fault } {
+    if bytes > MAX_STRING { fail Fault { code: "string_limit" } }
+    let used = state.used
+    charge(mut used, state.limits, 8 + parts * 8 + bytes)?
+    if visits > state.limits.steps - state.steps { fail Fault { code: "step_limit" } }
+    state.steps = state.steps + visits
+}
+
+// evaluate converts a script type fault into a catchable TypeError.
+priv fn required_text(values: Vec<Item>, id: u64) -> view str fails { Fault } {
+    let .Scalar(.Text(text)) = values[id] else { fail Fault { code: "type" } }
+    text
+}
+
+priv fn split_text(mut state: State, text: str, sep: str) -> Value fails { Fault } {
+    let matches = std.text.count(text, sep)
+    let count = if sep.is_empty() { std.text.char_count(text) } else { matches + 1 }
+    if count > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+    string_budget(mut state, text.len() - matches * sep.len(), count, count)?
+    if !sep.is_empty() { return .Strings(text.split(sep)) }
+    let parts = Vec.with_capacity<str>(count)
+    for scalar in text.chars() { parts.push(std.text.from_scalar(scalar)) }
+    .Strings(move parts)
+}
+
+priv fn replace_text(mut state: State, text: str, needle: str, replacement: str) -> Value fails { Fault } {
+    if needle.is_empty() { fail Fault { code: "type" } }
+    // count and replace both consume non-overlapping matches left to right.
+    let matches = std.text.count(text, needle)
+    let size = text.len() - matches * needle.len() + matches * replacement.len()
+    string_budget(mut state, size, matches)?
+    .Text(text.replace(needle, replacement))
+}
+
+priv fn trim_text(mut state: State, text: str) -> Value fails { Fault } {
+    // std.text.trim_view strips only ASCII whitespace. Keep the byte span
+    // from the first through the last non-White_Space Unicode scalar.
+    let start = 0u64
+    let end = 0u64
+    for pair in std.text.char_indices(text) {
+        let (at, scalar) = pair
+        if std.text.is_whitespace(scalar) { continue }
+        if end == 0 { start = at }
+        end = at + std.text.scalar_len(text.byte(at))
+    }
+    string_budget(mut state, end - start)?
+    .Text(text[start..end].clone())
+}
+
+// Borrow both representations without materializing a second list or
+// copying repeated references before their total byte cost is known.
+priv fn join_part(values: Vec<Item>, receiver: u64, i: u64) -> view str fails { Fault } {
+    match values[receiver] {
+        .Scalar(.Strings(items)) => items[i]
+        .Array(ids) => required_text(values, ids[i])?
+        _ => fail Fault { code: "type" }
+    }
+}
+
+priv fn join_text(mut m: Machine, receiver: u64, separator: u64) -> Value fails { Fault } {
+    let sep = required_text(m.values, separator)?
+    let count = array_length(m, receiver)?
+    if count > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+    let size = if count == 0 { 0u64 } else { (count - 1) * sep.len() }
+    for i in 0..count { size = size + join_part(m.values, receiver, i)?.len() }
+    string_budget(mut m.state, size, count)?
+    let out = std.text.Builder.with_capacity(size)
+    for i in 0..count {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(join_part(m.values, receiver, i)?)
+    }
+    .Text(out.finish())
+}
+
+priv fn owned_text(values: Vec<Item>, id: u64) -> str fails { Fault } {
+    let .Scalar(.Text(text)) = values[id] else { fail Fault { code: "type" } }
+    text.clone()
+}
+
+priv fn string_call(mut m: Machine, method: Method, receiver: u64, args: Vec<u64>) -> Outcome fails { Fault } {
+    let first = argument(args, 0)
+    let result = if method is .JoinText { join_text(mut m, receiver, first)? } else {
+        let text = owned_text(m.values, receiver)?
+        match method {
+            .Trim => trim_text(mut m.state, text)?
+            .Split => split_text(mut m.state, text, owned_text(m.values, first)?)?
+            .Replace => {
+                let needle = owned_text(m.values, first)?
+                let replacement = owned_text(m.values, argument(args, 1))?
+                replace_text(mut m.state, text, needle, replacement)?
+            }
+            _ => fail Fault { code: "instruction" }
+        }
+    }
+    Outcome { value: put(mut m, .Scalar(move result))? }
+}

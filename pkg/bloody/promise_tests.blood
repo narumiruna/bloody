@@ -1,0 +1,232 @@
+namespace bloody
+
+priv fn result_of(src: str, limits: Limits = Limits {}) -> Event fails { Fault } {
+    let (_, event) = start(compile(src, [])?, limits)
+    move event
+}
+
+test "self references and known Promise shapes cannot escape validation" {
+    assert result_of("let p = Promise.try(() => { for x in p {} }); p.catch(() => 0)")? == Event.Done(.Int(0))
+    for value in ["Promise.resolve(\"bad\")", "Promise.resolve([1])", "Promise.all([])", "Promise.allSettled([])"] {
+        let .Err(e) = try compile("await Tools.lookup(1); Tools.lookup(await $value)", lookup_tools()) else { assert false; return }
+        assert e.code == "argument_type"
+    }
+}
+
+test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
+    let src = "Tools.lookup(1); await Tools.lookup(2)"
+    let (run, _) = start(compile(src, lookup_tools())?)
+    let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+    assert restored.resume(1, .Error)? == Event.Failed("tool_error")
+    assert !restored.accepts(2)
+    assert result_of("let p = Promise.reject(7); Promise.resolve().then(() => p.catch(e => e))")? == Event.Done(.Int(7))
+    assert result_of("Promise.reject(1); 2")? == Event.Failed("unhandled_rejection")
+    let (worker, _) = start(compile("Tools.lookup(1).then(x => x + 1)", lookup_tools())?)
+    let prev = worker.next_pc()
+    assert worker.resume(1, .Ok(.Int(10)))? == Event.Done(.Int(11))
+    assert worker.first_pc() != prev
+}
+
+test "constructor invokes its executor now, ignores its return and only settles once" {
+    let source = r#"let n = 0
+let p = new Promise((resolve, reject) => { n = 8; resolve(2); reject(7); throw 9 })
+let before = n
+before + await p"#
+    assert result_of(source)? == Event.Done(.Int(10))
+    assert result_of("new Promise(() => 1)")? == Event.Waiting([])
+    assert result_of("new Promise(() => {throw 7}).catch(x => x + 1)")? == Event.Done(.Int(8))
+    assert result_of("Promise.resolve().then().finally()")? == Event.Done(.None)
+}
+
+test "withResolvers locks on adoption, supports detached calls and rejects direct cycles" {
+    let src = r#"let {promise, resolve, reject} = Promise.withResolvers()
+resolve(Tools.lookup(1))
+reject(2)
+resolve(3)
+promise"#
+    let (run, waiting) = start(compile(src, lookup_tools())?)
+    assert waiting is .Waiting && run.pending_ids() == [1]
+    let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+    assert restored.resume(1, .Ok(.Int(42)))? == Event.Done(.Int(42))
+    assert result_of("let d = Promise.withResolvers(); d.reject(5); d.promise.catch(x => x)")? == Event.Done(.Int(5))
+    assert result_of("let d = Promise.withResolvers(); d.resolve(d.promise); d.promise.catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+    assert result_of("let p = Promise.resolve().then(() => p); p.catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+}
+
+test "Promise.try runs now with arguments, catches throws and adopts returned promises" {
+    let src = r#"let n = 0
+let p = Promise.try((a, b) => {n = a + b; return Promise.resolve(n + 1)}, 4, 5)
+let before = n
+before + await p"#
+    assert result_of(src)? == Event.Done(.Int(19))
+    assert result_of("Promise.try(() => {throw 17}).then(null, x => x + 1)")? == Event.Done(.Int(18))
+    assert result_of("Promise.try(1).catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+    assert result_of("Promise.try(x => x + 1, null).catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+    assert result_of("Promise.try(x => x + 1, 2147483647).catch(() => 0)")? == Event.Failed("overflow")
+}
+
+test "reactions and await use a FIFO and see live closure bindings" {
+    let src = r#"let n = 0
+let p = Promise.resolve(1)
+let a = p.then(x => { n = n + x; return n }).then(x => n + x)
+let b = p.then(x => { n = n + 4; return n })
+n = 10
+let before = n
+await 0
+[before, n, await a, await b]"#
+    assert result_of(src)? == Event.Done(.Json("[10,15,26,15]"))
+    assert result_of("Promise.reject(2).then(8, 9).catch(x => {throw x + 1}).catch(x => x)")? == Event.Done(.Int(3))
+    assert result_of("Promise.resolve(2).then(x => Promise.resolve(x + 3)).then(y => y + 1)")? == Event.Done(.Int(6))
+}
+
+test "finally waits for cleanup, passes through both outcomes, and can override them" {
+    for src in ["Promise.resolve(7).finally(() => Tools.lookup(1))", "Promise.reject(7).finally(() => Tools.lookup(1)).catch(x => x)"] {
+        let (run, waiting) = start(compile(src, lookup_tools())?)
+        assert waiting is .Waiting
+        let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+        assert restored.resume(1, .Ok(.Int(42)))? == Event.Done(.Int(7))
+    }
+    assert result_of("Promise.resolve(1).finally(() => {throw 8}).catch(x => x)")? == Event.Done(.Int(8))
+    assert result_of("Promise.reject(1).finally(() => Promise.reject(9)).catch(x => x)")? == Event.Done(.Int(9))
+}
+
+test "all preserves input order and repeated references and fails fast on tool rejection" {
+    let src = "let p = Tools.lookup(1); Promise.all([p, 7, Tools.lookup(3), p])"
+    let (run, initial) = start(compile(src, lookup_tools())?)
+    assert initial == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(1) }, Call { id: 2, name: "lookup", arg: .Int(3) }])
+    let old = run.dump()?
+    assert old.starts_with("P1:")
+    assert (try run.resume(3, .Error)).is_err() && run.dump()? == old
+    let early = restore(compile(src, lookup_tools())?, old)?
+    assert early.resume(2, .Error)? == Event.Failed("tool_error")
+    assert (try early.resume(1, .Ok(.Int(2)))).is_err()
+    assert run.resume(2, .Ok(.Int(6)))? == Event.Waiting([])
+    let partial = run.dump()?
+    let restored = restore(compile(src, lookup_tools())?, partial)?
+    assert restored.dump()? == partial && restored.pending_ids() == [1]
+    assert (try restored.resume(2, .Error)).is_err() && restored.dump()? == partial
+    assert restored.resume(1, .Ok(.Int(2)))? == Event.Done(.Json("[2,7,6,2]"))
+    assert restored.pending_ids().is_empty() && (try restored.dump()).is_err()
+}
+
+test "allSettled returns typed records and keeps failures in their input positions" {
+    let src = "Promise.allSettled([Tools.lookup(1),Tools.lookup(2),3])"
+    let (run, _) = start(compile(src, lookup_tools())?)
+    assert run.resume(2, .Error)? == Event.Waiting([])
+    let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+    let json = r#"[{"status":"fulfilled","value":4},{"status":"rejected","reason":"tool_error"},{"status":"fulfilled","value":3}]"#
+    assert restored.resume(1, .Ok(.Int(4)))? == Event.Done(.Json(json))
+    let check = r#"let r = await Promise.allSettled([Promise.reject(3),4])
+if r[0].status.contains("rejected") {return r[0].reason + r[1].value}
+0"#
+    assert result_of(check)? == Event.Done(.Int(7))
+}
+
+test "any waits for one fulfillment or exposes AggregateError.errors in input order" {
+    let src = "Promise.any([Tools.lookup(1), Tools.lookup(2)]).catch(e => e.errors)"
+    let (run, _) = start(compile(src, lookup_tools())?)
+    assert run.resume(2, .Error)? == Event.Waiting([])
+    assert run.resume(1, .Ok(.Int(23)))? == Event.Done(.Int(23))
+    let all_bad = "Promise.any([Tools.lookup(1).catch(() => {throw 3}),Tools.lookup(2).catch(() => {throw 9})]).catch(e => [e.name,e.errors])"
+    let (failed, _) = start(compile(all_bad, lookup_tools())?)
+    assert failed.resume(2, .Error)? == Event.Waiting([])
+    let restored = restore(compile(all_bad, lookup_tools())?, failed.dump()?)?
+    assert restored.resume(1, .Error)? == Event.Done(.Json(r#"["AggregateError",[3,9]]"#))
+}
+
+test "race rejects on the first error but does not cancel a loser the script still uses" {
+    let src = "let p = Tools.lookup(1); let w = await Promise.race([p, Tools.lookup(2)]).catch(() => 7); w + await p"
+    let (run, _) = start(compile(src, lookup_tools())?)
+    assert run.resume(2, .Error)? == Event.Waiting([])
+    assert run.pending_ids() == [1]
+    let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+    assert restored.resume(1, .Ok(.Int(4)))? == Event.Done(.Int(11))
+    assert result_of("Promise.race([Promise.reject(1),2]).catch(x => x)")? == Event.Done(.Int(1))
+}
+
+test "empty iterables and non-iterables are distinct" {
+    assert result_of("Promise.all([])")? == Event.Done(.Json("[]"))
+    assert result_of("Promise.allSettled([])")? == Event.Done(.Json("[]"))
+    assert result_of("Promise.race([])")? == Event.Waiting([])
+    assert result_of("Promise.any([])")? == Event.Failed("aggregate_error")
+    assert result_of("Promise.any([]).catch(e => e.errors.length)")? == Event.Done(.Int(0))
+    assert result_of("Promise.all(3).catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+    assert result_of(r#"Promise.all("中a")"#)? == Event.Done(.Json(r#"["中","a"]"#))
+}
+
+test "async map suspends independent frames and restores distinct captures" {
+    let src = r#"let paths = await Tools.list()
+let docs = await Promise.all(paths.map(async (path, i) => {
+    let doc = await Tools.read(path)
+    if doc.contains("TODO") { return i + 1 }
+    return 0
+}))
+let n = 0
+for hit in docs { n = n + hit }
+n"#
+    let (run, _) = start(compile(src, files())?)
+    let batch = run.resume(1, .Ok(.Strings(["a", "b", "c"])))?
+    assert batch == Event.Waiting([Call { id: 2, name: "read", arg: .Text("a") }, Call { id: 3, name: "read", arg: .Text("b") }, Call { id: 4, name: "read", arg: .Text("c") }])
+    for id in [4u64, 2u64, 3u64] {
+        run = restore(compile(src, files())?, run.dump()?)?
+        let event = run.resume(id, .Ok(.Text(if id == 2 { "ok" } else { "TODO" })))?
+        if id == 3 { assert event == Event.Done(.Int(5)) }
+        else { assert event == Event.Waiting([]) }
+    }
+}
+
+test "preflight checks callbacks before dispatch and leaves synchronous scripts alone" {
+    for tail in ["Promise.unknown(1)", "p.then(x => Tools.bad(x))", "p.then(() => Tools.lookup(\"x\"))", "p.then(x => await x)", "Promise.all()", "await Tools.lookup(p)", "Promise.try(() => missing)"] {
+        assert (try compile("let p = Tools.lookup(1); $tail", lookup_tools())).is_err()
+    }
+    let (run, event) = start(compile(r#"let await = "Promise.resolve(42) =>"; Tools.lookup(1)"#, lookup_tools())?)
+    assert event is .ToolCall && !run.is_async() && run.dump()?.starts_with("B1:")
+    assert (try compile("${std.text.repeat("await ", MAX_DEPTH + 1)}1", [])).is_err()
+    assert (try compile("Promise.all([${std.text.repeat("1,", MAX_ITEMS + 1)}])", [])).is_err()
+}
+
+test "partial replies do not reset steps or memory and oversize snapshots never dispatch" {
+    let src = "Promise.all([Tools.lookup(1), Tools.lookup(2)])"
+    let (base, _) = start(compile(src, lookup_tools())?)
+    assert base.resume(1, .Ok(.Int(1)))? == Event.Waiting([])
+    let at_pause = Limits { steps: base.steps(), bytes: base.used() }
+    for pair in [(Limits { steps: at_pause.steps }, "step_limit"), (Limits { bytes: at_pause.bytes }, "memory_limit")] {
+        let (run, _) = start(compile(src, lookup_tools())?, pair.0)
+        assert run.resume(1, .Ok(.Int(1)))? == Event.Waiting([])
+        let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+        assert restored.steps() == at_pause.steps && restored.used() == at_pause.bytes
+        assert restored.resume(2, .Ok(.Int(2)))? == Event.Failed(pair.1.clone())
+    }
+    let (large, _) = start(compile("let paths = await Tools.list(); Tools.read(paths[0])", files())?)
+    let paths: Vec<str> = [std.text.repeat("x", MAX_STRING) for _ in 0..16]
+    assert large.resume(1, .Ok(.Strings(move paths)))? == Event.Failed("snapshot_limit")
+    assert !large.accepts(2) && (try large.dump()).is_err()
+}
+
+test "a callback can recover from a tool error but cannot dispatch a bad dynamic argument" {
+    let (run, _) = start(compile("Tools.lookup(1).catch(() => 6).then(x => Tools.lookup(x))", lookup_tools())?)
+    assert run.resume(1, .Error)? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(6) }])
+    assert run.resume(2, .Ok(.Int(12)))? == Event.Done(.Int(12))
+    let (bad, _) = start(compile("Tools.lookup(1).then(x => Tools.lookup([x][9]))", lookup_tools())?)
+    assert bad.resume(1, .Ok(.Int(1)))? == Event.Failed("argument_type")
+    assert bad.call_id() == 1 && bad.pending_ids().is_empty()
+}
+
+test "budgets, invalid replies and cancellation cannot be caught as promise errors" {
+    let src = "Promise.all([Tools.lookup(1),Tools.lookup(2)]).catch(() => 1)"
+    for pair in [(Limits { calls: 1 }, "call_limit"), (Limits { steps: 1 }, "step_limit"), (Limits { bytes: 1 }, "memory_limit")] {
+        let (run, event) = start(compile(src, lookup_tools())?, pair.0)
+        assert event == Event.Failed(pair.1.clone()) && !run.accepts(1)
+    }
+    let (run, _) = start(compile(src, lookup_tools())?)
+    let saved = run.dump()?
+    let other = restore(compile(src, lookup_tools())?, saved)?
+    assert other.resume(2, .Ok(.Text("bad")))? == Event.Failed("reply_type")
+    assert run.resume(2, .Cancel)? == Event.Failed("cancelled")
+    assert !run.accepts(1) && !other.accepts(1)
+    assert result_of("Promise.all([1,2])", Limits { output: 4 })? == Event.Failed("output_limit")
+    assert result_of("Promise.all([1,2])", Limits { output: 5 })? == Event.Done(.Json("[1,2]"))
+    assert result_of("let f = x => f(x); f(0)")? == Event.Failed("depth_limit")
+    assert (try restore(compile(src, lookup_tools())?, saved.replace("P1:", "B1:"))).is_err()
+    assert (try restore(compile("$src ", lookup_tools())?, saved)).is_err()
+}

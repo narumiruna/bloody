@@ -1,0 +1,166 @@
+namespace bloody
+
+// Count JSON values, not keys. Each occurrence in the expanded document counts.
+priv const MAX_DATA_NODES: u64 = 1024
+priv const MAX_DECIMAL_EXPONENT: i32 = 10000
+
+priv fn count_data_node(mut nodes: u64) fails { Fault } {
+    if nodes >= MAX_DATA_NODES { fail Fault { code: "node_limit" } }
+    nodes = nodes + 1
+}
+
+priv fn unique_data_key(previous: [Entry], key: str) fails { Fault } {
+    for entry in previous {
+        if entry.key == key { fail Fault { code: "duplicate" } }
+    }
+}
+
+@derive(Copy)
+priv enum NumberToken {
+    Int { n: i32 }
+    Count { n: u64 }
+    Raw { end: u64, exponent: i32 }
+}
+
+// Require one unpadded RFC 8259 token. Floats only check the finite range of
+// fractional/exponent tokens. They never supply stored or compared digits.
+priv fn parse_data_number(text: str) -> NumberToken fails { Fault } {
+    let at = 0u64
+    if text.len() > MAX_STRING || std.json.skip_ws(text, 0) != 0 ||
+       std.json.lex(text, mut at) != .Number || at != text.len() {
+        fail Fault { code: "number" }
+    }
+    let end = text.find("e") ?? (text.find("E") ?? text.len())
+    if end < text.len() || text.contains(".") {
+        let exponent = if end < text.len() {
+            std.num.parse_i32(text[end + 1..]) ?? fail Fault { code: "number" }
+        } else { 0i32 }
+        if exponent < -MAX_DECIMAL_EXPONENT || exponent > MAX_DECIMAL_EXPONENT {
+            fail Fault { code: "number" }
+        }
+        let n = std.num.parse_f64(text) ?? fail Fault { code: "number" }
+        if !std.f64.is_finite(n) { fail Fault { code: "number" } }
+        return .Raw { end, exponent }
+    }
+    if text.starts_with("-") {
+        let n = std.num.parse_i64(text) ?? fail Fault { code: "number" }
+        if n >= std.i32.MIN.to_i64() { return .Int(n.to_i32()) }
+        return .Raw { end, exponent: 0 }
+    }
+    let n = std.num.parse_u64(text) ?? fail Fault { code: "number" }
+    if n <= std.i32.MAX.to_u64() { return .Int(n.to_i32()) }
+    .Count(n)
+}
+
+priv fn number_item(text: str) -> Item fails { Fault } {
+    match parse_data_number(text)? {
+        .Int(n) => .Scalar(.Int(n))
+        .Count(n) => .Scalar(.Count(n))
+        .Raw { .. } => .Number(text.clone())
+    }
+}
+
+// Nonzero magnitude = 0.<digits> * 10^order. Removing trailing zeroes
+// makes lexicographic digit order exact even when one string is a prefix.
+priv struct DecimalParts { sign: i32, order: i32, digits: str }
+
+priv fn decimal_parts(text: str) -> DecimalParts fails { Fault } {
+    let (end, exponent) = match parse_data_number(text)? {
+        .Raw { end, exponent } => (end, exponent)
+        _ => (text.len(), 0i32)
+    }
+    let negative = text.starts_with("-")
+    let start = if negative { 1u64 } else { 0u64 }
+    let mantissa = text[start..end].clone()
+    let point = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    let first = 0u64
+    while first < digits.len() && digits.byte(first) == '0' { first = first + 1 }
+    if first == digits.len() { return DecimalParts { sign: 0, order: 0, digits: "" } }
+    // Both offsets are at most MAX_STRING; the exponent was bounded above.
+    let order = exponent + point.to_i32() - first.to_i32()
+    DecimalParts { sign: if negative { -1 } else { 1 }, order, digits: digits.trim_matches("0") }
+}
+
+priv fn compare_numbers(left: str, right: str) -> i32 fails { Fault } {
+    let a = decimal_parts(left)?
+    let b = decimal_parts(right)?
+    if a.sign != b.sign { return if a.sign < b.sign { -1 } else { 1 } }
+    if a.order != b.order { return if a.order < b.order { -a.sign } else { a.sign } }
+    if a.digits == b.digits { return 0 }
+    if a.digits < b.digits { -a.sign } else { a.sign }
+}
+
+// Pull supplies validated, unquoted spans. Bound each append, including
+// surrogate pairs, rather than allocating the size of the escaped spelling.
+priv fn data_string(raw: [u8]) -> str fails { Fault } {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < raw.len {
+        let end = std.json.find_escape(raw, i)
+        if end - i > MAX_STRING - out.len() { fail Fault { code: "string_limit" } }
+        out.push_utf8(raw[i..end]) ?? fail Fault { code: "json" }
+        if end == raw.len { break }
+        let esc = std.json.decode_escape_at(raw, end, .Reject) ?? fail Fault { code: "json" }
+        let scalar = std.text.from_scalar(esc.cp)
+        if scalar.len() > MAX_STRING - out.len() { fail Fault { code: "string_limit" } }
+        out.push_str(scalar)
+        i = esc.next
+    }
+    out.finish()
+}
+
+priv fn decode_node(mut m: Machine, mut input: std.json.Pull, depth: u64, mut nodes: u64) -> u64 fails { Fault, std.json.Bad } {
+    count_data_node(mut nodes)?
+    let kind = input.peek_kind()?
+    if (kind is .Array | .Object) && depth >= MAX_DEPTH { fail Fault { code: "depth_limit" } }
+    let item: Item = match kind {
+        .Null => { input.read_null()?; .Null }
+        .Bool => .Bool(input.read_bool()?)
+        .Str => .Scalar(.Text(data_string(input.read_str_raw()?)?))
+        .Number => {
+            let raw = input.read_raw()?
+            if raw.len > MAX_STRING { fail Fault { code: "number" } }
+            let text = std.text.from_utf8_slice(raw) ?? fail Fault { code: "json" }
+            number_item(text)?
+        }
+        .Array => {
+            input.enter_array()?
+            let items: Vec<u64> = []
+            while input.next_elem_kind()?.is_some() {
+                if items.len() >= MAX_ITEMS { fail Fault { code: "collection_limit" } }
+                items.push(decode_node(mut m, mut input, depth + 1, mut nodes)?)
+            }
+            .Array(move items)
+        }
+        .Object => {
+            input.enter_object()?
+            let fields: Vec<Entry> = []
+            while input.next_field_key()? is .Some(raw) {
+                if fields.len() >= MAX_ITEMS { fail Fault { code: "collection_limit" } }
+                let key = data_string(raw)?
+                unique_data_key(fields, key)?
+                let value = decode_node(mut m, mut input, depth + 1, mut nodes)?
+                fields.push(Entry { key, value })
+            }
+            .Object(move fields)
+        }
+    }
+    put(mut m, move item)?
+}
+
+priv fn decode_data(mut m: Machine, text: str) -> u64 fails { Fault } {
+    if text.len() > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+    // A bad child or trailing document must not leave a partial reply behind.
+    let before = m.values.len()
+    let used = m.state.used
+    errdefer { m.values.truncate(before); m.state.used = used }
+    let input = std.json.Pull.with_surrogates(text, .Reject)
+    let nodes = 0u64
+    let id = try { decode_node(mut m, mut input, 0, mut nodes)? } catch {
+        std.json.Bad { at, .. } => fail Fault { code: "json", at }
+        _ => ?
+    }
+    if !input.at_end() { fail Fault { code: "json", at: input.offset() } }
+    id
+}

@@ -1,0 +1,77 @@
+namespace bloody
+
+@derive(Copy, Eq, std.Json)
+pub enum Kind { None, I32, U64, Str, Strings, Object, Array, Bool, Number, Null, Json }
+
+@derive(std.Json)
+pub struct Tool { name: str, input: Kind, output: Kind }
+
+@derive(Eq, std.Json)
+pub enum Value { None, Int { n: i32 }, Count { n: u64 }, Text { s: str }, Strings { items: Vec<str> }, Json { text: str } }
+
+priv fn value_kind(v: Value) -> Kind {
+    match v { .None => .None, .Json(_) => .Json, .Int(_) => .I32, .Count(_) => .U64, .Text(_) => .Str, .Strings(_) => .Strings }
+}
+
+pub struct Fault { code: str, at: u64 = 0 }
+
+@derive(Copy, Eq, std.Json)
+priv enum Join { All, Settled, Any, Race }
+
+@derive(Copy)
+priv enum Method {
+    Resolve, Reject, Try, New, WithResolvers, Combine { kind: Join }
+    Then, Catch, Finally, Apply, Map, Filter, Find, Reduce, Contains, Split, Replace, Trim, JoinText
+}
+
+@derive(Copy, Eq)
+priv enum Comparison { Eq, Ne, Lt, Le, Gt, Ge }
+
+priv enum Command {
+    Data { item: Item }
+    Record { keys: Vec<str> }
+    Not
+    Boolean
+    Compare { kind: Comparison }
+    Short { on: bool, end: u64 }
+    Reserve { slot: u64 }
+    Bind { slot: u64, expected: Kind }
+    Dup
+    Closure { base: u64, count: u64, end: u64, asynchronous: bool }
+    Invoke { method: Method, count: u64 }
+    Array { count: u64 }
+    Index
+    Field { key: str }
+    Await
+    Drop
+    Return { rejected: bool }
+    Branch { end: u64 }
+}
+
+priv enum Op {
+    Push { value: Value }
+    Load { slot: u64 }
+    Store { slot: u64 }
+    Add
+    Call { tool: u64 }
+    Next { list: u64, index: u64, item: u64, end: u64 }
+    Test { needle: str, end: u64 }
+    Jump { to: u64 }
+    Async { command: Command }
+}
+
+pub struct Program {
+    priv key: str
+    priv tools: Vec<Tool>
+    priv code: Vec<Op>
+    priv slots: u64
+    priv promises: bool = false
+    priv catches: Vec<u64> = []
+    priv session: bool = false
+    priv entry: u64 = 0
+    priv globals: Vec<u64> = []
+}
+
+priv fn digest(s: str) -> str {
+    std.enc.hex_32(std.hash.blake3(s))
+}

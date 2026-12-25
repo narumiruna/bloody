@@ -1,0 +1,56 @@
+namespace bloody
+
+priv const LOOKUP: str = "let first = Tools.lookup(7)\nfirst + Tools.lookup(first + 1)"
+
+priv fn lookup_tools() -> Vec<Tool> { [Tool { name: "lookup", input: .I32, output: .I32 }] }
+
+priv fn lookup(n: i32) -> i32 { n * 2 }
+
+test "dependent calls match trusted Blood and reject stale replies without advancing" {
+    let first = lookup(7)
+    let expected = first + lookup(first + 1)
+    let (run, call) = start(compile(LOOKUP, lookup_tools())?)
+    assert call == Event.ToolCall { id: 1, name: "lookup", arg: .Int(7) }
+    let snapshot = run.dump()?
+    assert (try run.resume(2, .Ok(.Int(999)))).is_err()
+    assert run.dump()? == snapshot
+    assert run.resume(1, .Ok(.Int(14)))? == Event.ToolCall { id: 2, name: "lookup", arg: .Int(15) }
+    let second = run.dump()?
+    assert (try run.resume(1, .Ok(.Int(14)))).is_err()
+    assert run.dump()? == second
+    assert run.resume(2, .Ok(.Int(30)))? == Event.Done(.Int(expected))
+    assert expected == 44
+    assert (try run.resume(2, .Ok(.Int(30)))).is_err()
+    assert (try run.dump()).is_err()
+}
+
+test "preflight rejects the whole program with a byte offset before start" {
+    for tail in ["Tools.missing(1)", "Tools.lookup(\"seven\")", "Tools.lookup()", "other", "1 * 2", "std.sys.Fs.read(0)"] {
+        let failure = try compile("let x = Tools.lookup(7)\n$tail", lookup_tools())
+        let .Err(e) = failure else { assert false; return }
+        assert e.at >= 24
+    }
+}
+
+test "errors are terminal and arithmetic cannot trap" {
+    let (run, _) = start(compile(LOOKUP, lookup_tools())?)
+    assert run.resume(1, .Error)? == Event.Failed("tool_error")
+    assert (try run.resume(1, .Ok(.Int(14)))).is_err()
+    let (_, event) = start(compile("2147483647 + 1", [])?)
+    assert event == Event.Failed("overflow")
+}
+
+test "snapshots bind the source, tool signatures and version" {
+    let (run, _) = start(compile(LOOKUP, lookup_tools())?)
+    let data = run.dump()?
+    let restored = restore(compile(LOOKUP, lookup_tools())?, data)?
+    assert restored.dump()? == data
+    assert restored.resume(1, .Ok(.Int(14)))? == run.resume(1, .Ok(.Int(14)))?
+    assert restored.first_pc() == 2
+    assert (try restore(compile(LOOKUP, lookup_tools())?, data[0..data.len() - 1].clone())).is_err()
+    assert (try restore(compile(LOOKUP, lookup_tools())?, data.replace("B1:", "B2:"))).is_err()
+    assert (try restore(compile("Tools.lookup(7)", lookup_tools())?, data)).is_err()
+    let tools = lookup_tools()
+    tools.push(Tool { name: "extra", input: .None, output: .I32 })
+    assert (try restore(compile(LOOKUP, tools)?, data)).is_err()
+}

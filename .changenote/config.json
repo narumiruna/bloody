@@ -1,0 +1,10 @@
+{
+  "$schema": "https://raw.githubusercontent.com/changenote/changenote/main/schema.json",
+  "packages": {
+    "bloody": {
+      "path": ".",
+      "version_file": "pkg/bloody/package.blood",
+      "additional_version_files": ["apps/cli/package.blood"]
+    }
+  }
+}

@@ -1,0 +1,45 @@
+namespace bloody
+
+test "check source, nesting and literal byte limits before evaluation" {
+    let source = "1${std.text.repeat(" ", MAX_SOURCE - 1)}"
+    assert (try compile(source, [])).is_ok()
+    assert (try compile("$source ", [])).is_err()
+    let deep = "${std.text.repeat("Tools.lookup(", MAX_DEPTH)}1${std.text.repeat(")", MAX_DEPTH)}"
+    assert (try compile(deep, lookup_tools())).is_ok()
+    assert (try compile("Tools.lookup($deep)", lookup_tools())).is_err()
+    let text = std.text.repeat("{", MAX_STRING)
+    assert (try compile("let x = \"$text\"; 1", [])).is_ok()
+    assert (try compile("let x = \"${text}!\"; 1", [])).is_err()
+}
+
+test "oversize replies are terminal even without the CLI" {
+    let (run, _) = start(compile(FILTER, files())?)
+    let values: Vec<str> = ["a" for _ in 0..MAX_ITEMS]
+    assert run.resume(1, .Ok(.Strings(values.clone())))? is .ToolCall
+    let text = std.text.repeat("a", MAX_STRING)
+    assert run.resume(2, .Ok(.Text(text.clone())))? is .ToolCall
+    assert run.resume(3, .Ok(.Text("$text!")))? == Event.Failed("string_limit")
+    assert (try run.resume(3, .Ok(.Text("late")))).is_err()
+    let (other, _) = start(compile(FILTER, files())?)
+    values.push("b")
+    assert other.resume(1, .Ok(.Strings(move values)))? == Event.Failed("collection_limit")
+}
+
+test "a call needs the step, memory and tool budgets before dispatch" {
+    let src = "Tools.lookup(1)"
+    let exact = Limits { steps: 2, calls: 1, bytes: 16, output: 2 }
+    let (run, event) = start(compile(src, lookup_tools())?, exact)
+    assert event is .ToolCall
+    let restored = restore(compile(src, lookup_tools())?, run.dump()?)?
+    assert restored.resume(1, .Ok(.Int(-1)))? == Event.Done(.Int(-1))
+    assert restored.used() == exact.bytes
+    let (_, steps) = start(compile(src, lookup_tools())?, Limits { steps: 1, ..exact })
+    assert steps == Event.Failed("step_limit")
+    let (_, calls) = start(compile(src, lookup_tools())?, Limits { calls: 0, ..exact })
+    assert calls == Event.Failed("call_limit")
+    let (_, memory) = start(compile(src, lookup_tools())?, Limits { bytes: 7, ..exact })
+    assert memory == Event.Failed("memory_limit")
+    let (_, invalid) = start(compile(src, lookup_tools())?, Limits { calls: 65 })
+    assert invalid == Event.Failed("limits")
+    assert run.resume(1, .Ok(.Int(-10)))? == Event.Failed("output_limit")
+}

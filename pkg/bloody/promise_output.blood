@@ -1,0 +1,132 @@
+namespace bloody
+
+// A small graph can expand exponentially. Charge bytes before writing and
+// count repeated references, but only reject references on the active path.
+priv struct JsonOutput {
+    writer: std.json.Writer
+    tool: bool
+    remaining: u64
+    nodes: u64 = 0
+    path: Vec<u64> = []
+}
+
+priv fn JsonOutput.take(mut out: JsonOutput, bytes: u64) fails { Fault } {
+    if bytes > out.remaining {
+        fail Fault { code: if out.tool { "snapshot_limit" } else { "output_limit" } }
+    }
+    out.remaining = out.remaining - bytes
+}
+
+priv fn JsonOutput.container(mut out: JsonOutput, count: u64) fails { Fault } {
+    if out.writer.depth() >= MAX_DEPTH { fail Fault { code: "depth_limit" } }
+    if count > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+    // Both delimiters and every comma. Object keys pay for their own colons.
+    out.take(if count == 0 { 2 } else { count + 1 })?
+}
+
+priv fn JsonOutput.quoted(mut out: JsonOutput, text: str, key: bool = false) fails { Fault } {
+    if text.len() > MAX_STRING { fail Fault { code: "string_limit" } }
+    out.take(std.json.str_encoded_len(text))?
+    if key {
+        out.take(1)?
+        out.writer.key(text)
+    } else { out.writer.str(text) }
+}
+
+// Final results can contain Promise metadata. These are not tool records.
+priv fn JsonOutput.begin_record(mut out: JsonOutput, key: str, text: str, next: str) fails { Fault } {
+    out.container(2)?
+    count_data_node(mut out.nodes)?
+    out.writer.begin_object()
+    out.quoted(key, true)?
+    out.quoted(text)?
+    out.quoted(next, true)?
+}
+
+priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
+    if id >= m.values.len() { fail Fault { code: "reference" } }
+    if out.path.contains(id) { fail Fault { code: "cycle" } }
+    count_data_node(mut out.nodes)?
+    let parents = out.path.len()
+    out.path.push(id)
+    match m.values[id] {
+        .Null => { out.take(4)?; out.writer.null() }
+        .Bool(value) => {
+            out.take(if value { 4 } else { 5 })?
+            out.writer.bool(value)
+        }
+        .Number(text) => {
+            let _ = parse_data_number(text)?
+            out.take(text.len())?
+            out.writer.raw(text) ?? fail Fault { code: "number" }
+        }
+        .Scalar(.None) if !out.tool => { out.take(4)?; out.writer.null() }
+        .Scalar(.Int(n)) => {
+            out.take(std.text.i64_len(n.to_i64()))?
+            out.writer.i64(n.to_i64())
+        }
+        .Scalar(.Count(n)) => {
+            out.take(std.text.decimal_len(n))?
+            out.writer.u64(n)
+        }
+        .Scalar(.Text(s)) => out.quoted(s)?
+        .Scalar(.Strings(items)) => {
+            out.container(items.len())?
+            out.writer.begin_array()
+            for s in items {
+                count_data_node(mut out.nodes)?
+                out.quoted(s)?
+            }
+            out.writer.end_array()
+        }
+        .Array(items) => {
+            out.container(items.len())?
+            out.writer.begin_array()
+            for item in items { encode_item(m, mut out, item)? }
+            out.writer.end_array()
+        }
+        .Object(fields) => {
+            out.container(fields.len())?
+            out.writer.begin_object()
+            for i in 0..fields.len() {
+                let entry = fields[i]
+                unique_data_key(fields.view_of()[0..i], entry.key)?
+                out.quoted(entry.key, true)?
+                encode_item(m, mut out, entry.value)?
+            }
+            out.writer.end_object()
+        }
+        .Settled(result) if !out.tool => {
+            out.begin_record("status", if result.rejected { "rejected" } else { "fulfilled" },
+                if result.rejected { "reason" } else { "value" })?
+            encode_item(m, mut out, result.value)?
+            out.writer.end_object()
+        }
+        .Aggregate(errors) if !out.tool => {
+            out.begin_record("name", "AggregateError", "errors")?
+            encode_item(m, mut out, errors)?
+            out.writer.end_object()
+        }
+        _ => fail Fault { code: if out.tool { "argument_type" } else { "type" } }
+    }
+    out.path.truncate(parents)
+}
+
+priv fn encode_data(m: Machine, id: u64) -> str fails { Fault } {
+    let out = JsonOutput { writer: std.json.Writer.new(), tool: true, remaining: MAX_SNAPSHOT }
+    encode_item(m, mut out, id)?
+    out.writer.finish()
+}
+
+priv fn finish(m: Machine, result: Outcome) -> Event fails { Fault } {
+    if result.rejected {
+        if result.value >= m.values.len() { fail Fault { code: "reference" } }
+        if m.values[result.value] is .Scalar(.Text(s)) && s == "tool_error" { return .Failed("tool_error") }
+        if m.values[result.value] is .Aggregate { return .Failed("aggregate_error") }
+        return .Failed("unhandled_rejection")
+    }
+    let out = JsonOutput { writer: std.json.Writer.new(), tool: false, remaining: m.state.limits.output }
+    encode_item(m, mut out, result.value)?
+    if m.values[result.value] is .Scalar(v) { return .Done(v.clone()) }
+    .Done(.Json(out.writer.finish()))
+}

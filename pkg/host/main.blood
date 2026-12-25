@@ -1,0 +1,32 @@
+namespace host
+
+priv fn demo(name: str) -> i64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let h = fixture(example(name)?)?
+    defer cleanup(move h)
+    let pause: u64 = if name == "lookup" { 2 } else { 3 }
+    run(mut h, [pause])?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: host lookup|filter|measure|snapshots")
+        return 1
+    }
+    try {
+        if args[0] == "snapshots" {
+            measure_snapshots()?
+            return 0
+        }
+        if args[0] == "measure" {
+            measure()?
+            return 0
+        }
+        let answer = demo(args[0])?
+        std.sys.Stdio.write_out("$answer\n")?
+        0
+    } catch {
+        Failure { code } => { std.sys.Stdio.eprintln(code); 1 }
+        _ => ?
+    }
+}

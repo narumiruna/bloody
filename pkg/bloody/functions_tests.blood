@@ -1,0 +1,64 @@
+namespace bloody
+
+priv const RECOVERY: str = r#"async fn safe(n) {
+    try { return 1 + await Tools.lookup(n) }
+    catch (reason) { return await Tools.lookup(n + 1) }
+}
+try { return await safe(7) } catch (reason) { return 0 }"#
+
+test "exception handlers restore in the correct frame and do not replay calls" {
+    let (run, first) = start(compile(RECOVERY, lookup_tools())?)
+    assert first == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(7) }])
+    let resumed = restore(compile(RECOVERY, lookup_tools())?, run.dump()?)?
+    let retry = run.resume(1, .Error)?
+    assert retry == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(8) }])
+    assert resumed.resume(1, .Error)? == retry
+    let again = restore(compile(RECOVERY, lookup_tools())?, resumed.dump()?)?
+    assert again.resume(2, .Ok(.Int(16)))? == Event.Done(.Int(16))
+    assert run.resume(2, .Ok(.Int(16)))? == Event.Done(.Int(16))
+    assert run.steps() == again.steps() && run.used() == again.used() && again.call_id() == 2
+    assert resumed.resume(2, .Error)? == Event.Done(.Int(0))
+    let (fast, _) = start(compile(RECOVERY, lookup_tools())?)
+    assert fast.resume(1, .Ok(.Int(14)))? == Event.Done(.Int(15)) && fast.call_id() == 1
+}
+
+test "nested handlers unwind operands and respect lexical callback boundaries" {
+    assert result_of("try { try { throw 8 } catch (e) { throw e + 1 } } catch (e) { return e + 1 }")? == Event.Done(.Int(10))
+    assert result_of("let e = 1; try { throw 3 } catch (e) { let x = e }; e")? == Event.Done(.Int(1))
+    assert result_of("try { return 99 + await Promise.reject(7) } catch (e) { return e }")? == Event.Done(.Int(7))
+    assert result_of("try { let f = () => { throw 6 }; return f() } catch (e) { return e + 1 }")? == Event.Done(.Int(7))
+    assert result_of("try { return Promise.try(() => {throw 5}).catch(x => x + 2) } catch (e) {return 9}")? == Event.Done(.Int(7))
+    assert result_of("try { return await Promise.reject(3).finally(() => 4) } catch(e) {return e}")? == Event.Done(.Int(3))
+    assert (try compile("try { let x=5 } catch(e) { return x }", [])).is_err()
+    assert (try compile("try { throw 1 } catch(e) {}; e", [])).is_err()
+}
+
+test "hard limits and invalid host replies bypass script handlers" {
+    for code in ["cancelled", "reply_type"] {
+        let (run, _) = start(compile(RECOVERY, lookup_tools())?)
+        let reply: Reply = if code == "cancelled" { .Cancel } else { .Ok(.Text("bad")) }
+        assert run.resume(1, move reply)? == Event.Failed(code.clone())
+        assert !run.accepts(1) && run.call_id() == 1
+    }
+    let (limited, _) = start(compile(RECOVERY, lookup_tools())?, Limits { calls: 1 })
+    let restored = restore(compile(RECOVERY, lookup_tools())?, limited.dump()?)?
+    assert restored.resume(1, .Error)? == Event.Failed("call_limit")
+    assert result_of("try { return 2147483647 + 1 } catch (e) {return 0}")? == Event.Failed("overflow")
+    assert result_of("try {return 5} catch(e) {return 0}", Limits { steps: 1 })? == Event.Failed("step_limit")
+    assert (try compile("try {return 1} catch (e) {Tools.denied()}", [])).is_err()
+}
+
+test "named functions capture bindings, shadow parameters, and use the callback calling convention" {
+    let src = r#"let n = 0
+let x = 10
+fn add(x) { n = n + x; return n }
+let values = [1,2,3].map(add)
+[values, n, x]"#
+    assert result_of(src)? == Event.Done(.Json("[[1,3,6],6,10]"))
+    assert result_of("fn pair(a,b) {return [a,b]}; [pair(1),pair(1,2,3)]")? == Event.Done(.Json("[[1,null],[1,2]]"))
+    assert result_of("fn none() {}; none()")? == Event.Done(.None)
+    assert result_of("fn recur(n) {if n > 4 {return n}; return recur(n + 1)}; recur(1)")? == Event.Done(.Int(5))
+    assert result_of("fn recurse() { return recurse() }; recurse()")? == Event.Failed("depth_limit")
+    assert (try compile("fn unused() { return Tools.denied() }; 1", [])).is_err()
+    assert (try compile("fn f() { return await Promise.resolve(4) }; 1", [])).is_err()
+}

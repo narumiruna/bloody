@@ -1,0 +1,92 @@
+namespace bloody
+
+test "split preserves empty fields and splits an empty separator into Unicode scalars" {
+    assert result_of(r#""猫::🙂::::".split("::")"#)? == Event.Done(.Strings(["猫", "🙂", "", ""]))
+    assert result_of(r#""雪a雪".split("雪")"#)? == Event.Done(.Strings(["", "a", ""]))
+    assert result_of(r#""abc".split("z")"#)? == Event.Done(.Strings(["abc"]))
+    assert result_of(r#""".split(",")"#)? == Event.Done(.Strings([""]))
+    assert result_of(r#""".split("")"#)? == Event.Done(.Strings([]))
+    let accent = std.text.from_scalar(769u32)
+    assert result_of(r#""é🙂e\u0301".split("")"#)? == Event.Done(.Strings(["é", "🙂", "e", move accent]))
+}
+
+test "replace consumes all literal matches left to right without rescanning replacements" {
+    assert result_of(r#""aaaaa".replace("aa", "b")"#)? == Event.Done(.Text("bba"))
+    assert result_of(r#""雪.雪".replace("雪", "雪🙂")"#)? == Event.Done(.Text("雪🙂.雪🙂"))
+    assert result_of(r#""a.b.c".replace(".", "")"#)? == Event.Done(.Text("abc"))
+    assert result_of(r#""abc".replace("x", "123")"#)? == Event.Done(.Text("abc"))
+    assert result_of(r#""".replace("x", "123")"#)? == Event.Done(.Text(""))
+}
+
+test "trim strips Unicode White_Space only at the edges" {
+    assert result_of(r#""\t\u00a0élan  中🙂\u3000\r\n".trim()"#)? == Event.Done(.Text("élan  中🙂"))
+    assert result_of(r#""\u2002 \n".trim()"#)? == Event.Done(.Text(""))
+    assert result_of(r#""".trim()"#)? == Event.Done(.Text(""))
+}
+
+test "join reads split results, graph arrays and tool lists in order" {
+    assert result_of(r#"" a::b:: ".trim().split("::").join("雪")"#)? == Event.Done(.Text("a雪b雪"))
+    assert result_of(r#"[" a ","猫"].map(x => x.trim()).join("")"#)? == Event.Done(.Text("a猫"))
+    assert result_of(r#"[].join("-")"#)? == Event.Done(.Text(""))
+    assert result_of(r#"["only"].join("-")"#)? == Event.Done(.Text("only"))
+    let (run, event) = start(compile(r#"(await Tools.list()).join("/")"#, files())?)
+    assert event == Event.Waiting([Call { id: 1, name: "list", arg: .None }])
+    assert run.resume(1, .Ok(.Strings(["", "猫", "b"])))? == Event.Done(.Text("/猫/b"))
+}
+
+test "string methods check arity at compile time and reject wrong types at runtime" {
+    for src in [r#""a".split()"#, r#""a".replace("a")"#, r#""a".trim("x")"#, "[].join()", "[].join(1,2)"] {
+        let .Err(e) = try compile(src, []) else { assert false; return }
+        assert e.code == "arity"
+    }
+    for expr in ["[].trim()", r#"true.split("")"#, r#""x".split(1)"#, r#"[].replace("a", "b")"#,
+        r#""x".replace("", "y")"#, r#""x".replace(null, "y")"#, r#""x".replace("z", false)"#,
+        r#""x".join("")"#, "[].join(null)", r#"["ok",1].join(",")"#, r#"[null].join("")"#,
+        r#"[Promise.resolve("x")].join("")"#, r#"[["nested"]].join("")"#] {
+        assert result_of("Promise.try(() => $expr).catch(e => e.name)")? == Event.Done(.Text("TypeError"))
+    }
+    assert result_of(r#""".replace("", "x")"#)? == Event.Failed("unhandled_rejection")
+}
+
+test "split counts scalars and empty fields against the collection limit" {
+    let scalars = std.text.repeat("雪", MAX_ITEMS)
+    let commas = std.text.repeat(",", MAX_ITEMS - 1)
+    assert result_of("\"$scalars\".split(\"\").length")? == Event.Done(.Int(MAX_ITEMS.to_i32()))
+    assert result_of("\"$scalars!\".split(\"\")")? == Event.Failed("collection_limit")
+    assert result_of("\"$commas\".split(\",\").length")? == Event.Done(.Int(MAX_ITEMS.to_i32()))
+    let over = "\"$commas,\".split(\",\")"
+    assert result_of("Promise.try(() => $over).catch(() => 0)")? == Event.Failed("collection_limit")
+}
+
+test "replace and join bound expanded UTF-8 bytes, including repeated references and separators" {
+    let half = std.text.repeat("é", MAX_STRING / 4)
+    let full = "$half$half"
+    assert result_of("\"xx\".replace(\"x\", \"$half\")")? == Event.Done(.Text(full.clone()))
+    assert result_of("\"xx!\".replace(\"x\", \"$half\")")? == Event.Failed("string_limit")
+    assert result_of("\"$full\".replace(\"é\", \"\")")? == Event.Done(.Text(""))
+    assert result_of("\"$full\".replace(\"é\", \"$full\")")? == Event.Failed("string_limit")
+    let pair = "let x = \"$half\"; [x,x]"
+    assert result_of("$pair.join(\"\")")? == Event.Done(.Text(full.clone()))
+    assert result_of("$pair.join(\"!\")")? == Event.Failed("string_limit")
+    assert result_of("\",,\".split(\",\").join(\"$half\")")? == Event.Done(.Text(full.clone()))
+    let over = "\",!,\".split(\",\").join(\"$half\")"
+    assert result_of("Promise.try(() => $over).catch(() => 0)")? == Event.Failed("string_limit")
+}
+
+test "string results charge the exact logical byte, traversal and output budgets" {
+    for src in [r#"" x ".trim()"#, r#""a,a,a".split(",")"#, r#""🙂a".split("")"#,
+        r#""aaa".replace("a", "雪")"#, r#"["ab","cd"].join("-")"#, r#""ab".split("").join("-")"#] {
+        let (full, expected) = start(compile(src, [])?)
+        assert expected is .Done
+        assert result_of(src, Limits { steps: full.steps(), bytes: full.used() })? == expected
+        assert result_of(src, Limits { bytes: full.used() - 1 })? == Event.Failed("memory_limit")
+        assert result_of(src, Limits { steps: full.steps() - 1 })? == Event.Failed("step_limit")
+    }
+    let src = r#""a,a,a".split(",").join("|")"#
+    let (hits, _) = start(compile(src, [])?)
+    let (miss, _) = start(compile(r#""a,a,a".split(":").join("|")"#, [])?)
+    // Two more split entries, two fewer payload bytes, two extra visits in each method.
+    assert hits.used() == miss.used() + 14 && hits.steps() == miss.steps() + 4
+    assert result_of(src, Limits { output: 7 })? == Event.Done(.Text("a|a|a"))
+    assert result_of(src, Limits { output: 6 })? == Event.Failed("output_limit")
+}

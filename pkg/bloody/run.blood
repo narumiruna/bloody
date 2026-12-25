@@ -1,0 +1,188 @@
+namespace bloody
+
+@derive(Eq)
+pub struct Call { id: u64, name: str, arg: Value }
+
+@derive(Eq)
+pub enum Event {
+    Waiting { calls: Vec<Call> }
+    ToolCall { id: u64, name: str, arg: Value }
+    Done { value: Value }
+    Failed { code: str }
+}
+
+pub enum Reply { Ok { value: Value }, Error, Cancel }
+
+@derive(std.Json)
+priv struct State {
+    limits: Limits
+    used: u64 = 0
+    pc: u64 = 0
+    locals: Vec<Value> = []
+    stack: Vec<Value> = []
+    calls: u64 = 0
+    steps: u64 = 0
+}
+
+pub struct Run {
+    priv program: Program
+    priv machine: Machine
+    priv waiting: bool = false
+    priv first: u64 = 0
+}
+
+pub fn Run.call_id(r: Run) -> u64 { r.machine.state.calls }
+pub fn Run.used(r: Run) -> u64 { r.machine.state.used }
+pub fn Run.steps(r: Run) -> u64 { r.machine.state.steps }
+pub fn Run.next_pc(r: Run) -> u64 { r.machine.state.pc }
+pub fn Run.is_async(r: Run) -> bool { r.program.promises }
+
+pub fn Run.pending_ids(r: Run) -> Vec<u64> {
+    if !r.waiting { return [] }
+    if !r.program.promises { return [r.call_id()] }
+    [call.id for call in r.machine.pending]
+}
+
+pub fn Run.accepts(r: Run, id: u64) -> bool {
+    if !r.waiting { return false }
+    if !r.program.promises { return id == r.call_id() }
+    for call in r.machine.pending { if call.id == id { return true } }
+    false
+}
+pub fn Run.reply_kind(r: Run, id: u64) -> Kind fails { Fault } {
+    if !r.accepts(id) { fail Fault { code: "stale_reply" } }
+    if !r.is_async() { return pending(r.program, r.machine.state)? }
+    for call in r.machine.pending {
+        if call.id == id { return r.program.tools[call.tool].output }
+    }
+    fail Fault { code: "stale_reply" }
+}
+
+pub fn Run.first_pc(r: Run) -> u64 { r.first }
+
+priv fn State.pop(mut s: State) -> Value fails { Fault } {
+    s.stack.pop() ?? fail Fault { code: "stack" }
+}
+
+priv fn add(a: Value, b: Value) -> Value fails { Fault } {
+    if a is .Count(x) && b is .Count(y) {
+        return .Count(std.u64.checked_add(x, y) ?? fail Fault { code: "overflow" })
+    }
+    let .Int(x) = a else { fail Fault { code: "type" } }
+    let .Int(y) = b else { fail Fault { code: "type" } }
+    .Int(std.i32.checked_add(x, y) ?? fail Fault { code: "overflow" })
+}
+
+priv fn execute(p: Program, mut s: State, mut first: u64) -> Event fails { Fault } {
+    let before = s.steps
+    while s.pc < p.code.len() {
+        if s.steps >= s.limits.steps { fail Fault { code: "step_limit" } }
+        let pc = s.pc
+        if s.steps == before { first = pc }
+        s.pc = pc + 1
+        s.steps = s.steps + 1
+        match p.code[pc] {
+            .Async(_) => fail Fault { code: "instruction" }
+            .Push(v) => {
+                charge(mut s.used, s.limits, cost(v)?)?
+                s.stack.push(v.clone())
+            }
+            .Load(i) => {
+                let bytes = cost(s.locals[i])?
+                charge(mut s.used, s.limits, bytes)?
+                s.stack.push(s.locals[i].clone())
+            }
+            .Store(i) => {
+                let v = s.pop()?
+                s.locals[i] = move v
+            }
+            .Add => {
+                let right = s.pop()?
+                let left = s.pop()?
+                charge(mut s.used, s.limits, 8)?
+                s.stack.push(add(left, right)?)
+            }
+            .Jump(to) => s.pc = to
+            .Test { needle, end } => {
+                let .Text(text) = s.pop()? else { fail Fault { code: "type" } }
+                if !text.contains(needle) { s.pc = end }
+            }
+            .Next { list, index, item, end } => {
+                let .Count(cursor) = s.locals[index] else { fail Fault { code: "type" } }
+                let .Strings(items) = s.locals[list] else { fail Fault { code: "type" } }
+                if cursor >= items.len() {
+                    s.pc = end
+                } else {
+                    let bytes = string_cost(items[cursor])?
+                    charge(mut s.used, s.limits, bytes)?
+                    let path = items[cursor].clone()
+                    s.locals[item] = .Text(move path)
+                    s.locals[index] = .Count(cursor + 1)
+                }
+            }
+            .Call(i) => {
+                if s.calls >= s.limits.calls { fail Fault { code: "call_limit" } }
+                let tool = p.tools[i]
+                let arg: Value = if tool.input == .None { .None } else { s.pop()? }
+                s.calls = s.calls + 1
+                return .ToolCall { id: s.calls, name: tool.name.clone(), arg }
+            }
+        }
+    }
+    let value = s.pop()?
+    if output_len(value)? > s.limits.output { fail Fault { code: "output_limit" } }
+    .Done(move value)
+}
+
+priv fn Run.advance(mut r: Run) -> Event {
+    r.first = r.machine.state.pc
+    let event = try { execute(r.program, mut r.machine.state, mut r.first)? } catch {
+        Fault { code, .. } => Event.Failed(code.clone())
+    }
+    if event is .ToolCall && !fits(r.machine.state) { return .Failed("snapshot_limit") }
+    r.waiting = event is .ToolCall
+    event
+}
+
+pub fn start(move program: Program, limits: Limits = Limits {}) -> (Run, Event) {
+    let run = Run { program, machine: Machine { state: State { limits } } }
+    if !valid_limits(limits) { return (move run, .Failed("limits")) }
+    if run.is_async() {
+        let event = async_turn(mut run, 0, .None)
+        return (move run, move event)
+    }
+    // A synchronous result is a decimal integer. Keep the B1 budget and wire format.
+    run.machine.state.limits.output = std.num.min(limits.output, 20u64)
+    let slots = run.program.slots
+    if slots * 8 > limits.bytes { return (move run, .Failed("memory_limit")) }
+    run.machine.state.used = slots * 8
+    for _ in 0..slots { run.machine.state.locals.push(.None) }
+    let event = run.advance()
+    (move run, move event)
+}
+
+priv fn pending(p: Program, s: State) -> Kind fails { Fault } {
+    if s.pc > 0 && s.pc <= p.code.len() && p.code[s.pc - 1] is .Call(i) {
+        return p.tools[i].output
+    }
+    fail Fault { code: "snapshot" }
+}
+
+/// A stale ID is a host error, not a transition. An accepted reply consumes the pending call.
+pub fn Run.resume(mut r: Run, id: u64, move reply: Reply) -> Event fails { Fault } {
+    if !r.accepts(id) { fail Fault { code: "stale_reply" } }
+    r.waiting = false
+    if r.is_async() { return async_turn(mut r, id, .Some(move reply)) }
+    match move reply {
+        .Error => .Failed("tool_error")
+        .Cancel => .Failed("cancelled")
+        .Ok(v) => {
+            if value_kind(v) != pending(r.program, r.machine.state)? { return .Failed("reply_type") }
+            try { charge(mut r.machine.state.used, r.machine.state.limits, cost(v)?)? } catch {
+                Fault { code, .. } => return .Failed(code.clone())
+            }
+            r.machine.state.stack.push(move v)
+            r.advance()
+        }
+    }
+}

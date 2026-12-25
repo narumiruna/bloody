@@ -1,0 +1,245 @@
+namespace host
+
+priv fn open_session(mut h: Fixture, session: u64) needs { std.sys.Process, std.sys.Clock } fails { Failure, std.json.Bad } {
+    h.allow = ["lookup"]
+    let line = send(mut h.worker, "{\"op\":\"open\",\"session\":$session,\"allow\":${std.json.encode(h.allow)}}\n")?
+    let idle = std.json.Cursor.new(line)
+    if idle.field("status")?.as_str()? != "idle" || idle.field("turn")?.as_u64()? != 0 {
+        fail Failure { code: "open_session" }
+    }
+}
+
+priv fn eval_turn(mut w: Worker, session: u64, turn: u64, source: str) -> Event needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    request(mut w, "{\"op\":\"eval\",\"session\":$session,\"turn\":$turn,\"source\":${std.json.encode(source)}}")?
+}
+
+priv fn completed(event: Event, expected: i64) -> bool {
+    event.status == "done" && event.value == expected && event.calls.is_empty()
+}
+
+priv fn rejected(event: Event, code: str = "") -> bool {
+    event.status == "failed" && event.calls.is_empty() && (code.is_empty() || event.code == code)
+}
+
+priv fn save_session(mut w: Worker, session: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { Failure, std.json.Bad } {
+    let line = send(mut w, "{\"op\":\"save\",\"session\":$session}\n")?
+    let saved = std.json.Cursor.new(line)
+    if saved.field("status")?.as_str()? != "saved" { fail Failure { code: "save_session" } }
+    saved.field("state")?.as_str()?
+}
+
+priv fn session_checkpoint(h: Fixture, session: u64, turn: u64, state: str, snapshot: str = "") -> str {
+    let fields = "\"session\":$session,\"turn\":$turn,\"allow\":${std.json.encode(h.allow)},\"state\":${std.json.encode(state)}"
+    if snapshot.is_empty() { return "{\"op\":\"load\",$fields}" }
+    "{\"op\":\"resume_turn\",$fields,\"source\":${std.json.encode(h.source)},\"snapshot\":${std.json.encode(snapshot)}}"
+}
+
+priv fn replace_turn(mut w: Worker, message: str, waiting: Event) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    stop(mut w)?
+    let ready = request(mut w, message)?
+    if ready.status != "ready" || ready.pending != waiting.pending || !ready.calls.is_empty() ||
+       ready.steps != waiting.steps || ready.used != waiting.used {
+        fail Failure { code: "invalid_restore" }
+    }
+}
+
+test "sessions isolate captured bindings and functions across turns, load, reset and close" {
+    provide { std.sys.Host } {
+        let a = fixture("")?
+        defer cleanup(move a)
+        let b = fixture("")?
+        defer cleanup(move b)
+        open_session(mut a, 7)?
+        open_session(mut b, 8)?
+        let seed = "let x = 1; fn add(n) { let delta = n; x = x + delta; return x }; x"
+        assert completed(eval_turn(mut a.worker, 7, 1, seed)?, 1)
+        assert completed(eval_turn(mut b.worker, 8, 1, "let x = 30; fn add(n) { return x + n }; x")?, 30)
+        assert completed(eval_turn(mut a.worker, 7, 2, "add(2)")?, 3)
+        assert completed(eval_turn(mut b.worker, 8, 2, "add(4)")?, 34)
+        let state = save_session(mut a.worker, 7)?
+        stop(mut a.worker)?
+        let load = session_checkpoint(a, 7, 2, state)
+        assert request(mut a.worker, load)?.status == "idle"
+        assert rejected(eval_turn(mut a.worker, 7, 3, "delta")?)
+        assert completed(eval_turn(mut a.worker, 7, 3, "add(5)")?, 8)
+        assert request(mut a.worker, r#"{"op":"reset","session":7}"#)?.status == "idle"
+        assert rejected(eval_turn(mut a.worker, 7, 1, "1")?, "stale_reply")
+        for source in ["x", "add(1)"] { assert rejected(eval_turn(mut a.worker, 7, 4, source)?) }
+        assert completed(eval_turn(mut a.worker, 7, 4, "let x = 5; x")?, 5)
+        assert request(mut a.worker, r#"{"op":"close","session":7}"#)?.status == "closed"
+        assert rejected(eval_turn(mut a.worker, 7, 5, "1")?)
+        assert completed(eval_turn(mut b.worker, 8, 3, "x")?, 30)
+        stop(mut a.worker)?
+        stop(mut b.worker)?
+    }
+}
+
+test "a worker cannot mix an ordinary run and a session or omit the session scope" {
+    provide { std.sys.Host } {
+        let h = fixture("Tools.lookup(4)")?
+        defer cleanup(move h)
+        let open = r#"{"op":"open","session":7,"allow":["lookup"]}"#
+        assert rejected(request(mut h.worker, r#"{"op":"open","allow":["lookup"]}"#)?)
+        open_session(mut h, 7)?
+        let ordinary = program_request(h, "start", "")
+        for message in [open.clone(), ordinary.clone(), r#"{"op":"eval","turn":1,"source":"1"}"#,
+                        r#"{"op":"eval","session":7,"source":"1"}"#, r#"{"op":"save"}"#,
+                        r#"{"op":"reset"}"#, r#"{"op":"close"}"#] {
+            assert rejected(request(mut h.worker, message)?)
+        }
+        for op in ["save", "reset", "close"] {
+            assert rejected(request(mut h.worker, "{\"op\":\"$op\",\"session\":8}")?, "stale_reply")
+        }
+        assert rejected(eval_turn(mut h.worker, 8, 1, "1")?, "stale_reply")
+        assert rejected(eval_turn(mut h.worker, 7, 2, "1")?, "stale_reply")
+        assert completed(eval_turn(mut h.worker, 7, 1, "1")?, 1)
+        stop(mut h.worker)?
+        let call = request(mut h.worker, ordinary)?
+        assert call.status == "call" && call.id == 1
+        assert rejected(request(mut h.worker, open)?)
+        assert completed(request(mut h.worker, r#"{"op":"resume","id":1,"value":8}"#)?, 8)
+        stop(mut h.worker)?
+    }
+}
+
+test "busy operations, stale scopes and duplicate replies leave live session calls intact" {
+    provide { std.sys.Host } {
+        let h = fixture("")?
+        defer cleanup(move h)
+        open_session(mut h, 7)?
+        // Even without an await token, a session uses the Promise protocol.
+        let first = eval_turn(mut h.worker, 7, 1, "Tools.lookup(3)")?
+        assert first.status == "waiting" && first.pending == [1] && call_log(first) == ["1:lookup(3)"]
+        for message in [r#"{"op":"eval","session":7,"turn":2,"source":"1"}"#, r#"{"op":"save","session":7}"#,
+                        r#"{"op":"reset","session":7}"#, r#"{"op":"close","session":7}"#] {
+            assert rejected(request(mut h.worker, message)?, "busy")
+        }
+        for message in [r#"{"op":"resume","turn":1,"id":1,"value":99}"#, r#"{"op":"cancel","turn":1}"#,
+                        r#"{"op":"resume","session":7,"id":1,"value":99}"#, r#"{"op":"cancel","session":7}"#] {
+            assert rejected(request(mut h.worker, message)?)
+        }
+        for message in [r#"{"op":"resume","session":8,"turn":1,"id":1,"value":99}"#,
+                        r#"{"op":"resume","session":7,"turn":2,"id":1,"value":99}"#,
+                        r#"{"op":"cancel","session":8,"turn":1}"#, r#"{"op":"cancel","session":7,"turn":2}"#] {
+            assert rejected(request(mut h.worker, message)?, "stale_reply")
+        }
+        let previous = r#"{"op":"resume","session":7,"turn":1,"id":1,"value":6}"#
+        assert completed(request(mut h.worker, previous)?, 6)
+        let pair = "let p = await Promise.all([Tools.lookup(4), Tools.lookup(5)]); p[0] + p[1]"
+        let waiting = eval_turn(mut h.worker, 7, 2, pair)?
+        assert waiting.status == "waiting" && waiting.pending == [1, 2]
+        assert call_log(waiting) == ["1:lookup(4)", "2:lookup(5)"]
+        assert rejected(request(mut h.worker, previous)?, "stale_reply")
+        let second = r#"{"op":"resume","session":7,"turn":2,"id":2,"value":10}"#
+        let partial = request(mut h.worker, second)?
+        assert partial.status == "waiting" && partial.pending == [1] && partial.calls.is_empty()
+        assert rejected(request(mut h.worker, second)?, "stale_reply")
+        let last = r#"{"op":"resume","session":7,"turn":2,"id":1,"value":8}"#
+        assert completed(request(mut h.worker, last)?, 18)
+        assert rejected(request(mut h.worker, last)?, "stale_reply")
+        stop(mut h.worker)?
+    }
+}
+
+test "replacing a waiting session resumes once while loading its idle checkpoint restores the old value" {
+    provide { std.sys.Host } {
+        let h = fixture("x = x + await Tools.lookup(x); x")?
+        defer cleanup(move h)
+        open_session(mut h, 7)?
+        assert completed(eval_turn(mut h.worker, 7, 1, "let x = 1; x")?, 1)
+        let state = save_session(mut h.worker, 7)?
+        let waiting = eval_turn(mut h.worker, 7, 2, h.source)?
+        assert waiting.status == "waiting" && waiting.pending == [1] && !waiting.snapshot.is_empty()
+        assert call_log(waiting) == ["1:lookup(1)"]
+        let load = session_checkpoint(h, 7, 1, state)
+        let restore = session_checkpoint(h, 7, 2, state, waiting.snapshot)
+        stop(mut h.worker)?
+        // Neither checkpoint can grant an expanded tool catalog or change its owner.
+        for message in [load.clone(), restore.clone()] {
+            for invalid in [message.replace("\"session\":7,", ""), message.replace("\"session\":7", "\"session\":8"),
+                            message.replace("[\"lookup\"]", "[\"lookup\",\"read\"]")] {
+                assert rejected(request(mut h.worker, invalid)?)
+            }
+        }
+        assert rejected(request(mut h.worker, restore.replace("x = x +", "x = 2 +"))?)
+        replace_turn(mut h.worker, restore, waiting)?
+        let done = request(mut h.worker, r#"{"op":"resume","session":7,"turn":2,"id":1,"value":8}"#)?
+        assert completed(done, 9)
+        assert completed(eval_turn(mut h.worker, 7, 3, "x")?, 9)
+        stop(mut h.worker)?
+        assert request(mut h.worker, load)?.status == "idle"
+        assert completed(eval_turn(mut h.worker, 7, 2, "x")?, 1)
+        stop(mut h.worker)?
+    }
+}
+
+test "preflight leaves the turn free, but thrown and over-budget turns count without committing writes" {
+    provide { std.sys.Host } {
+        let h = fixture("x = await Tools.lookup(x); Tools.lookup(x)")?
+        defer cleanup(move h)
+        open_session(mut h, 7)?
+        assert completed(eval_turn(mut h.worker, 7, 1, "let x = 1; x")?, 1)
+        assert rejected(eval_turn(mut h.worker, 7, 2, "await Tools.lookup(x); Tools.list()")?)
+        assert rejected(eval_turn(mut h.worker, 7, 2, "x = 3; let tmp = x; throw 4")?)
+        assert rejected(eval_turn(mut h.worker, 7, 3, "tmp")?)
+        let state = save_session(mut h.worker, 7)?
+        let limits = Budget { steps: 1000, calls: 1, bytes: 8192, output: 64 }
+        let fields = "\"source\":${std.json.encode(h.source)},\"limits\":${std.json.encode(limits)}"
+        let waiting = request(mut h.worker, "{\"op\":\"eval\",\"session\":7,\"turn\":3,$fields}")?
+        assert waiting.status == "waiting" && call_log(waiting) == ["1:lookup(1)"]
+        let restore = session_checkpoint(h, 7, 3, state, waiting.snapshot)
+        replace_turn(mut h.worker, restore, waiting)?
+        let exhausted = request(mut h.worker, r#"{"op":"resume","session":7,"turn":3,"id":1,"value":8}"#)?
+        assert rejected(exhausted)
+        let next = eval_turn(mut h.worker, 7, 4, "Tools.lookup(x)")?
+        assert next.status == "waiting" && call_log(next) == ["1:lookup(1)"]
+        assert completed(request(mut h.worker, r#"{"op":"resume","session":7,"turn":4,"id":1,"value":2}"#)?, 2)
+        stop(mut h.worker)?
+    }
+}
+
+test "the host rechecks grants at dispatch and resume and cancels a revoked restored turn" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        for action in ["dispatch", "resume"] {
+            let h = fixture("x = 11; try { return await Tools.lookup(x) } catch (e) { return 99 }", 250000000)?
+            defer cleanup(move h)
+            let session = 7u64
+            let turn = 2u64
+            open_session(mut h, session)?
+            assert completed(eval_turn(mut h.worker, session, 1, "let x = 1; x")?, 1)
+            let state = save_session(mut h.worker, session)?
+            h.current = eval_turn(mut h.worker, session, turn, h.source)?
+            assert h.current.status == "waiting" && h.current.pending == [1] && call_log(h.current) == ["1:lookup(11)"]
+            // The host keeps the real request, ticket, scope and deadline outside the checkpoint.
+            h.current.id = h.current.calls[0].id
+            h.current.name = h.current.calls[0].name.clone()
+            h.current.arg = h.current.calls[0].arg.clone()
+            h.pending = true
+            let ticket = key(h)
+            let restore = session_checkpoint(h, session, turn, state, h.current.snapshot)
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            authorize(mut h, ticket, "stale_snapshot")?
+            replace_turn(mut h.worker, restore, h.current)?
+            assert remaining(h.worker)? == 200000000
+            if action == "dispatch" {
+                h.allow = []
+                assert error_code(try dispatch(mut h, ticket)) == "denied"
+                assert h.log.is_empty()
+            } else {
+                let answer = dispatch(mut h, ticket)?
+                assert answer == value(22i32)
+                h.allow = []
+                assert error_code(try authorize(mut h, ticket, "stale_reply")) == "denied"
+                assert h.log == ["lookup(11)"]
+            }
+            assert !h.pending
+            // Never send a catchable tool error or a previously authorized answer.
+            let cancel = "{\"op\":\"cancel\",\"session\":$session,\"turn\":$turn}"
+            assert rejected(request(mut h.worker, cancel)?, "cancelled")
+            let late = r#"{"op":"resume","session":7,"turn":2,"id":1,"value":22}"#
+            assert rejected(request(mut h.worker, late)?, "stale_reply")
+            assert completed(eval_turn(mut h.worker, session, turn + 1, "x")?, 1)
+            stop(mut h.worker)?
+        }
+    }
+}

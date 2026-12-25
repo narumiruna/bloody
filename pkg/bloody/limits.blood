@@ -1,0 +1,81 @@
+namespace bloody
+
+pub const MAX_SOURCE: u64 = 4096
+pub const MAX_DEPTH: u64 = 32
+pub const MAX_STRING: u64 = 1024
+pub const MAX_ITEMS: u64 = 64
+
+@derive(Copy, std.Json)
+pub struct Limits {
+    steps: u64 = 10000
+    calls: u64 = 64
+    bytes: u64 = 65536
+    output: u64 = 16384
+}
+
+priv fn valid_limits(l: Limits) -> bool {
+    let max = Limits {}
+    l.steps <= max.steps && l.calls <= max.calls && l.bytes <= max.bytes && l.output <= max.output
+}
+
+/// Count delimiters outside JSON-style strings before recursive parsing.
+priv fn preflight(src: str) fails { Fault } {
+    if src.len() > MAX_SOURCE { fail Fault { code: "source_limit" } }
+    let depth = 0u64
+    let quoted = false
+    let start = 0u64
+    let escaped = false
+    let has_escape = false
+    for i in 0..src.len() {
+        let c = src.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && c == '\\' { escaped = true; has_escape = true; continue }
+        if c == '"' {
+            quoted = !quoted
+            start = i + 1
+            has_escape = false
+        } else if quoted {
+            if !has_escape && i - start >= MAX_STRING { fail Fault { code: "string_limit", at: start } }
+        } else if c == '(' || c == '{' || c == '[' {
+            depth = depth + 1
+            if depth > MAX_DEPTH { fail Fault { code: "depth_limit", at: i } }
+        } else if c == ')' || c == '}' || c == ']' {
+            if depth == 0 { fail Fault { code: "syntax", at: i } }
+            depth = depth - 1
+        }
+    }
+    if depth != 0 || quoted { fail Fault { code: "syntax", at: src.len() } }
+}
+
+priv fn string_cost(s: str) -> u64 fails { Fault } {
+    if s.len() > MAX_STRING { fail Fault { code: "string_limit" } }
+    8 + s.len()
+}
+
+/// Logical bytes produced, not allocator capacity or process RSS. Moves are free.
+priv fn cost(v: Value) -> u64 fails { Fault } {
+    match v {
+        .Text(s) => string_cost(s)?
+        .Json(text) => 8 + text.len()
+        .Strings(items) => {
+            if items.len() > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+            let total = 8u64
+            for s in items { total = total + string_cost(s)? }
+            total
+        }
+        _ => 8
+    }
+}
+
+priv fn charge(mut used: u64, limits: Limits, bytes: u64) fails { Fault } {
+    if bytes > limits.bytes - used { fail Fault { code: "memory_limit" } }
+    used = used + bytes
+}
+
+priv fn output_len(v: Value) -> u64 fails { Fault } {
+    match v {
+        .Int(n) => std.text.i64_len(n.to_i64())
+        .Count(n) => std.text.decimal_len(n)
+        _ => fail Fault { code: "type" }
+    }
+}
