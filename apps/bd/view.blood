@@ -152,6 +152,9 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         if rows - controls < warning.len() { controls = 1 }
         height = rows - controls
     }
+    let divider = app.screen is .Chat && rows >= 10 && height > warning.len() + 2 &&
+        (app.working.is_empty() || app.session.busy())
+    if divider { height -= 1 }
     let content = app.transcript.render(cols, height)
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
@@ -167,6 +170,7 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${rows};1H$DIM$waiting$RESET")
         return out
     }
+    if divider { out.push("\x1b[${row - count - 1};1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
     if count > 0 { out.push(suggestions(app, row - count, count, cells)) }
     if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
     let hidden = app.screen != .Chat

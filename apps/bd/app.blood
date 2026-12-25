@@ -29,6 +29,7 @@ priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {
 }
 
 priv fn line(mut app: App, label: str, text: str) {
+    app.transcript.dismiss_preview()
     app.transcript.push(label, text)
 }
 

@@ -60,7 +60,7 @@ test "YOLO and project files run without a menu and return one result per call" 
             schedule(mut app)
             assert app.screen is .Chat
             assert app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == id
-            receive(mut app, .Tool("ok"))
+            receive(mut app, .Tool { summary: id.clone(), output: "ok" })
             assert app.session.history[app.session.history.len() - 1] is .Output { call_id, .. } && call_id == id
         }
         schedule(mut app)
@@ -103,5 +103,46 @@ test "Auto skip and invalid calls continue the same task without extra model tur
             assert input[4] is .Output { call_id: "a", output } && output == "Skipped by model: Not needed"
             assert input[5] is .Output { call_id: "b", output } && output.starts_with("Error:")
         }?
+    }
+}
+
+test "summaries validate the active schema and never print file bodies or invalid arguments" {
+    let call = ai.Call { name: "write", call_id: "id", arguments: r#"{"path":"中文.md","content":"body"}"# }
+    assert summary(call, .Yolo) == "Write  中文.md"
+    call.name = "edit"
+    call.arguments = r#"{"path":"文","old_text":"old","new_text":"new"}"#
+    assert summary(call, .Auto) == "Edit   文"
+    call.name = "read"
+    assert summary(call, .Yolo) == "Read"
+    call.arguments = r#"{"path":"a\u001b[2J"}"#
+    assert summary(call, .Yolo) == "Read   a␛[2J"
+    call.name = "bash"
+    call.arguments = r#"{"command":"echo ok\r\nls\u202e"}"#
+    assert summary(call, .Yolo) == "Bash   echo ok↵ls�"
+    assert summary(call, .Auto) == "Bash"
+    call.name = "unknown"
+    assert summary(call, .Yolo) == "Unknown tool"
+}
+
+test "only replies render Markdown; queued input survives the running Bash preview" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        submit(mut app, "**文字**", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        let call = ai.Call { name: "bash", call_id: "job", arguments: r#"{"command":"echo **文字**"}"# }
+        receive(mut app, .Model(ai.Completion { text: "**文字**", usage: .None, calls: [call.clone()] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        let preview = coding_agent.preview(call)
+        let running = frame(mut app, 100, 20)
+        assert running.contains(preview) && running.contains("**文字**") && running.contains("\x1b[1m文字$RESET")
+        submit(mut app, "queued message", true)
+        receive(mut app, .Tool { summary: summary(call, .Yolo), output: "Error: **文字**" })
+        let done = frame(mut app, 100, 20)
+        assert !done.contains(preview) && done.contains("queued message") && done.contains("Error: **文字**")
+        assert !done.contains("✓") && !done.contains("Completed")
+        assert app.session.history[2] is .Message(msg) && msg.content == "**文字**"
+        assert app.session.history[4] is .Output { output, .. } && output == "Error: **文字**"
     }
 }

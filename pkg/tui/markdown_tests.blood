@@ -1,0 +1,25 @@
+namespace tui
+
+test "Markdown ranges address sanitized display bytes and never contain terminal escapes" {
+    let doc = markdown("看 **bd** *斜* `**code**`\n# 標題\n> quote")
+    assert doc.text == "看 bd 斜 **code**\r\n標題\r\n│ quote"
+    assert doc.spans.len() == 5
+    assert doc.spans[0] == Span { start: 4, end: 6, style: .Bold }
+    assert doc.spans[1].style is .Italic && doc.spans[2].style is .Code
+    assert doc.spans[3].style is .Heading && doc.spans[4].style is .Muted
+    let unsafe = markdown("`\x1b[31m\u{9b}\u{202e}`\t[link](https://a/\x1b)")
+    assert unsafe.text == "␛[31m��    link (https://a/␛)"
+    assert unsafe.spans[1].style is .Link
+}
+
+test "Markdown blocks, literal code and visible link destinations" {
+    let doc = markdown("- 中文\n* 2\n+ 3\n10. 中\n\n```sh\n  **a**\n\n- code\n```\nend")
+    assert doc.text == "• 中文\r\n• 2\r\n• 3\r\n10. 中\r\n\r\nsh\r\n  **a**\r\n\r\n- code\r\nend"
+    assert doc.lists.len() == 4
+    assert markdown("```\n```").text.is_empty()
+    assert markdown("[說明.md](說明.md) [x](http://y) [x](y)").text == "說明.md x (http://y) [x](y)"
+    for s in ["**bad", "***ambiguous***", "a_b_c", "[a](https://x", "![a](https://x)", "``code``", "####### x"] {
+        assert markdown(s).text == s
+    }
+    assert markdown("```\n**literal**\n- a").text == "```\r\n**literal**\r\n- a"
+}
