@@ -150,6 +150,34 @@ test "threshold preference validates integer range and defaults old files" {
     }
 }
 
+test "resume skips invalid optional checkpoints but never hides a split tool exchange" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let call = ai.Call { name: "read", call_id: "one", arguments: "{}" }
+        app.session.reply(ai.Completion { text: "", usage: .None, calls: [call] })
+        app.session.result("original")
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.journal.name}"
+        let raw = std.sys.Fs.read_text(path)?
+        let split = std.json.encode(SessionEntry.Checkpoint { version: 1, generation: 2, boundary: 3, summary: "split", usage: .None })
+        let future = std.json.encode(SessionEntry.Checkpoint { version: 2, generation: 2, boundary: 4, summary: "unknown", usage: .None })
+        let valid = std.json.encode(SessionEntry.Checkpoint { version: 1, generation: 1, boundary: 2, summary: "valid", usage: .None })
+        for prefix in ["", "$valid\n"] {
+            write_private(path, "$raw$prefix$split\n$future\n")?
+            let app = reopen(app.dir)
+            assert app.journal.saved == 4 && app.session.context().len() == 4
+            assert app.journal.generation == (if prefix.is_empty() { 0 } else { 1 })
+            let items = app.session.context()
+            assert items[2] is .Call(c) && c.call_id == "one"
+            assert items[3] is .Output { call_id: "one", output: "original" }
+        }
+    }
+}
+
 test "checkpoint journal cursor is independent of raw history and replay hides the handoff" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
@@ -165,11 +193,18 @@ test "checkpoint journal cursor is independent of raw history and replay hides t
         let size = app.journal.bytes
         save_session(mut app)
         assert app.journal.saved == 2 && app.journal.generation == 1 && app.journal.bytes == size
-        let resumed = sample_app()
+        let resumed = at_capacity(163200)
         resumed.dir = app.dir.clone()
         resumed.config_path = app.dir.clone()
-        resume_menu(mut resumed)
-        resume_chat(mut resumed, 0)
+        schedule(mut resumed)
+        let .Some(stale) = resumed.compact.queued.take() else { assert false; return }
+        let _ = resumed.job.take()
+        receive(mut resumed, .Model(ai.Completion { text: "old chat", usage: .None }))
+        schedule(mut resumed)
+        submit(mut resumed, "/resumes", false)
+        on_key(mut resumed, .Enter)
+        assert resumed.compact.active.is_none() && resumed.compact.epoch != stale.ticket.epoch
+        finish_compaction(mut resumed, handoff_result(stale.ticket))
         assert resumed.journal.saved == 2 && resumed.journal.generation == 1 && resumed.session.history.len() == 2
         assert resumed.transcript.contains("goal") && !resumed.transcript.contains("summary only")
         assert resumed.session.context()[1] is .Message(m) && m.content.contains("summary only")
