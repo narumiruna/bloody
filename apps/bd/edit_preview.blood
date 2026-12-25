@@ -1,0 +1,56 @@
+namespace bd
+
+@derive(std.Json)
+priv struct DisplayEdit { old_text: str, new_text: str }
+
+// Describe the replacement fragments, not a git diff. The tool doesn't
+// return file offsets or the surrounding file. Never reopen files for display.
+priv fn edit_preview(mut a: Activity, args: Map<str, str>) {
+    let edits: Vec<DisplayEdit> = if args.get_view("edits") is .Some(raw) {
+        std.json.decode<Vec<DisplayEdit>>(raw) ?? return
+    } else {
+        [DisplayEdit { old_text: args.get("old_text") ?? return, new_text: args.get("new_text") ?? return }]
+    }
+    let added: u64 = 0
+    let removed: u64 = 0
+    let shown: u64 = 0
+    for edit in edits {
+        // Keep trailing empty fragments when a newline itself changes.
+        let old = edit.old_text.split_views("\n")
+        let new = edit.new_text.split_views("\n")
+        let left: u64 = 0
+        let before = old.len()
+        let after = new.len()
+        if edit.old_text.is_empty() { before = 0 }
+        if edit.new_text.is_empty() { after = 0 }
+        while left < before && left < after && old[left] == new[left] { left += 1 }
+        while before > left && after > left && old[before - 1] == new[after - 1] { before -= 1; after -= 1 }
+        removed += before - left
+        added += after - left
+        for i in left..before {
+            if shown >= 12 { break }
+            a.diff.push("\n  - ${tui.label(old[i], 160)}")
+            shown += 1
+        }
+        for i in left..after {
+            if shown >= 12 { break }
+            a.diff.push("\n  + ${tui.label(new[i], 160)}")
+            shown += 1
+        }
+    }
+    if added + removed == 0 { return }
+    a.stats = "+$added −$removed"
+    if shown < added + removed { a.diff.push("\n  …") }
+}
+
+test "successful edits show replacement stats and bounded details only in the transcript" {
+    let a = activity(ai.Call { name: "edit", call_id: "x", arguments: r#"{"path":"src/f","edits":[{"old_text":"same\nold","new_text":"same\nnew\nmore"}]}"# }, .Yolo)
+    let log = tui.Transcript.new()
+    completed(mut log, a, "Edited one match.")
+    assert log.render(60, 8).contains("+2 −1") && !log.render(60, 8).contains("old")
+    log.toggle_tools()
+    assert log.render(60, 8).contains("- old") && log.render(60, 8).contains("+ new")
+    let failed = tui.Transcript.new()
+    completed(mut failed, a, "Error: no match")
+    assert !failed.render(60, 8).contains("+2") && !failed.contains("- old")
+}

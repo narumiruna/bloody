@@ -5,9 +5,9 @@ test "full screen keeps the header and prompt pinned, reflows on resize and hide
     app.cwd = "/tmp/demo\x1b[99J\nunsafe"
     let start = frame(mut app, 90, 24)
     assert start.contains("bd  /tmp/demo␛[99J↵unsafe") && start.contains("● Ready")
-    assert start.contains("███████") && start.contains("Project files can be changed automatically")
+    assert start.contains("/resumes   Continue a session") && start.contains("Project files can be changed automatically")
     assert start.contains("\x1b[23;1H") && start.contains("\x1b[24;1H")
-    assert start.contains("openai / gpt-5.4") && start.ends_with("\x1b[3G\x1b[?25h")
+    assert start.contains("gpt-5.4") && start.ends_with("\x1b[5G\x1b[?25h")
     line(mut app, "  bd  ", "first\nsecond\nthird\nfourth\nlast")
     let _ = app.session.submit("task", false)
     app.working = "Running \x1b[99J"
@@ -231,9 +231,9 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     app.transcript.push_markdown("  bd", "1. **完成**")
     let view = frame(mut app, 88, 48)
     assert view.contains("中文.md$RESET\r\n${DIM}  ✓ Bash")
-    assert view.contains("git status$RESET\r\n\r\n\x1b[38;2;167;152;215m  bd$RESET\r\n1. \x1b[1m完成$RESET")
+    assert view.contains("git status$RESET\r\n\r\n\x1b[38;2;167;152;215m  bd$RESET\r\n  1. \x1b[1m完成$RESET")
     assert view.split("${DIVIDER}─").len() == 2 && view.contains("\x1b[2;1H${DIVIDER}─")
-    assert view.contains("\x1b[47;1H\x1b[48;2;56;52;72m")
+    assert view.contains("\x1b[47;1H${ACCENT}╰") && view.contains("╭─")
     app.editor.apply(.Text("/"))
     complete(mut app)
     let slash = frame(mut app, 40, 14)
@@ -289,7 +289,7 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
         receive(mut app, .Tool { output: "first\nsecond" })
         app.editor.apply(.Text("draft"))
         let folded = frame(mut app, 100, 24)
-        assert folded.contains("Ctrl+O details") && folded.contains("✓ Bash") && !folded.contains("second")
+        assert folded.contains("Ctrl+O details") && folded.contains("✓${DIM} Bash") && !folded.contains("second")
         on_key(mut app, .ToggleTools)
         assert frame(mut app, 100, 24).contains("Ctrl+O collapse")
         assert frame(mut app, 100, 24).contains("first\r\nsecond")
@@ -306,8 +306,8 @@ test "Shift Enter adds a visible line in the same unsent chat message" {
         on_key(mut app, .Text("第一行"))
         on_key(mut app, .ShiftEnter)
         let draft = frame(mut app, 80, 24)
-        assert draft.contains("\x1b[22;1H") && draft.contains("第一行")
-        assert draft.ends_with("\x1b[3G\x1b[?25h")
+        assert draft.contains("\x1b[21;1H") && draft.contains("第一行")
+        assert draft.ends_with("\x1b[5G\x1b[?25h")
         on_key(mut app, .Text("第二行"))
         assert app.editor.text == "第一行\n第二行" && !app.session.busy()
         on_key(mut app, .Home)
@@ -387,8 +387,14 @@ test "/thinking saves the selected level and shows the effective effort while wo
 }
 
 test "review replay across terminal sizes keeps the current operation and failures visible" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+    for light in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } { replay_theme(light) }
+    }
+}
+
+priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } {
         let app = sample_app()
+        app.light = light
         app.cwd = "/src/bd"
         submit(mut app, "review bd 中文 👩‍💻\ncheck tests", false)
         for command in ["cat main", "rg -n test pkg", "ls", "cat notes", "cat main", "rg test", "cat app", "grep test app", "ls && pwd", "cat missing"] {
@@ -407,7 +413,8 @@ test "review replay across terminal sizes keeps the current operation and failur
         let heights: Vec<u64> = [10, 16, 24, 36]
         for i in 0..widths.len() {
             let folded = frame(mut app, widths[i], heights[i])
-            assert folded.contains("8 Bash calls") && folded.contains("✓ Bash   ls && pwd")
+            let metadata = if light { "\x1b[38;2;75;79;99m" } else { DIM }
+            assert folded.contains("8 Bash calls") && folded.contains("✓${metadata} Bash   ls && pwd")
             assert folded.contains("! Bash · Read missing") && folded.contains("… Bash · Searching for test")
             assert folded.contains("Ctrl+O details") && folded.contains("Ctrl+C stop")
             on_key(mut app, .ToggleTools)
@@ -419,7 +426,6 @@ test "review replay across terminal sizes keeps the current operation and failur
         }
         on_key(mut app, .Interrupt)
         assert frame(mut app, 80, 24).contains("! Interrupted Bash")
-    }
 }
 
 test "steering keeps the clock while a queued follow-up starts a new turn" {
@@ -440,6 +446,33 @@ test "steering keeps the clock while a queued follow-up starts a new turn" {
     }
 }
 
+test "comfortable chrome, compact fallback, history updates and opt-in native file links" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        app.home = "/home/me"
+        app.cwd = "/home/me/src/project"
+        app.branch = "main"
+        app.compact.percent = 60
+        let start = frame(mut app, 120, 24)
+        assert start.contains("~/src/project  ⎇ main") && start.contains("━━━━━━────  Context 60%")
+        assert start.contains("╭─") && start.contains("│ ❯ ")
+        app.compact_ui = true
+        assert !frame(mut app, 120, 24).contains("╭─")
+        let a = activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"a b#c"}"# }, .Yolo)
+        completed(mut app.transcript, a, "text")
+        assert !frame(mut app, 120, 24).contains("\x1b]8;")
+        app.file_links = true
+        assert frame(mut app, 120, 24).contains("\x1b]8;;file:///home/me/src/project/a%20b%23c")
+        app.transcript.push("", std.text.repeat("row\n", 30))
+        let _ = frame(mut app, 120, 24)
+        on_key(mut app, .PageUp)
+        app.transcript.push("", "new output")
+        assert frame(mut app, 120, 24).contains("↓ 1 update · End")
+        on_key(mut app, .End)
+        assert !app.transcript.scrolled() && frame(mut app, 120, 24).contains("new output")
+    }
+}
+
 test "turn clock survives job transitions, respects motion preference and leaves history alone" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let app = sample_app()
@@ -448,12 +481,12 @@ test "turn clock survives job transitions, respects motion preference and leaves
         let _ = app.job.take()
         app.working = "Thinking"
         let first = frame(mut app, 60, 16)
-        assert first.contains("Thinking · 0s") && first.contains("\x1b[1;38;2;242;233;255m› $RESET")
+        assert first.contains("Thinking · 0s") && first.contains("▌ $RESET") && !first.contains("0 queued")
         assert first.contains("  review") && first.contains("Ctrl+O details")
         std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000 })
         assert !tick(mut app)
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
-        assert tick(mut app) && header(app, 60).contains("Thinking · 1s")
+        assert tick(mut app) && progress(app, 60).contains("Thinking · 1s")
         let call = ai.Call { name: "read", call_id: "a", arguments: r#"{"path":"apps/bd/main.blood"}"# }
         receive(mut app, .Model(ai.Completion { text: std.text.repeat("work\n", 20), usage: .None, calls: [call] }))
         schedule(mut app)

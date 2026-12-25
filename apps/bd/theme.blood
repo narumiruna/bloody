@@ -1,0 +1,65 @@
+namespace bd
+
+// COLORFGBG can include an intermediate field for the terminal's image layer.
+// Never query the terminal over stdin: its replies can race with typed input.
+priv fn light_theme(mode: str, colors: str) -> bool {
+    if mode == "light" { return true }
+    if mode == "dark" { return false }
+    let parts = colors.split(";")
+    if parts.len() < 2 { return false }
+    let bg = std.num.parse_u64(parts[parts.len() - 1]) ?? return false
+    if bg < 16 { return bg == 7 || bg >= 9 }
+    if bg >= 232 { return bg >= 244 && bg <= 255 }
+    // Approximate brightness of the xterm 6x6x6 color cube.
+    let n = bg - 16
+    (n / 36) * 30 + (n / 6 % 6) * 59 + (n % 6) * 11 >= 200
+}
+
+// Translate only renderer-generated SGR parameters, never literal transcript
+// text. Keep cached transcript rows and cursor-only updates on the same palette.
+priv fn light_sgr(code: str) -> str {
+    match code {
+        "38;2;244;135;157" => "38;2;159;32;62"
+        "38;2;235;203;139" => "38;2;122;77;0"
+        "38;2;115;217;176" => "38;2;9;97;78"
+        "38;2;197;175;253" => "38;2;88;46;153"
+        "38;2;167;152;215" => "38;2;87;61;135"
+        "38;2;160;165;182" => "38;2;75;79;99"
+        "38;2;226;228;236" => "38;2;30;32;46"
+        "38;2;207;213;231" => "38;2;44;51;75"
+        "38;2;153;222;187" => "38;2;14;101;68"
+        "38;2;255;159;161" => "38;2;166;33;50"
+        "38;2;137;180;250" => "38;2;25;72;157"
+        "48;2;39;36;55" => "48;2;244;240;252"
+        "48;2;56;52;72" => "48;2;233;231;245"
+        _ => code.clone()
+    }
+}
+
+priv fn themed(light: bool, move frame: str) -> str {
+    if !light { return move frame }
+    let out = ""
+    let start: u64 = 0
+    while start < frame.len() {
+        let at = frame.find_from("\x1b[", start) ?? break
+        let end = at + 2
+        out.push(frame[start..end])
+        start = end
+        while end < frame.len() && ((frame.byte(end) >= 48 && frame.byte(end) <= 57) || frame.byte(end) == 59) { end += 1 }
+        if end == frame.len() || frame.byte(end) != 109 { continue }
+        let code = frame[start..end]
+        if code.starts_with("1;") || code.starts_with("4;") {
+            out.push(code[0..2])
+            start += 2
+        }
+        let params = frame[start..end].clone()
+        if (try std.text.split_once(params, ";48;2;")) is .Ok(pair) {
+            out.push(light_sgr(pair.before))
+            out.push(";")
+            out.push(light_sgr("48;2;${pair.after}"))
+        } else { out.push(light_sgr(params)) }
+        start = end
+    }
+    out.push(frame[start..frame.len()])
+    out
+}

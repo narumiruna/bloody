@@ -9,7 +9,7 @@ priv fn status(app: App) -> str {
     if app.screen is .ApiKey { return "OpenAI API key (hidden)  ·  Enter save  ·  Esc cancel" }
     if app.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
     if app.binding.is_none() { return "/login to sign in  ·  /settings" }
-    "${app.settings.provider} / ${app.settings.model}  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
+    "${app.settings.model}  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
 }
 
 priv fn bar(left: str, right: str, cells: u64) -> str {
@@ -18,6 +18,14 @@ priv fn bar(left: str, right: str, cells: u64) -> str {
     let text = tui.label(left, cells - width - 2)
     let gap = std.text.repeat(" ", cells - std.text.str_width(text) - width)
     "$text$gap$right"
+}
+
+priv fn progress(app: App, cells: u64) -> str {
+    let task = if app.working.is_empty() { "Working…" } else { app.working.clone() }
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let mark = if app.motion { frames[(app.elapsed / 125_000_000) % frames.len()].clone() } else { "●" }
+    let text = tui.label("  $mark $task · ${app.elapsed / 1_000_000_000}s", cells)
+    "\x1b[${app.progress_row};1H${app.accent}$text$RESET"
 }
 
 priv fn header(app: App, cells: u64) -> str {
@@ -39,6 +47,7 @@ priv fn header(app: App, cells: u64) -> str {
             }
         }
     }
+    if app.progress_row > 0 && app.session.busy() { right = "" }
     if cells < std.text.str_width(right) + 12 && app.session.busy() {
         return "\x1b[H$ACCENT${tui.label(right, cells)}$RESET"
     }
@@ -47,11 +56,27 @@ priv fn header(app: App, cells: u64) -> str {
         let context = "Context ${app.compact.percent}%$suffix"
         // Do not crowd the working directory out with optional context usage.
         if cells >= std.text.str_width(context) + std.text.str_width(right) + 14 {
+            if cells >= std.text.str_width(context) + std.text.str_width(right) + 42 && !app.compact_ui {
+                let fill = std.num.min(10, (app.compact.percent + 5) / 10)
+                let meter = "${std.text.repeat("━", fill)}${std.text.repeat("─", 10 - fill)}"
+                context = "$meter  $context"
+            }
             right = "$context  $right"
         }
     }
-    let title = bar("bd  ${app.cwd}", right, cells)
-    "\x1b[H$ACCENT$title$RESET"
+    let path = app.cwd.clone()
+    if !app.home.is_empty() && (path == app.home || path.starts_with("${app.home}/")) {
+        path = "~${path[app.home.len()..path.len()]}"
+    }
+    let title = "◆ bd  $path"
+    let branch = "  ⎇ ${app.branch}"
+    if !app.branch.is_empty() && cells >= std.text.str_width(title) + std.text.str_width(branch) + std.text.str_width(right) + 2 { title.push(branch) }
+    let text = bar(title, right, cells)
+    let threshold = app.settings.compaction_threshold
+    let color = if app.compact.percent >= 90 { "\x1b[38;2;244;135;157m" }
+        else if threshold > 0 && app.compact.percent >= threshold * 9 / 10 { "\x1b[38;2;235;203;139m" }
+        else { app.accent.clone() }
+    "\x1b[H$color$text$RESET"
 }
 
 priv fn footer(app: App, cells: u64) -> str {
@@ -59,13 +84,20 @@ priv fn footer(app: App, cells: u64) -> str {
     if app.screen != .Chat { return tui.label(info, cells) }
     let thinking = "Thinking: ${thinking_name(effective_thinking(app.settings))}"
     let toggle = if app.transcript.details() { "Ctrl+O collapse" } else { "Ctrl+O details" }
+    if app.transcript.scrolled() && !suggesting(app) && cells >= 60 {
+        let n = app.transcript.pending()
+        let latest = if n == 1 { "↓ 1 update · End" } else if n > 0 { "↓ $n updates · End" } else { "End ↓ latest" }
+        let keys = if app.session.busy() { "$toggle  ·  Ctrl+C stop" } else { toggle.clone() }
+        return bar(latest, keys, cells)
+    }
     if app.session.busy() {
         let progress = "Working…  ·  $info"
         let short = "Working…  ·  $thinking"
-        let queue = "${app.session.queued()} queued"
-        let compact = "$queue  ·  Ctrl+C stop"
-        let hints = "$queue  ·  Enter steer  ·  Alt+Enter follow-up  ·  $toggle  ·  Ctrl+C stop"
-        let tools = "$queue  ·  $toggle  ·  Ctrl+C stop"
+        let queue = if app.session.queued() > 0 { "${app.session.queued()} queued" } else { "" }
+        let prefix = if queue.is_empty() { "" } else { "$queue  ·  " }
+        let compact = "${prefix}Ctrl+C stop"
+        let hints = "${prefix}Alt+Enter queue  ·  $toggle  ·  Ctrl+C stop"
+        let tools = "$prefix$toggle  ·  Ctrl+C stop"
         for keys in [hints, tools.clone()] {
             for left in [progress.clone(), short.clone(), "Working…"] {
                 if cells >= std.text.str_width(left) + std.text.str_width(keys) + 2 { return bar(left, keys, cells) }
@@ -85,6 +117,7 @@ priv fn footer(app: App, cells: u64) -> str {
         }
         return bar(app.settings.model, thinking, cells)
     }
+    if app.transcript.scrolled() && !suggesting(app) { return bar(info, "End ↓ latest", cells) }
     let keys = if suggesting(app) { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
         else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
         else { "PgUp/PgDn scroll  ·  ${toggle}  ·  / commands" }
@@ -131,19 +164,15 @@ priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
     let show_files = room > 0
     if show_files { room -= 1 }
     let lines: Vec<str> = []
-    let logo = room >= 10 && cells >= 18
-    if logo {
-        lines.push("██              ██")
-        lines.push("██              ██")
-        lines.push("███████    ███████")
-        lines.push("██    ██  ██    ██")
-        lines.push("██    ██  ██    ██")
-        lines.push("███████    ███████")
-        lines.push("")
-    } else if room >= 3 { lines.push("bd") }
+    if room >= 3 { lines.push("◆ bd") }
     if room >= 2 { lines.push("What would you like to build?") }
-    if room >= 1 { lines.push("/model   /settings   /thinking   /login   /reload   /resumes   /compact   /new") }
-    if logo { lines.push("") }
+    if room >= 7 {
+        lines.push("")
+        lines.push("/resumes   Continue a session")
+        lines.push("/model     Choose a model    ")
+        lines.push("/settings  View preferences  ")
+        lines.push("")
+    } else if room >= 1 { lines.push("/model   /settings   /login   /resumes") }
     if show_files { lines.push(if cells >= 43 { "Project files can be changed automatically." } else { "Auto-edit: on" }) }
     for i in 0..count { lines.push(warning[i].clone()) }
     let row = top + (height - lines.len()) / 2
@@ -151,7 +180,7 @@ priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
     for text in lines {
         let clipped = tui.label(text, cells)
         let col = 1 + (cells - std.text.str_width(clipped)) / 2
-        let color = if text.starts_with("█") || text == "bd" || text.starts_with("/") { ACCENT } else { DIM }
+        let color = if text == "◆ bd" || text.starts_with("/") { ACCENT } else { DIM }
         out.push("\x1b[${row};${col}H$color$clipped$RESET")
         row += 1
     }
@@ -194,6 +223,11 @@ priv fn available_rows(rows: u64) -> u64 {
 
 // Paint one bounded frame. Drop decoration, then chrome, before the active field.
 priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
+    let output = draw_frame(mut app, width, height_hint)
+    themed(app.light, move output)
+}
+
+priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     app.cols = width
     app.rows = height_hint
     let cols: u64 = if width == 0 { 80 } else { width }
@@ -215,15 +249,24 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         if rows - controls < warning.len() { controls = 1 }
         height = rows - controls
     }
+    let framed = app.screen is .Chat && !app.compact_ui && cells >= 44 && height >= warning.len() + 10 && controls == 2
+    if framed { height -= 2 }
     let extra: u64 = 0
     if app.screen is .Chat && height > warning.len() + 1 {
-        let limit = std.num.min(5, height - warning.len() - 1)
+        let limit = std.num.min(std.num.max(1, rows * 3 / 10) - 1, height - warning.len() - 1)
         for b in app.editor.text.chars() {
-            if b == 10 { extra += 1 }
             if extra == limit { break }
+            if b == 10 { extra += 1 }
         }
         height -= extra
     }
+    app.progress_row = 0
+    if framed && app.session.busy() && !app.transcript.scrolled() && height > 5 {
+        height -= 1
+        app.progress_row = top + height
+        out.push(progress(app, cells))
+    }
+    if app.file_links { app.transcript.file_links(app.cwd) }
     // Keep the sign-in URL soft-wrapped so it can be copied intact.
     let content = if app.screen is .Callback { app.transcript.render(cols, height) }
         else { app.transcript.render_scrollable(cols, height) }
@@ -241,7 +284,13 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${rows};1H$DIM$waiting$RESET")
         return out
     }
-    if count > 0 { out.push(suggestions(app, row - count, count, cells)) }
+    if framed {
+        row -= 1
+        let rule = std.text.repeat("─", cells - 2)
+        out.push("\x1b[${row - 1};1H${app.accent}╭$rule╮$RESET")
+        out.push("\x1b[${row + extra + 1};1H${app.accent}╰$rule╯$RESET")
+    }
+    if count > 0 { out.push(suggestions(app, top + height, count, cells)) }
     if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
     let hidden = app.screen != .Chat
     let hint = if hidden { "Esc cancel" } else if count > 0 { "Tab complete" }
@@ -249,8 +298,9 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
     let placeholder = if hidden { "" } else if app.session.busy() { "Steer the current task…" }
         else { "Ask bd to work on this project…" }
     out.push("\x1b[${row};1H")
-    if extra > 0 { out.push(app.editor.multiline_field(cols, extra + 1, hint)) }
-    else { out.push(app.editor.field(hidden, cols, placeholder, hint)) }
+    let field_cols = if framed { cols - 2 } else { cols }
+    if extra > 0 { out.push(app.editor.multiline_field(field_cols, extra + 1, hint, framed)) }
+    else { out.push(app.editor.field(hidden, field_cols, placeholder, hint, framed)) }
     out
 }
 

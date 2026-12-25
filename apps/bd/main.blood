@@ -11,7 +11,7 @@ priv fn check_config(app: App) needs { std.sys.Fs } fails { StorageError } {
 }
 
 // A turn spans all model/tool jobs. Polling already wakes for input while
-// busy; only repaint the header, without moving the editor caret.
+// busy; only repaint the active status row, without moving the editor caret.
 priv fn tick(mut app: App) -> bool needs { std.sys.Clock } {
     let .Some(start) = app.turn_start else { return false }
     let now = std.sys.Clock.now()
@@ -24,6 +24,7 @@ priv fn tick(mut app: App) -> bool needs { std.sys.Clock } {
 priv fn start_turn(mut app: App) needs { std.sys.Clock } {
     app.last_tick = std.sys.Clock.now()
     app.turn_start = .Some(app.last_tick)
+    app.changed = Set.new()
     app.elapsed = 0
 }
 
@@ -39,10 +40,10 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.turn_start.is_some() {
-            let before = header(app, cols - 1)
+            let before = if app.progress_row > 0 { progress(app, cols - 1) } else { header(app, cols - 1) }
             if tick(mut app) {
-                let after = header(app, cols - 1)
-                if before != after { std.sys.Stdio.write_out("\x1b7$after\x1b[K\x1b8")? }
+                let after = if app.progress_row > 0 { progress(app, cols - 1) } else { header(app, cols - 1) }
+                if before != after { std.sys.Stdio.write_out(themed(app.light, "\x1b7$after\x1b[K\x1b8"))? }
             }
         }
         if !events.is_empty() { break move events }
@@ -70,6 +71,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     }
     render(mut app, terminal)?
     let trace = start_trace(mut app, operation(job))
+    let job_start = std.sys.Clock.now()
     let replies = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move replies)
     let dir = app.dir.clone()
@@ -84,7 +86,13 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
             if replies.try_recv() is .Ok(reply) {
                 check_config(app)?
                 if reply is .Model(response) { trace.usage = response.usage }
+                let _ = tick(mut app)
+                if app.active.take() is .Some(a) {
+                    a.duration_ms = (std.sys.Clock.now() - job_start) / 1_000_000
+                    app.active = .Some(move a)
+                }
                 let outcome = receive(mut app, move reply)
+                if job is .Tool { call, .. } && call.name == "bash" { app.branch = branch_name() }
                 log_event(mut app, .Finish { trace, outcome })
                 return
             }
@@ -103,6 +111,14 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     }
 }
 
+priv fn branch_name() -> str needs { std.sys.Process } {
+    // Read only the ref; background status scans can invoke checkout-specific filters.
+    let cmd = std.sys.argv_command(["/usr/bin/git", "symbolic-ref", "--quiet", "--short", "HEAD"])
+    cmd.timeout_ns = 250_000_000
+    let result = std.sys.Process.run(cmd) ?? return ""
+    tui.label(result.stdout.trim(), 32)
+}
+
 priv fn run(mut app: App, prompt: str) needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
     std.sys.Process, std.sys.Clock, std.tasks.Tasks
@@ -112,6 +128,8 @@ priv fn run(mut app: App, prompt: str) needs {
     let terminal = tui.Terminal.open()?
     defer terminal.close()
     app.cwd = std.sys.Fs.resolve(".")?
+    app.branch = branch_name()
+    if app.detailed_ui { app.transcript.toggle_tools() }
     log_event(mut app, .Startup)
     if !prompt.is_empty() { submit(mut app, prompt, false) }
     while !app.quit {
@@ -223,6 +241,14 @@ Example:
             let settings = load_settings(dir)?
             let binding = saved_identity(dir, settings.provider)?
             let app = App { dir, config_path: std.path.join(home, ".bd"), settings, binding }
+            app.home = home.clone()
+            app.file_links = std.sys.Env.var_non_empty("BD_FILE_LINKS") == .Some("1")
+            let density = std.sys.Env.var_non_empty("BD_DENSITY")
+            app.compact_ui = density == .Some("compact")
+            app.detailed_ui = density == .Some("detailed")
+            let theme = std.sys.Env.var_non_empty("BD_THEME") ?? "auto"
+            app.light = light_theme(theme, std.sys.Env.var_non_empty("COLORFGBG") ?? "")
+            if theme == "mint" { app.accent = "\x1b[38;2;115;217;176m" }
             app.motion = std.sys.Env.var_non_empty("BD_REDUCED_MOTION").is_none() &&
                 std.sys.Env.var_non_empty("TERM") != .Some("dumb")
             run(mut app, prompt)?

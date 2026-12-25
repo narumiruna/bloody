@@ -23,6 +23,15 @@ priv struct App {
     job: Option<Job> = .None
     transcript: tui.Transcript = tui.Transcript.new()
     cwd: str = ""
+    home: str = ""
+    branch: str = ""
+    compact_ui: bool = false
+    detailed_ui: bool = false
+    light: bool = false
+    accent: str = ACCENT
+    progress_row: u64 = 0
+    file_links: bool = false
+    changed: Set<str> = Set.new()
     cols: u64 = 0
     rows: u64 = 0
     suggestions: tui.Menu = tui.Menu { title: "", labels: [] }

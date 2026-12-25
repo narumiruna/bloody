@@ -1,0 +1,110 @@
+namespace bd
+
+// Display only. Recognize whole quoted arguments, never concatenate fragments,
+// resolve escapes or expand shell syntax. Unknown syntax keeps the literal row.
+priv fn inspection_words(command: str) -> Vec<str> {
+    let bytes: [u8] = command
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == ' ' { i += 1; continue }
+        if words.len() == 24 { return [] }
+        let quote = bytes[i]
+        let quoted = quote == 39 || quote == 34
+        if quoted { i += 1 }
+        let start = i
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c < 32 || c == 127 { return [] }
+            if quoted {
+                if c == quote { break }
+                if quote == 34 && (c == '$' || c == '`' || c == 92) { return [] }
+            } else if c == ' ' { break }
+            else if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c >= 128 || c == '-' || c == '_' || c == '.' || c == '/') { return [] }
+            i += 1
+        }
+        if start == i { return [] }
+        let word = command[start..i].clone()
+        if quoted {
+            if i == bytes.len() { return [] }
+            i += 1
+            if i < bytes.len() && bytes[i] != ' ' { return [] }
+        }
+        words.push(move word)
+    }
+    move words
+}
+
+priv fn short_flags(word: str, allowed: str) -> bool {
+    if word.len() < 2 || !word.starts_with("-") { return false }
+    let bytes: [u8] = word
+    for i in 1..bytes.len() {
+        if bytes[i] >= 128 || !allowed.contains(word[i..i + 1]) { return false }
+    }
+    true
+}
+
+priv fn git_inspection(mut a: Activity, words: Vec<str>) {
+    if words.len() < 2 { return }
+    let op = words[1]
+    if op != "status" && op != "diff" && op != "log" { return }
+    for i in 2..words.len() {
+        let flag = words[i]
+        if op == "status" && (flag == "--short" || flag == "--branch" || short_flags(flag, "sb")) { continue }
+        if op == "diff" && (flag == "--cached" || flag == "--staged" || flag == "--name-only") { continue }
+        if op == "log" && (flag == "--oneline" || flag == "--graph" || short_flags(flag, "0123456789")) { continue }
+        if op != "status" && flag == "--stat" { continue }
+        return
+    }
+    a.action = "Git"
+    a.target = std.text.join(words.slice(1, words.len()), " ")
+}
+
+priv fn classify(mut a: Activity, command: str) {
+    let words = inspection_words(command)
+    if words.is_empty() { return }
+    let program = words[0]
+    if program == "git" { git_inspection(mut a, words); return }
+    let rg = program == "rg"
+    let search = rg || program == "grep"
+    if !search && program != "ls" && program != "cat" { return }
+    let files = false
+    let i: u64 = 1
+    while i < words.len() && words[i].starts_with("-") {
+        let flag = words[i]
+        i += 1
+        if flag == "--" { break }
+        if program == "ls" && short_flags(flag, "laAh1") { continue }
+        if !search { return }
+        if rg && flag == "--files" { files = true; continue }
+        if rg && (flag == "--hidden" || flag == "--no-ignore" || flag == "--smart-case") { continue }
+        if rg && (flag == "-g" || flag == "--glob" || flag == "-t" || flag == "--type") {
+            if i >= words.len() || words[i].starts_with("-") { return }
+            i += 1
+            continue
+        }
+        if flag == "-A" || flag == "-B" || flag == "-C" || flag == "-m" {
+            if i >= words.len() { return }
+            let _ = std.num.parse_u64(words[i]) ?? return
+            i += 1
+            continue
+        }
+        if flag == "--line-number" || flag == "--ignore-case" || flag == "--fixed-strings" ||
+            flag == "--word-regexp" || short_flags(flag, if rg { "niFwlSHv" } else { "niFwlEHvrR" }) { continue }
+        return
+    }
+    let count = words.len() - i
+    if (program == "ls" || files) && count <= 1 {
+        a.action = "List"
+        a.target = if count == 0 { "." } else { words[i].clone() }
+    } else if program == "cat" && count == 1 && words[i] != "-" {
+        a.action = "Read"
+        a.target = words[i].clone()
+    } else if search && !files && (count == 1 || count == 2) {
+        if count == 2 && words[i + 1].starts_with("-") { return }
+        a.action = "Search"
+        a.target = if count == 1 { words[i].clone() } else { "${words[i]} in ${words[i + 1]}" }
+    }
+    if !a.action.is_empty() && i > 1 { a.flags = std.text.join(words.slice(1, i), " ") }
+}

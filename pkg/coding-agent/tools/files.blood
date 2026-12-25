@@ -89,14 +89,15 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.File
     }
     let text = bytes.to_str() ?? return "Error: expected UTF-8 text or a supported image."
     if name == "read" {
-        if args.contains("offset") || args.contains("limit") {
+        let prefix = if text.starts_with("Error:") { "File contents:\n" } else { "" }
+        if args.contains("offset") || args.contains("limit") || text.len() + prefix.len() > OUTPUT_LIMIT {
             let offset = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return INVALID
             let limit = if args.get_view("limit") is .Some(raw) { std.num.parse_u64(raw) ?? return INVALID } else { FILE_LIMIT }
             return read_lines(text, offset, limit)
         }
         // Keep a successful read distinct from a tool error in the terminal.
-        if text.starts_with("Error:") { return bounded("File contents:\n$text") }
-        return bounded(move text)
+        if !prefix.is_empty() { return "$prefix$text" }
+        return move text
     }
     edit_file(file, text, args, snapshot)?
 }
@@ -118,7 +119,40 @@ priv fn read_lines(text: str, offset: u64, limit: u64) -> str {
         if total >= offset && total - offset < limit { end = pos; last = total }
     }
     if offset > total { return "No lines at offset $offset ($total lines total)." }
-    bounded("Lines $offset–$last of $total\n${text[start..end]}")
+    let header = "Lines $offset–$last of $total\n"
+    if header.len() + end - start <= OUTPUT_LIMIT { return "$header${text[start..end]}" }
+
+    // Only overflow needs a second pass. Reserve room for the longest possible
+    // page header before choosing a complete line boundary.
+    let reserve = page_header(offset, last, total).len()
+    let stop = text.floor_char_boundary(start + OUTPUT_LIMIT - reserve)
+    pos = start
+    let next = offset
+    while text.find_sub_in(pos, stop, "\n") is .Some(at) {
+        pos = at + 1
+        next += 1
+    }
+    if pos > start {
+        return "${page_header(offset, next - 1, total)}${text[start..pos]}"
+    }
+    // A line offset cannot address the middle of a line. Show both ends of
+    // this line only, and never suggest retrying the same offset.
+    let first_end = match text.find_sub_in(start, end, "\n") {
+        .Some(at) => at + 1
+        .None => end
+    }
+    let note = if offset < last { " Continue with offset=${offset + 1}." } else { "" }
+    let compact = "Warning: line $offset of $total.$note\n"
+    if compact.len() + first_end - start <= OUTPUT_LIMIT {
+        return "$compact${text[start..first_end]}"
+    }
+    let warning = "Warning: line $offset of $total truncated (256 KiB limit).$note\n"
+    let preview = bounded(text[start..first_end].clone(), OUTPUT_LIMIT - warning.len())
+    "$warning$preview"
+}
+
+priv fn page_header(offset: u64, last: u64, total: u64) -> str {
+    "Warning: output truncated (256 KiB). Continue with offset=${last + 1}.\nLines $offset–$last of $total\n"
 }
 
 @derive(std.Json)

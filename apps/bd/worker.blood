@@ -117,9 +117,14 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
                 app.compact.measured_at = app.session.history.len()
                 app.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
             }
-            if !response.text.is_empty() { app.transcript.push_markdown("  bd", response.text) }
+            if !response.text.is_empty() { app.transcript.push_markdown("  ◆ bd", response.text) }
             // Steering continues this turn; only a follow-up starts a new clock.
             if response.calls.is_empty() && !app.session.has_steering() {
+                if app.turn_start.is_some() && (app.elapsed >= 1_000_000_000 || !app.changed.is_empty()) {
+                    let files = if app.changed.is_empty() { "" } else if app.changed.len() == 1 { " · 1 file updated" }
+                        else { " · ${app.changed.len()} files updated" }
+                    app.transcript.push_compact("  ✓ Completed in ${app.elapsed / 1_000_000_000}s$files")
+                }
                 app.transcript.end_group()
                 app.turn_start = .None
                 app.elapsed = 0
@@ -150,6 +155,9 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
                 return .ToolError
             }
             let outcome = completed(mut app.transcript, display, output)
+            if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
+                let _ = app.changed.insert(display.file.clone())
+            }
             app.session.result(move output)
             outcome
         }

@@ -307,8 +307,42 @@ test "recall refreshes dismissed or busy slash suggestions for the restored draf
     }
 }
 
+test "inspection summaries recognize literal quotes, discovery and read-only Git forms" {
+    for (command, action, target) in [
+        ("rg -ni -C 3 'fn main' pkg", "Search", "fn main in pkg")
+        ("grep -rEn \"foo|bar\" 'my src'", "Search", "foo|bar in my src")
+        ("rg --files -g '*.blood' apps", "List", "apps")
+        ("rg --files", "List", ".")
+        ("cat '中文 文件'", "Read", "中文 文件")
+        ("ls -lah \"my dir\"", "List", "my dir")
+        ("git status --short", "Git", "status --short")
+        ("git diff --cached --stat", "Git", "diff --cached --stat")
+        ("git log -5 --oneline", "Git", "log -5 --oneline")
+    ] {
+        let a = Activity { tool: "Bash", literal: command.clone() }
+        classify(mut a, command)
+        assert a.action == action && a.target == target
+        assert activity_row(a, true).label.starts_with("Bash · ")
+        assert activity_row(a, false).label == "Bash · $action"
+    }
+    let app = shell_preview("rg -n 'fn main' pkg")
+    assert frame(mut app, 80, 16).contains("Bash · Searching for fn main in pkg -n")
+    app.transcript.toggle_tools()
+    assert frame(mut app, 80, 16).contains("rg -n 'fn main' pkg")
+}
+
+test "inspection summaries never interpret expansions or compound commands" {
+    for command in ["cat 'unfinished", "ls 'dir'&&pwd", "cat 'a'b", "cat \"`pwd`\"", r#"rg "$(pwd)" pkg"#,
+        "rg 'a' | grep b", "rg -C a b", "rg -g", "rg --files > out", "git diff --output out",
+        "git log --exec", "git reset", "cat 'a\nb'", "rg --pre command pat", "ls --unknown"] {
+        let a = Activity { tool: "Bash", literal: command.clone() }
+        classify(mut a, command)
+        assert a.action.is_empty() && a.flags.is_empty()
+    }
+}
+
 test "semantic activities accept only simple inspection words and known switches" {
-    for command in ["cat file; ls", "ls > out", "cat a | grep b", "cat `pwd`", "ls *", "rg -e x y", "ls --help", "cat a b", "rg x -g", "git status", "cat a\nls"] {
+    for command in ["cat file; ls", "ls > out", "cat a | grep b", "cat `pwd`", "ls *", "rg -e x y", "ls --help", "cat a b", "rg x -g", "git status; git diff", "cat a\nls"] {
         let a = Activity { tool: "Bash", literal: command.clone() }
         classify(mut a, command)
         assert a.action.is_empty() && activity_row(a, true).label == tui.single_line(command)
@@ -329,16 +363,16 @@ test "semantic activities accept only simple inspection words and known switches
     completed(mut log, display, "Error: exit status: 1\nfailed")
     completed(mut log, display, "Skipped by model: not needed")
     let view = log.render(60, 6)
-    assert view.contains("✓ Bash · List pkg") && view.contains("! Bash · List pkg: Error: exit status: 1")
+    assert view.contains("✓${DIM} Bash · List pkg") && view.contains("! Bash · List pkg: Error: exit status: 1")
     assert view.contains("skip Bash") && !view.contains("Bash calls")
     let read = activity(ai.Call { name: "read", call_id: "b", arguments: r#"{"path":"notes"}"# }, .Yolo)
     assert completed(mut log, read, "Skipped: examples\nSkipped by model: example") is .Ok
-    assert log.render(60, 1).contains("✓ Read notes")
+    assert log.render(60, 1).contains("✓${DIM} Read notes")
     completed(mut log, display, "Exit status: 0\nfirst\n[output truncated: middle omitted]\nlast")
     let warning = log.render(60, 1)
     assert warning.contains("! Warning Bash · List pkg: output truncated") && !warning.contains("Exit status: 0")
     completed(mut log, display, "Exit status: 0")
-    assert log.render(60, 1).contains("✓ Bash · List pkg -la")
+    assert log.render(60, 1).contains("✓${DIM} Bash · List pkg -la")
 }
 
 test "a failed action skips later changes but not reads and resets at the next response" {

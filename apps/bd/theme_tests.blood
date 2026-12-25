@@ -1,0 +1,28 @@
+namespace bd
+
+test "theme override takes priority over the last COLORFGBG field" {
+    for bg in ["0;15", "0;default;7", "15;231", "0;255"] {
+        assert light_theme("auto", bg) && !light_theme("dark", bg)
+    }
+    for bg in ["", "15", "0;bad", "15;0", "0;16", "0;232", "0;256"] {
+        assert !light_theme("auto", bg) && light_theme("light", bg)
+    }
+}
+
+test "theme changes only emitted colors, including combined prompt and link styles" {
+    let link = "link"
+    let literal = "38;2;207;213;231m 中文 👩‍💻"
+    let text = "\x1b[3;1H\x1b[1;38;2;197;175;253;48;2;39;36;55m› $RESET\x1b[4;38;2;137;180;250m$link$RESET"
+    assert themed(false, text.clone()) == text
+    assert themed(true, move text) == "\x1b[3;1H\x1b[1;38;2;88;46;153;48;2;244;240;252m› $RESET\x1b[4;38;2;25;72;157m$link$RESET"
+    assert themed(true, literal.clone()) == literal
+}
+
+test "light frame and incremental clock share the palette" {
+    let app = sample_app()
+    app.light = true
+    let screen = frame(mut app, 100, 24)
+    assert screen.contains("\x1b[38;2;88;46;153m") && !screen.contains(ACCENT)
+    assert screen.contains("\x1b[38;2;75;79;99m") && !screen.contains(DIM)
+    assert themed(true, header(app, 99)).contains("\x1b[38;2;88;46;153m")
+}

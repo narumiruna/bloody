@@ -202,7 +202,7 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
                 if msg.role == .User {
                     sent.push(msg.content.clone())
                     transcript.push_prompt(msg.content)
-                } else if msg.role == .Assistant { transcript.push_markdown("  bd", msg.content) }
+                } else if msg.role == .Assistant { transcript.push_markdown("  ◆ bd", msg.content) }
             }
             .Call(call) => {
                 // Approval may have changed since the journal was written.
@@ -223,6 +223,7 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     }
     reset_recall(mut app)
     app.sent = move sent
+    if app.detailed_ui { transcript.toggle_tools() }
     app.transcript = move transcript
     invalidate_compaction(mut app)
     app.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved, bytes: chat.stat.len }

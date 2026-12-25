@@ -49,6 +49,7 @@ test "threshold freezes once, isolates prompt, ignores stale usage and invalidat
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         assert app.session.generation() == 1 && app.session.context().len() == 2
+        assert app.transcript.contains("Auto · Context compacted · 60% →")
         let usage = ai.Usage { input_tokens: 200000, output_tokens: 50, total_tokens: .None }
         receive(mut app, .Model(ai.Completion { text: "reply", usage: .Some(usage) }))
         assert input_tokens(app) < 10000 && app.session.context().len() == 3

@@ -10,6 +10,7 @@ priv struct Markdown {
     text: str = ""
     spans: Vec<Span> = []
     lists: Map<u64, u64> = Map.new()
+    prose: Vec<u64> = []
 }
 
 priv fn Markdown.styled(mut doc: Markdown, text: str, style: Style) {
@@ -74,6 +75,7 @@ priv fn Markdown.inline_text(mut doc: Markdown, line: str) {
 }
 
 priv fn Markdown.block(mut doc: Markdown, line: str) {
+    if !line.is_empty() && !line.contains("://") { doc.prose.push(doc.text.len()) }
     if line.trim() == "---" || line.trim() == "***" || line.trim() == "___" {
         doc.styled(std.text.repeat("─", 32), .Muted)
         return

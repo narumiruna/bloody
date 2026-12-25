@@ -10,44 +10,10 @@ priv struct Activity {
     flags: str = ""
     reason: str = ""
     skip: bool = false
-}
-
-priv fn classify(mut a: Activity, command: str) {
-    // Accept plain words only. In particular don't interpret quoting, globbing,
-    // assignments, substitutions, redirection or command separators.
-    for c in command.chars() {
-        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 160 { continue }
-        if c != 32 && c != 45 && c != 46 && c != 47 && c != 95 { return }
-    }
-    let words: Vec<str> = []
-    for word in command.split_views(" ") {
-        if word.is_empty() { continue }
-        if words.len() >= 5 { return }
-        words.push(word.to_owned())
-    }
-    if words.is_empty() { return }
-    let program = words[0]
-    let search = program == "rg" || program == "grep"
-    let i: u64 = 1
-    while i < words.len() && words[i].starts_with("-") {
-        let flag = words[i]
-        if search && (flag == "-n" || flag == "-i" || flag == "-F") { i += 1; continue }
-        if program == "ls" && (flag == "-l" || flag == "-a" || flag == "-la" || flag == "-al") { i += 1; continue }
-        return
-    }
-    let count = words.len() - i
-    if program == "ls" && count <= 1 {
-        a.action = "List"
-        a.target = if count == 0 { "." } else { words[i].clone() }
-    } else if program == "cat" && count == 1 {
-        a.action = "Read"
-        a.target = words[i].clone()
-    } else if search && (count == 1 || count == 2) {
-        if count == 2 && words[i + 1].starts_with("-") { return }
-        a.action = "Search"
-        a.target = if count == 1 { words[i].clone() } else { "${words[i]} in ${words[i + 1]}" }
-    }
-    if !a.action.is_empty() && i > 1 { a.flags = std.text.join(words.slice(1, i), " ") }
+    file: str = ""
+    stats: str = ""
+    diff: str = ""
+    duration_ms: u64 = 0
 }
 
 priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
@@ -60,6 +26,7 @@ priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
     }
     let a = Activity { tool: tool.clone(), literal: tool.clone() }
     let args = coding_agent.arguments(call, approval) ?? return a
+    if tool == "Edit" { edit_preview(mut a, args) }
     let value = args.get_view(if tool == "Bash" { "command" } else { "path" }) ?? return a
     if tool == "Bash" {
         if value.trim().is_empty() || value.contains("\u{0}") { return a }
@@ -73,6 +40,7 @@ priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
     } else {
         a.action = tool.clone()
         a.target = tui.single_line(value)
+        if a.target == value { a.file = value.to_owned() }
     }
     let gap = if tool == "Write" { "  " } else { "   " }
     let suffix = ""
@@ -97,11 +65,13 @@ priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
             "Read" => "Reading"
             "Search" => "Searching for"
             "List" => "Listing"
+            "Git" => "Git"
             "Write" => "Writing"
             _ => "Editing"
         } }
         row.label = if row.bash { "Bash · $verb" } else { move verb }
     }
+    row.file = a.file.clone()
     row.flags = a.flags.clone()
     if active {
         row.status = .Running
@@ -135,7 +105,11 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> O
         let first = output[0..output.find("\n") ?? output.len()]
         row.note = tui.label(first, 256)
     }
-    transcript.push_activity(move row, a.literal, output)
+    if row.status == .Success { row.duration_ms = a.duration_ms }
+    if row.status == .Success && !a.stats.is_empty() {
+        row.flags = a.stats.clone()
+        transcript.push_activity(move row, a.literal, "$output${a.diff}")
+    } else { transcript.push_activity(move row, a.literal, output) }
     result
 }
 

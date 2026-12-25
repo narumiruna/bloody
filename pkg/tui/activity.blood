@@ -10,7 +10,25 @@ pub struct ToolRow {
     pub label: str = ""
     pub target: str = ""
     pub flags: str = ""
+    pub file: str = ""
+    pub duration_ms: u64 = 0
     pub note: str = ""
+}
+
+// Only link successful native file operations with the full path visible.
+// Encode each component separately; never accept a URI from tool output.
+priv fn file_link(root: str, row: ToolRow, line: str) -> str {
+    if !root.starts_with("/") || row.bash || row.file.is_empty() || row.file.starts_with("/") ||
+        !line.starts_with("  ✓ ${row.label} ${row.target}") || !row.target.starts_with(row.file) ||
+        single_line(row.file) != row.file { return "" }
+    let uri = "file://"
+    for part in std.path.join(root, row.file).split_views("/") {
+        if part == ".." { return "" }
+        if part.is_empty() || part == "." { continue }
+        uri.push("/")
+        std.enc.push_percent(mut uri, part, .Component)
+    }
+    "\x1b]8;;$uri\x1b\\"
 }
 
 priv fn marker(status: ToolStatus) -> str {
@@ -62,6 +80,7 @@ priv struct Group {
     reads: u64 = 0
     searches: u64 = 0
     listings: u64 = 0
+    duration_ms: u64 = 0
 }
 
 priv fn count(mut details: str, n: u64, noun: str, plural: str) {
@@ -69,6 +88,14 @@ priv fn count(mut details: str, n: u64, noun: str, plural: str) {
     if !details.is_empty() { details.push(", ") }
     details.push("$n ")
     details.push(if n == 1 { noun } else { plural })
+}
+
+priv fn timed_line(move line: str, ms: u64, cols: u64) -> str {
+    if ms == 0 { return move line }
+    let elapsed = if ms < 1000 { "${ms}ms" } else { "${ms / 1000}.${ms / 100 % 10}s" }
+    let used = std.text.str_width(line) + elapsed.len()
+    if used + 5 <= cols { line.push("${std.text.repeat(" ", cols - used - 2)}$elapsed") }
+    move line
 }
 
 priv fn grouped(g: Group, cols: u64) -> str {

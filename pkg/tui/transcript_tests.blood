@@ -1,15 +1,28 @@
 namespace tui
 
-test "prompts align as right-side blocks across resizes and appends" {
+test "prompts stay left aligned across resizes and appends" {
     let log = Transcript.new()
     log.push_prompt("你好\nx")
     log.push("", "reply")
     let wide = log.render(10, 8)
-    assert wide.starts_with("    ${PROMPT}› ") && wide.contains("\r\n    ${PRIMARY}  x")
+    assert wide.starts_with("${PROMPT}▌ ") && wide.contains("\r\n${sgr(.Primary)}  x")
     assert wide.ends_with("\r\nreply")
-    assert log.render(6, 8).starts_with("${PROMPT}› ")
+    assert log.render(6, 8).starts_with("${PROMPT}▌ ")
     log.push_prompt("ok")
-    assert log.render(6, 8).contains("\r\n  ${PROMPT}› ")
+    assert log.render(6, 8).contains("\r\n${PROMPT}▌ ")
+}
+
+test "wide prose wraps by display cells while fenced code keeps the viewport width" {
+    let log = Transcript.new()
+    let text = std.text.repeat("界", 60)
+    log.push_markdown("", "$text\n```\n$text\n```")
+    let wide = log.render(160, 8)
+    assert wide.starts_with("  ${std.text.repeat("界", 56)}\r\n  界界界界\r\n")
+    assert wide.contains(text)
+    // Full rows soft-wrap without CRLF; count indexed rows instead.
+    let _ = log.render(50, 8)
+    assert log.starts.len() == 6
+    assert log.render(160, 8) == wide
 }
 
 test "transcript follows output until paged, anchors on append and resumes at the end" {
@@ -165,11 +178,11 @@ test "inspection ranges extend in place, never include previews, and split at ev
     for action in ["Write", "Edit", ""] {
         log.push_activity(ToolRow { action: action.clone(), label: "boundary" }, "other", "")
         log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-        assert log.render(60, 2).contains("boundary") && log.render(60, 1).contains("✓ Read")
+        assert log.render(60, 2).contains("boundary") && log.render(60, 1).contains("✓${MUTED} Read")
     }
     log.push("  ! ", "notice")
     log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-    assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓ Read")
+    assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓${MUTED} Read")
 }
 
 test "live tails reuse the index and expanded results do not add blank rows" {

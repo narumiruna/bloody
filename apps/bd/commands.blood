@@ -28,6 +28,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/new" => {
                 reset_session(mut app)
                 app.transcript = tui.Transcript.new()
+                if app.detailed_ui { app.transcript.toggle_tools() }
                 app.sent.clear()
             }
             "/resumes" => resume_menu(mut app)
@@ -128,6 +129,10 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     if key is .ToggleTools {
         if app.screen is .Chat { app.transcript.toggle_tools() }
+        return
+    }
+    if key is .End && app.screen is .Chat && app.transcript.scrolled() && !suggesting(app) {
+        app.transcript.follow()
         return
     }
     let wheel = key is .WheelUp || key is .WheelDown

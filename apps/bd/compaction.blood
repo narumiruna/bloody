@@ -54,8 +54,10 @@ priv fn finish_compaction(mut app: App, move result: Summary) {
         app.compact.measured = 0
         app.compact.failures = 0
         app.compact.retry_at = 0
+        let before = app.compact.percent
         update_percent(mut app)
-        if t.manual { line(mut app, "  ✓ ", "Context compacted.") }
+        let message = if t.manual { "Context compacted" } else { "Auto · Context compacted" }
+        line(mut app, "  ✓ ", "$message · $before% → ${app.compact.percent}%")
     } else if t.manual {
         line(mut app, "  ! ", "Could not compact context. The conversation is unchanged.")
     } else {
