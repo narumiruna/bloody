@@ -208,6 +208,58 @@ test "data field projections span two full collections" {
     let _ = compile("let kit={resolve:2}; ${projection_script(MAX_ITEMS)}", lookup_tools())?
 }
 
+test "rejected awaits cannot add arbitrary normal values to an outer throw" {
+    for statement in ["throw await Promise.reject(kit)", "throw await Promise.reject(kit).then()",
+                      "await Promise.reject(kit); throw {resolve:2}"] {
+        let body = "try {$statement} catch(k) { let {resolve}=k; return Tools.lookup(resolve) }; 1"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $body"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (_, call) = start(compile("let kit={resolve:2}; $body", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let valid = "try {false && await Promise.reject(1); throw {resolve:2}} catch(k) {return Tools.lookup(k.resolve)}"
+    let (_, call) = start(compile(valid, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "subscripts distinguish alternative keys, missing values and throwing receivers" {
+    for expr in ["(await Promise.race([[kit],null]))[0]", r#"[kit][await Promise.race([0,"missing"])]"#,
+                 r#"[kit,{resolve:3}][await Promise.race([0,"missing"])]"#,
+                 r#"await Promise.resolve(kit).then([][await Promise.race(["a","b"])])"#] {
+        let body = "let {resolve}=$expr; Tools.lookup(resolve)"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $body"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (_, call) = start(compile("let kit={resolve:2}; $body", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let recovery = "try {return (await Promise.race([null,[2]]))[0]} catch(e) {return Tools.read(e)}"
+    let (_, request) = start(compile(recovery, files())?)
+    assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+    assert result_of("let i=0; i=i+1; [1,2][i]")? == Event.Done(.Int(2))
+}
+
+priv fn positional_script(n: u64, index: u64) -> str {
+    let row = "[${std.text.repeat("[kit,{resolve:3}],", n)}]"
+    let body = "let {resolve}=(await Promise.all(xs))[$index]; return Tools.lookup(resolve)"
+    "let rows=[$row,$row]; for row in rows { for xs in row { $body } }; 1"
+}
+
+test "positional resolver projections at the single collection boundary" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${positional_script(32,0)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "positional resolver projections beyond the single collection boundary" {
+    let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); ${positional_script(33,0)}"
+    assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+}
+
+test "the adjacent data column remains usable in wide projections" {
+    let src = "let kit=Promise.withResolvers(); ${positional_script(33,1)}"
+    let (_, call) = start(compile(src, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(3) }])
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)

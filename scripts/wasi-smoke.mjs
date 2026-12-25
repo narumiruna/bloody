@@ -140,6 +140,8 @@ function smoke(workers) {
     'await Promise.resolve(Promise.withResolvers()).catch(await Promise.resolve(undefined))',
     '{resolve: Promise.withResolvers().resolve}',
     '[Promise.withResolvers()][0]',
+    '(await Promise.race([[Promise.withResolvers()],null]))[0]',
+    '[Promise.withResolvers()][await Promise.race([0,"missing"])]',
     'await Promise.resolve(Promise.withResolvers()).then([].missing)',
     'await Promise.resolve(Promise.withResolvers()).then(Promise.withResolvers().resolve(1))',
     '(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason',
@@ -183,6 +185,7 @@ function smoke(workers) {
     [reply(1, 2), done([3, 3])],
   );
 
+  both([start('await Tools.lookup(1); let kit=Promise.withResolvers(); try {throw await Promise.reject(kit)} catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1'), failed('argument_type')]);
   const recoveryTools = [{ name: 'get', input: 'none', output: 'json' }, { name: 'read', input: 'str', output: 'str' }];
   for (const source of [
     'let v=await Tools.get(); let r=(await Promise.allSettled([Promise.all(v)]))[0]; Tools.read(r.reason)',
