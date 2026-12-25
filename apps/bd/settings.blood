@@ -12,6 +12,7 @@ priv enum StorageError {
     UnsafePermissions
     ConfigChanged
     InvalidSettings
+    SettingsNotSynced
     InvalidAuth
     LoginRequired
     LoginUncertain
@@ -71,9 +72,14 @@ priv fn stage_private(path: str, json: str) -> std.sys.AtomicFile needs { std.sy
     move file
 }
 
-priv fn write_private(path: str, json: str) needs { std.sys.Fs } fails { StorageError } {
+// SyncDir means the new file is visible, but may not survive a crash.
+priv fn write_private(path: str, json: str, sync_failure: StorageError = .StorageUnavailable)
+    needs { std.sys.Fs } fails { StorageError } {
     let file = stage_private(path, json)?
-    std.sys.AtomicFile.commit_durable(move file, .Stable) ?? fail .StorageUnavailable
+    if (try std.sys.AtomicFile.commit_durable_staged(move file, .Stable)) is .Err(e) {
+        if e is .SyncDir { .. } { fail sync_failure }
+        fail .StorageUnavailable
+    }
 }
 
 // Catalogs change. A stale model ID must not prevent the user from selecting another.
@@ -102,7 +108,7 @@ priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails {
     let root = directory_path(lock)
     let old = read_settings(root)?
     if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
-    write_private("$root/settings.json", std.json.encode(settings))?
+    write_private("$root/settings.json", std.json.encode(settings), .SettingsNotSynced)?
 }
 
 priv fn check_credential(provider: ai.Provider, credential: ai.Credential) fails { StorageError } {
@@ -203,11 +209,7 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, binding: Option
     // Retire the expired record before spending its single-use refresh token.
     // A crash or failed rotation write must never replay it on the next request.
     let path = "$root/auth.json"
-    let retirement = stage_private(path, std.json.encode(auth))?
-    if (try std.sys.AtomicFile.commit_durable_staged(move retirement, .Stable)) is .Err(e) {
-        if e is .SyncDir { .. } { fail .LoginRequired }
-        fail .StorageUnavailable
-    }
+    write_private(path, std.json.encode(auth), .LoginRequired)?
     // Even a failed exchange may have consumed the token at the provider.
     let .Ok(updated) = refresh(old) else { fail .LoginRequired }
     check_credential(provider, updated) ?? fail .LoginRequired

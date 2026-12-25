@@ -28,8 +28,12 @@ priv fn settings_menu(mut app: App) {
 priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
     let next = Settings { provider: app.settings.provider.clone(), model: id.clone() }
     if (try save_settings(app.dir, next)) is .Err(e) {
-        line(mut app, "  ! ", "Cannot save settings: $e")
-        return
+        if e is .SettingsNotSynced {
+            line(mut app, "  ! ", "Model changed, but bd could not sync ~/.bd. A crash may lose this change.")
+        } else {
+            line(mut app, "  ! ", "Cannot save settings: $e")
+            return
+        }
     }
     app.settings = move next
     line(mut app, "  model  ", id)

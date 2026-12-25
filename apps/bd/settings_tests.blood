@@ -179,6 +179,23 @@ priv layer FailDirectorySync: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+test "a model change stays visible after publication even if the directory sync fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        provide { FailDirectorySync } {
+            select_model(mut app, "gpt-5.4-mini")
+        }
+        assert app.settings == key_settings()
+        assert load_settings(app.dir)? == app.settings
+        assert app.transcript.contains("could not sync")
+        assert status(app).contains("gpt-5.4-mini")
+    }
+}
+
 test "a failed login publication restores the selection and leaves the previous key usable" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
         let home = std.r#test.TempDir.new()?
