@@ -1,5 +1,11 @@
 namespace bd
 
+priv fn suggesting(app: App) -> bool {
+    // Keep at least one full command name and the input visible together.
+    let fits = (app.cols == 0 || app.cols >= 12) && (app.rows == 0 || app.rows >= 2)
+    app.screen is .Chat && !app.suggestions.labels.is_empty() && fits
+}
+
 priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
@@ -108,7 +114,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
     // A scrollback page may show a different command from the pending one.
     if app.screen is .Allow && app.review != .Ready { return }
     if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
-        if app.screen is .Chat && !app.suggestions.labels.is_empty() {
+        if suggesting(app) {
             if key is .Up || key is .Down {
                 app.suggestions.apply(key)
                 return

@@ -34,14 +34,13 @@ priv fn footer(app: App, cells: u64) -> str {
     let info = status(app)
     if app.screen != .Chat { return tui.label(info, cells) }
     if !app.working.is_empty() {
-        if !app.session.busy() { return tui.label("Signing in  ·  Ctrl+C cancel", cells) }
         let hints = "${app.session.queued()} queued  ·  Enter steer  ·  Alt+Enter follow-up  ·  Ctrl+C stop"
         if cells >= std.text.str_width(info) + std.text.str_width(hints) + 2 { return bar(info, hints, cells) }
         let compact = "${app.session.queued()} queued  ·  Ctrl+C stop"
         if cells >= std.text.str_width(info) + std.text.str_width(compact) + 2 { return bar(info, compact, cells) }
         return tui.label(hints, cells)
     }
-    let keys = if !app.suggestions.labels.is_empty() { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
+    let keys = if suggesting(app) { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
         else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
         else { "PgUp/PgDn scroll  ·  / commands  ·  Ctrl+D exit" }
     if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 { return tui.label(info, cells) }
@@ -94,7 +93,7 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
         let gap = std.text.repeat(" ", 12 - name.len())
         let active = i == menu.index
         let marker = if active { "→ " } else { "  " }
-        let line = tui.label("$marker$name$gap$description", cells)
+        let line = if cells < 28 { "$marker$name" } else { tui.label("$marker$name$gap$description", cells) }
         let style = if active { "\x1b[48;2;56;52;72m$ACCENT" } else { DIM }
         out.push("\x1b[${row + i - start};1H$style\x1b[K$line$RESET")
     }
@@ -121,10 +120,11 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push(tui.label("Resize to 32×7 · Esc denies", cells))
         return out
     }
-    let controls = if editing { std.num.min(2, available) }
+    let controls = if suggesting(app) && available == 2 { 1 }
+        else if editing { std.num.min(2, available) }
         else if app.screen is .Allow && available < 9 { 4 }
         else { std.num.min(available, app.menu.labels.len() + 3) }
-    let count = if app.screen is .Chat { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
+    let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
     let height = available - controls - count
     if app.screen is .Allow && app.review is .Start { app.transcript.show_latest(cols) }
     let content = app.transcript.render(cols, height)
@@ -144,6 +144,11 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
             app.review = .Ready
         }
         out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")
+        return out
+    }
+    if !app.working.is_empty() && !app.session.busy() {
+        let waiting = tui.label("${app.working}…  ·  Ctrl+C cancel", cells)
+        out.push("\x1b[${rows};1H$DIM$waiting$RESET")
         return out
     }
     if count > 0 { out.push(suggestions(app, row - count, count, cells)) }

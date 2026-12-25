@@ -313,6 +313,7 @@ def run(t):
     t.send(f"http://localhost:1455/auth/callback?code=dummy-code&state={state}\r")
     raw, data = t.request()
     assert "oauth/token" in raw and "code=dummy-code" in data
+    t.expect("Signing in…  ·  Ctrl+C cancel")
     claims = b'{"https://api.openai.com/auth":{"chatgpt_account_id":"dummy"}}'
     token = base64.urlsafe_b64encode(claims).decode().rstrip("=")
     t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
