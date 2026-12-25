@@ -386,6 +386,42 @@ test "/thinking saves the selected level and shows the effective effort while wo
     }
 }
 
+test "review replay across terminal sizes keeps the current operation and failures visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let app = sample_app()
+        app.cwd = "/src/bd"
+        submit(mut app, "review bd 中文 👩‍💻\ncheck tests", false)
+        for command in ["cat main", "rg -n test pkg", "ls", "cat notes", "cat main", "rg test", "cat app", "grep test app", "ls && pwd", "cat missing"] {
+            let call = ai.Call { name: "bash", call_id: "c", arguments: "{\"command\":\"$command\"}" }
+            let result = if command == "cat missing" { "Error: exit status: 1" } else { "Exit status: 0\nok\n" }
+            completed(mut app.transcript, activity(call, .Yolo), result)
+        }
+        let call = ai.Call { name: "bash", call_id: "next", arguments: r#"{"command":"rg -n test pkg"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Running Bash"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 12_000_000_000 })
+        assert tick(mut app)
+        let widths: Vec<u64> = [40, 60, 80, 120]
+        let heights: Vec<u64> = [10, 16, 24, 36]
+        for i in 0..widths.len() {
+            let folded = frame(mut app, widths[i], heights[i])
+            assert folded.contains("8 Bash calls") && folded.contains("✓ Bash   ls && pwd")
+            assert folded.contains("! Bash · Read missing") && folded.contains("… Bash · Searching for test")
+            assert folded.contains("Ctrl+O details") && folded.contains("Ctrl+C stop")
+            on_key(mut app, .ToggleTools)
+            let details = frame(mut app, widths[i], heights[i])
+            assert details.contains("rg -n test pkg") && details.contains("Error: exit status: 1")
+            assert folded.contains("/src/bd") && details.contains("Ctrl+O collapse")
+            on_key(mut app, .ToggleTools)
+            assert frame(mut app, widths[i], heights[i]) == folded
+        }
+        on_key(mut app, .Interrupt)
+        assert frame(mut app, 80, 24).contains("! Interrupted Bash")
+    }
+}
+
 test "steering keeps the clock while a queued follow-up starts a new turn" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let app = sample_app()

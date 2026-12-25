@@ -356,8 +356,12 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 | Ctrl+U | Clear the input. |
 | PgUp / PgDn or mouse wheel | Navigate the open picker or command suggestions; otherwise scroll the conversation. |
 | Ctrl+C | Stop work and discard queued inputs, cancel a selection, or clear the input. At an empty idle prompt, exit. |
-| Ctrl+O | Expand or fold all tool results in chat. Folded results show one summary line; expanding shows the text returned to the model. |
+| Ctrl+O | Toggle all tool details, even while busy. Expand to see individual commands and text results; press again to restore the summaries. |
 | Ctrl+D | Exit and keep queued inputs for review in `/resumes`. |
+
+The header counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. Set `BD_REDUCED_MOTION=1` to hide the spinner without hiding elapsed time. On narrow screens the phase takes priority over the timer.
+
+In the transcript, `…` marks the current operation. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
 
 Slash commands are local. Use them while idle. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing. On a failed model request or cancellation, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
 

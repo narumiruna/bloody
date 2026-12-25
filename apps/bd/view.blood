@@ -45,7 +45,8 @@ priv fn header(app: App, cells: u64) -> str {
     if app.binding.is_some() {
         let suffix = if app.compact.active.is_some() { " · Compacting" } else { "" }
         let context = "Context ${app.compact.percent}%$suffix"
-        if cells >= std.text.str_width(context) + std.text.str_width(right) + 8 {
+        // Do not crowd the working directory out with optional context usage.
+        if cells >= std.text.str_width(context) + std.text.str_width(right) + 14 {
             right = "$context  $right"
         }
     }

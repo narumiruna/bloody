@@ -26,6 +26,14 @@ Running `bd` opens a full-screen terminal UI in the current working directory. T
 
 **Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation. Type `/mod`, check the `/model` suggestion, and press Tab to complete it. Resize the terminal without typing and verify that the prompt stays at the bottom. Exit with Ctrl+D and verify that the original shell screen returns.
 
+### Follow activity during a turn
+
+Keep the directory, phase and history indicator in the pinned header. Show elapsed whole seconds for the entire turn, not the current job. Steering continues the clock; a queued follow-up starts a new one. Stop the clock on completion, cancellation or error. Sign-in is not a turn. Hide animation for `BD_REDUCED_MOTION=1` or `TERM=dumb`; omit optional animation and timing before clipping the phase.
+
+Mark submitted prompts with `›`, assistant replies with `bd` and the current operation with `…`. Replace the preview with its outcome. A single completed call occupies one folded row. Group consecutive successful inspections (native Read, simple Bash `cat`, `rg`, `grep`, `ls`) in runs of two or more. Count calls, not files. Messages, notices, turn boundaries, writes, edits, unclassified commands, warnings, failures, skips and interruptions break the run. Apply the same presentation when resuming saved history.
+
+**Acceptance check:** During a [review replay](../plans/bd-terminal-ui-captures.md), use Ctrl+O to expand every call into its literal command or tool summary and sanitized text result. Toggle again to recover the folded view. Verify that a failed call stays separate, an active call is not counted, and the draft, scroll anchor and follow mode survive toggling and resizing. Keep stop and queue controls ahead of optional hints.
+
 ### Sign in and select a model
 
 `/login` opens an inline selector, not a text prompt for a credential. The arrow marks the highlighted row. Use the same selector for `/model`.
