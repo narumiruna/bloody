@@ -107,7 +107,9 @@ test "Working clears on failure and Ctrl+C" {
         let app = sample_app()
         submit(mut app, "first", false)
         app.working = "Thinking"
-        on_key(mut app, .Interrupt)
+        let keyboard = tui.Keyboard.new()
+        for key in keyboard.feed("\x1b[27;5;99~") { on_key(mut app, key) }
+        assert !app.session.busy() && app.working.is_empty() && !app.quit
         assert !frame(mut app, 80, 24).contains("Working…")
         submit(mut app, "second", false)
         assert frame(mut app, 80, 24).contains("Working…")

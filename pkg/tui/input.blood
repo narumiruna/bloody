@@ -37,16 +37,31 @@ priv fn sequence(code: str) -> Option<Key> {
         "\x1b[3~" => .Some(.Delete)
         "\x1b[5~" => .Some(.PageUp)
         "\x1b[6~" => .Some(.PageDown)
-        // Disambiguating terminals may also encode Ctrl+letter as CSI u.
-        "\x1b[97;5u" => .Some(.Home)
-        "\x1b[99;5u" => .Some(.Interrupt)
-        "\x1b[100;5u" => .Some(.Eof)
-        "\x1b[101;5u" => .Some(.End)
-        "\x1b[111;5u" => .Some(.ToggleTools)
-        "\x1b[117;5u" => .Some(.Clear)
+        "\x1b[27;5;99~" => .Some(.Interrupt)
         "\x1b[27u" => .Some(.Escape)
         "\x1b[13;2u" | "\x1b[27;2;13~" => .Some(.ShiftEnter)
         "\x1b[13;3u" | "\x1b[27;3;13~" => .Some(.AltEnter)
+        _ => ctrl_shortcut(code)
+    }
+}
+
+priv fn ctrl_shortcut(code: str) -> Option<Key> {
+    if !code.starts_with("\x1b[") || !code.ends_with("u") { return .None }
+    let fields = std.text.split_once(code[2..code.len()-1], ";") ?? return .None
+    if fields.before.is_empty() || fields.after.is_empty() { return .None }
+    let modifiers = fields.after.split(":")
+    // Kitty encodes modifiers as 1 + flags. Ignore Caps Lock and Num Lock.
+    let flags = std.num.parse_u64(modifiers[0]) ?? return .None
+    if flags != 5 && flags != 69 && flags != 133 && flags != 197 { return .None }
+    // Only key presses, not repeats or releases: a second interrupt can exit bd.
+    if modifiers.len() > 1 && (modifiers.len() != 2 || modifiers[1] != "1") { return .None }
+    match fields.before.split(":")[0] {
+        "97" => .Some(.Home)
+        "99" => .Some(.Interrupt)
+        "100" => .Some(.Eof)
+        "101" => .Some(.End)
+        "111" => .Some(.ToggleTools)
+        "117" => .Some(.Clear)
         _ => .None
     }
 }

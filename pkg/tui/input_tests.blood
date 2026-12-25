@@ -80,3 +80,11 @@ test "keyboard disambiguation preserves Ctrl shortcuts" {
     assert k.feed("\x1b[97;5u\x1b[101;5u\x1b[117;5u") == [Key.Home, .End, .Clear]
     assert k.feed("\x1b[99;5u\x1b[100;5u\x1b[111;5u") == [Key.Interrupt, .Eof, .ToggleTools]
 }
+
+test "Ctrl+C accepts modifyOtherKeys and Kitty lock flags but ignores releases" {
+    let k = Keyboard.new()
+    assert k.feed("\x1b[27;5;").is_empty()
+    assert k.feed("99~\x1b[99;69u\x1b[99;133u\x1b[99:67;197:1u") == [Key.Interrupt, .Interrupt, .Interrupt, .Interrupt]
+    assert k.feed("\x1b[99;5:3u\x1b[99;6u\x1b[27;6;99~").is_empty()
+    assert k.feed("\x1b[200~\x1b[27;5;99~\x1b[201~") == [Key.Text("\x1b[27;5;99~")]
+}
