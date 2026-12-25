@@ -79,6 +79,7 @@ class Terminal:
 
     def close(self):
         self.send(b"\x04")
+        self.expect("\x1b[?1000l\x1b[?1006l", raw=True)
         self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
         assert termios.tcgetattr(self.slave) == self.before
@@ -169,6 +170,7 @@ def check_debug_log(path):
 def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
+    t.expect("\x1b[?1006h\x1b[?1000h", raw=True)
     t.expect("bd  /mock/project")
     t.expect("What would you like to build?")
     t.expect("Project files can be changed automatically")
@@ -466,6 +468,10 @@ def run(t):
     assert json.loads(data)["tools"] == auto["tools"]
     lines = "\n".join(f"line {i}" for i in range(30)) + "\nCodex ready"
     t.respond('data: {"type":"response.completed","response":' + result(message(lines)) + '}\n\n')
+    t.expect("Codex ready")
+    t.send(b"\x1b[<64;10;5M")
+    t.expect("↑ History")
+    t.send(b"\x1b[<65;10;5M")
     t.expect("Codex ready")
     t.send(b"\x1b[5~")
     t.expect("↑ History")

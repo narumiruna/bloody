@@ -75,6 +75,10 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         app.quit = true
         return
     }
+    if key is .WheelUp || key is .WheelDown {
+        app.transcript.scroll(key is .WheelUp, 3)
+        return
+    }
     if key is .PageUp || key is .PageDown {
         app.transcript.page(key is .PageUp)
         return

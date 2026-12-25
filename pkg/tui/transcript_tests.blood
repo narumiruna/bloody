@@ -93,3 +93,17 @@ test "list indents reflow with the row budget, not inside URLs or code" {
     assert log.render(6, 1).contains("cdefgh")
     assert log.contains("10. 中文中文")
 }
+
+test "wheel steps clamp to history and restore following at the bottom" {
+    let log = Transcript.new()
+    log.push("", "1\n2\n3\n4\n5\n6")
+    assert log.render(20, 2) == "5\r\n6"
+    log.scroll(true, 3)
+    assert log.render(20, 2) == "2\r\n3"
+    log.scroll(true, 3)
+    assert log.render(20, 2) == "1\r\n2"
+    log.scroll(false, 3)
+    assert log.render(20, 2) == "4\r\n5"
+    log.scroll(false, 3)
+    assert !log.scrolled()
+}
