@@ -23,3 +23,31 @@ test "Markdown blocks, literal code and visible link destinations" {
     }
     assert markdown("```\n**literal**\n- a").text == "```\r\n**literal**\r\n- a"
 }
+
+test "Markdown tables align display cells and retain inline spans" {
+    let doc = markdown("before\n名稱 | n | c\n:---|---:|:---:\n**a** | 12 | `x|y`\n| b\\|c | 3 | z |\nafter")
+    assert doc.text == "before\r\n│ 名稱 │  n │  c  │\r\n├──────┼────┼─────┤\r\n│ a    │ 12 │ x|y │\r\n│ b|c  │  3 │  z  │\r\nafter"
+    let bold = false
+    for span in doc.spans {
+        if span.style is .Bold { bold = doc.text[span.start..span.end] == "a" }
+    }
+    assert bold
+    assert markdown("| x |\n|---|").text == "│ x │\r\n├───┤"
+    assert markdown("a | b\n--- | ???").text == "a | b\r\n--- | ???"
+    assert markdown("```\na | b\n---|---\n```").text == "a | b\r\n---|---"
+}
+
+test "Mermaid paths resolve labels and preserve unsupported diagrams as code" {
+    let doc = markdown("```mermaid\nflowchart LR\nA[開始] --> B{完成?}\nB -->|否| A\n```\nend")
+    assert doc.text == "[ 開始 ] ──▶ ◇ 完成? ◇\r\n◇ 完成? ◇ ── 否 ──▶ [ 開始 ]\r\nend"
+    assert doc.spans[0].style is .Code
+    assert markdown("```mermaid\ngraph TD; A-->B(終)\n```").text == "[ A ]\r\n  ↓\r\n( 終 )"
+    assert markdown("```mermaid\nsequenceDiagram\nA->>B: hi\n```").text == "mermaid\r\nsequenceDiagram\r\nA->>B: hi"
+    assert markdown("```mermaid\ngraph LR\nA -->\n```").text == "mermaid\r\ngraph LR\r\nA -->"
+}
+
+test "Mermaid reverse edges and terminal controls stay visible and inert" {
+    let doc = markdown("```mermaid\ngraph RL\nA -->|yes| B[\x1b中文] --> C\n```")
+    assert doc.text == "[ C ] ◀── [ ␛中文 ] ◀── yes ── [ A ]"
+    assert markdown("```mermaid\ngraph BT\nA-->B\n```").text == "[ B ]\r\n  ↑\r\n[ A ]"
+}

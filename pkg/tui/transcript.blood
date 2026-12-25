@@ -5,7 +5,8 @@ namespace tui
 pub struct Transcript {
     priv text: str = ""
     priv spans: Vec<Span> = []
-    priv compact: Map<u64, u64> = Map.new()
+    priv tools: Map<u64, u64> = Map.new()
+    priv expanded: bool = false
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
     priv preview: Option<u64> = .None
@@ -29,7 +30,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let url = false
     while at < t.text.len() {
         t.starts.push(at)
-        if t.compact.lookup(at) is .Some(stop) { at = stop; continue }
+        if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
         let left = t.cols
         if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
             t.indents.insert(at, indent)
@@ -78,9 +79,19 @@ pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
 }
 
 pub fn Transcript.push_compact(mut t: Transcript, text: str) {
+    t.push_tool(single_line(text), "")
+}
+
+// A folded tool occupies one row. Keep the literal body in the transcript so
+// scrolling can use the same byte anchors in either view.
+pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
     let start = t.text.len()
-    t.text.push(visible(text, true))
-    t.compact.insert(start, t.text.len() + 2)
+    t.text.push(plain(header))
+    if !body.is_empty() {
+        t.text.push("\r\n")
+        t.text.push(plain(body))
+    }
+    t.tools.insert(start, t.text.len() + 2)
     t.finish(start)
 }
 
@@ -140,7 +151,15 @@ pub fn Transcript.scroll(mut t: Transcript, up: bool, step: u64) {
 }
 
 priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
-    if cols == t.cols { return }
+    if cols != t.cols { t.reindex(cols) }
+}
+
+pub fn Transcript.toggle_tools(mut t: Transcript) {
+    t.expanded = !t.expanded
+    if t.cols > 0 { t.reindex(t.cols) }
+}
+
+priv fn Transcript.reindex(mut t: Transcript, cols: u64) {
     let anchor = if t.top is .Some(i) { t.starts[i] } else { 0 }
     t.full_width_rows = 0
     t.cols = cols
@@ -243,8 +262,10 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
         let limit = if hard { stop - 2 } else { stop }
         let indent = t.indents.lookup(start) ?? 0
         if indent > 0 { out.push(std.text.repeat(" ", indent)) }
-        if t.compact.contains(start) {
-            out.push("$MUTED${label(t.text[start..limit], cols)}$RESET")
+        if !t.expanded && t.tools.contains(start) {
+            let entry = t.text[start..limit]
+            let line = entry[0..entry.find("\r") ?? entry.len()]
+            out.push("$MUTED${label(line, cols)}$RESET")
         } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
         else { t.draw(mut out, start, limit, mut index) }
         // Full rows soft-wrap naturally so a long sign-in URL stays copyable.

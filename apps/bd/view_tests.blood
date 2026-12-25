@@ -271,3 +271,20 @@ test "transcript scrollbar tracks wrapped history and disappears when it fits" {
     let large = frame(mut app, 20, 7)
     assert !large.contains("┃") && !large.contains("│") && !app.transcript.scrolled()
 }
+
+test "Ctrl+O toggles tool results without editing the draft or model history" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = shell_preview("echo hello")
+        let _ = app.job.take()
+        receive(mut app, .Tool { summary: "Bash   echo hello", output: "first\nsecond" })
+        app.editor.apply(.Text("draft"))
+        let folded = frame(mut app, 100, 24)
+        assert folded.contains("✓ Bash") && !folded.contains("second")
+        on_key(mut app, .ToggleTools)
+        assert frame(mut app, 100, 24).contains("first\r\nsecond")
+        on_key(mut app, .ToggleTools)
+        assert frame(mut app, 100, 24) == folded
+        assert app.editor.text == "draft"
+        assert app.session.history[3] is .Output { output, .. } && output == "first\nsecond"
+    }
+}

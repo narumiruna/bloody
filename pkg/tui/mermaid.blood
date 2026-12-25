@@ -1,0 +1,84 @@
+namespace tui
+
+// Render each declared path independently, so branches and cycles need no
+// recursive graph traversal. Resolve references after reading all labels.
+priv struct FlowStep { id: str, edge: str }
+
+priv fn flow_node(raw: str, mut labels: Map<str, str>) -> Option<str> {
+    let n: u64 = 0
+    while n < raw.len() {
+        let c = raw.byte(n)
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 || c == 45 || c >= 128) { break }
+        n += 1
+    }
+    if n == 0 { return .None }
+    let id = raw[0..n].clone()
+    if n == raw.len() { return .Some(move id) }
+    let shape = raw[n..raw.len()]
+    if shape.len() < 3 { return .None }
+    if !shape.ends_with("]") && !shape.ends_with(")") && !shape.ends_with("}") { return .None }
+    let body = shape[1..shape.len() - 1].trim()
+    let label = if shape.starts_with("[") && shape.ends_with("]") { "[ $body ]" }
+        else if shape.starts_with("(") && shape.ends_with(")") { "( $body )" }
+        else if shape.starts_with("{") && shape.ends_with("}") { "◇ $body ◇" }
+        else { return .None }
+    labels.insert(id.clone(), move label)
+    .Some(move id)
+}
+
+priv fn mermaid(source: str) -> Option<str> {
+    let direction = ""
+    let paths: Vec<Vec<FlowStep>> = []
+    let labels: Map<str, str> = Map.new()
+    for part in source.replace(";", "\r\n").split("\r\n") {
+        let line = part.trim()
+        if line.is_empty() || line.starts_with("%%") { continue }
+        if direction.is_empty() {
+            if !line.starts_with("graph ") && !line.starts_with("flowchart ") { return .None }
+            let space = line.find(" ") ?? return .None
+            direction = line[space + 1..line.len()].trim()
+            if direction != "LR" && direction != "RL" && direction != "TD" && direction != "TB" && direction != "BT" { return .None }
+            continue
+        }
+        let path: Vec<FlowStep> = []
+        for token in line.split("-->") {
+            let node = token.trim()
+            let edge = ""
+            if node.starts_with("|") && !path.is_empty() {
+                let close = node.find_from("|", 1) ?? return .None
+                edge = node[1..close].trim()
+                node = node[close + 1..node.len()].trim()
+            }
+            let id = flow_node(node, mut labels) ?? return .None
+            path.push(FlowStep { id: move id, edge: move edge })
+        }
+        paths.push(move path)
+    }
+    if paths.is_empty() { return .None }
+    let reverse = direction == "RL" || direction == "BT"
+    let vertical = direction != "LR" && direction != "RL"
+    let out = ""
+    for path in paths {
+        if !out.is_empty() { out.push(if vertical { "\r\n\r\n" } else { "\r\n" }) }
+        for j in 0..path.len() {
+            let k = if reverse { path.len() - 1 - j } else { j }
+            if j > 0 {
+                let edge = path[if reverse { k + 1 } else { k }].edge
+                if vertical {
+                    out.push(if reverse { "\r\n  ↑" } else { "\r\n  ↓" })
+                    if !edge.is_empty() { out.push(" $edge") }
+                    out.push("\r\n")
+                } else {
+                    out.push(if reverse { " ◀──" } else { " ──" })
+                    if !edge.is_empty() { out.push(" $edge ──") }
+                    out.push(if reverse { " " } else { "▶ " })
+                }
+            }
+            let id = path[k].id
+            if labels.get_view(id) is .Some(label) { out.push(label) }
+            else { out.push("[ $id ]") }
+            if out.len() > 65536 { return .None }
+        }
+    }
+    .Some(move out)
+}

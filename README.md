@@ -344,6 +344,7 @@ bd
 | Enter | Send a new task. While busy, steer the current task: let the current operation finish, skip pending calls, and send the correction before another tool runs. |
 | Alt+Enter | While busy, queue a follow-up. Follow-ups start in order after the previous task finishes. |
 | Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
+| Ctrl+O | Expand or fold all tool results in chat. Folded results show one summary line; expanding shows the text returned to the model. |
 | Ctrl+D | Exit. |
 
 The three commands are local. Use them while idle. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.

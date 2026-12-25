@@ -107,3 +107,19 @@ test "wheel steps clamp to history and restore following at the bottom" {
     log.scroll(false, 3)
     assert !log.scrolled()
 }
+
+test "folded tools keep literal output and anchor a page inside the body on collapse" {
+    let log = Transcript.new()
+    log.push_tool("✓ Read", "**界**\n\x1b[2J\nlast")
+    log.push("", "after")
+    let folded = log.render_scrollable(24, 2)
+    assert folded == "${MUTED}✓ Read$RESET\r\nafter"
+    log.toggle_tools()
+    assert log.render(24, 6) == "✓ Read\r\n**界**\r\n␛[2J\r\nlast\r\nafter"
+    assert log.render_scrollable(24, 2).contains("┃")
+    log.page(true)
+    assert log.render(24, 1) == "␛[2J"
+    log.toggle_tools()
+    assert log.render(10, 1) == "${MUTED}✓ Read$RESET"
+    assert log.render_scrollable(24, 2) == folded
+}

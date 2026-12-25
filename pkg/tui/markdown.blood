@@ -117,6 +117,13 @@ priv fn markdown(text: str) -> Markdown {
                 }
                 break
             }
+            if line[3..line.len()].trim() == "mermaid" && flow_diagram(lines, i + 1, end) is .Some(diagram) {
+                if emitted { doc.text.push("\r\n") }
+                doc.styled(diagram, .Code)
+                emitted = true
+                i = end + 1
+                continue
+            }
             for j in i..end {
                 if j == i && line.len() == 3 { continue }
                 if emitted { doc.text.push("\r\n") }
@@ -127,10 +134,105 @@ priv fn markdown(text: str) -> Markdown {
             i = end + 1
         } else {
             if emitted { doc.text.push("\r\n") }
-            doc.block(line)
+            let end = doc.table(lines, i)
+            if end == i { doc.block(line); i += 1 }
+            else { i = end }
             emitted = true
-            i += 1
         }
     }
     doc
+}
+
+priv enum Alignment { Left, Center, Right }
+
+// Outer pipes are optional. Escaped pipes and pipes in inline code are data.
+priv fn table_cells(line: str) -> Vec<str> {
+    let row = line.trim()
+    let cells: Vec<str> = []
+    let at: u64 = if row.starts_with("|") { 1 } else { 0 }
+    let start = at
+    let code = false
+    while at < row.len() {
+        let c = row.byte(at)
+        if c == 92 && at + 1 < row.len() { at += 2; continue }
+        if c == 96 { code = !code }
+        if c == 124 && !code {
+            cells.push(row[start..at].trim().replace("\\|", "|"))
+            start = at + 1
+        }
+        at += 1
+    }
+    if start < row.len() { cells.push(row[start..row.len()].trim().replace("\\|", "|")) }
+    cells
+}
+
+priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
+    if start + 1 >= lines.len() || !lines[start].contains("|") || !lines[start + 1].contains("-") { return start }
+    let align: Vec<Alignment> = []
+    for rule in table_cells(lines[start + 1]) {
+        let left = rule.starts_with(":")
+        let right = rule.ends_with(":")
+        let a: u64 = if left { 1 } else { 0 }
+        let b = rule.len() - (if right { 1 } else { 0 })
+        if b <= a { return start }
+        for i in a..b { if rule.byte(i) != 45 { return start } }
+        align.push(if left && right { .Center } else if right { .Right } else { .Left })
+    }
+    let count = align.len()
+    if count == 0 || (count == 1 && !lines[start + 1].contains("|")) { return start }
+    let widths: Vec<u64> = [1 for _ in 0..count]
+    let cells: Vec<Markdown> = []
+    let end = start
+    // Bound padding amplification from a single exceptionally long cell.
+    let width = 1 + 4 * count
+    while end < lines.len() && lines[end].contains("|") && !lines[end].starts_with("```") {
+        let row = table_cells(lines[end])
+        if row.len() != count { break }
+        for col in 0..count {
+            let cell = Markdown {}
+            cell.inline_text(row[col])
+            let w = std.text.str_width(cell.text)
+            if w > widths[col] {
+                width += w - widths[col]
+                widths[col] = w
+            }
+            if width > 240 { return start }
+            cells.push(move cell)
+        }
+        end += if end == start { 2 } else { 1 }
+    }
+    if cells.is_empty() { return start }
+    for i in 0..cells.len() {
+        let col = i % count
+        if col == 0 { doc.styled("│", .Muted) }
+        let pad = widths[col] - std.text.str_width(cells[i].text)
+        let before = match align[col] { .Left => 0, .Center => pad / 2, .Right => pad }
+        doc.text.push(std.text.repeat(" ", before + 1))
+        let base = doc.text.len()
+        doc.text.push(cells[i].text)
+        for span in cells[i].spans {
+            doc.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
+        }
+        doc.text.push(std.text.repeat(" ", pad - before + 1))
+        doc.styled("│", .Muted)
+        if i + 1 == count {
+            doc.text.push("\r\n")
+            doc.styled("├", .Muted)
+            for j in 0..count {
+                doc.styled(std.text.repeat("─", widths[j] + 2), .Muted)
+                doc.styled(if j + 1 == count { "┤" } else { "┼" }, .Muted)
+            }
+        }
+        if col + 1 == count && i + 1 < cells.len() { doc.text.push("\r\n") }
+    }
+    end
+}
+
+priv fn flow_diagram(lines: Vec<view str>, start: u64, end: u64) -> Option<str> {
+    let source = ""
+    for j in start..end {
+        source.push(lines[j])
+        source.push("\r\n")
+    }
+    mermaid(source)
 }

@@ -98,19 +98,19 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
             .Ok
         }
         .Skipped(output) => {
-            line(mut app, "  skip  ", output)
+            app.transcript.push_tool("  skip  $output", "")
             app.session.result(move output)
             .Skipped
         }
         .Image { summary, output, image } => {
-            app.transcript.push_compact("  ✓ $summary")
+            app.transcript.push_tool("  ✓ $summary", output)
             app.session.image_result(move output, move image)
             .Ok
         }
         .Tool { summary, output } => {
             let failed = output.starts_with("Error:")
-            if failed { line(mut app, "  ! ", "$summary: $output") }
-            else { app.transcript.push_compact("  ✓ $summary") }
+            if failed { app.transcript.push_tool("  ! $summary: $output", "") }
+            else { app.transcript.push_tool("  ✓ $summary", output) }
             app.session.result(move output)
             if failed { .ToolError } else { .Ok }
         }

@@ -44,7 +44,7 @@ priv fn footer(app: App, cells: u64) -> str {
     }
     let keys = if suggesting(app) { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
         else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
-        else { "PgUp/PgDn scroll  ·  / commands  ·  Ctrl+D exit" }
+        else { "PgUp/PgDn scroll  ·  Ctrl+O tools  ·  / commands" }
     if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 { return tui.label(info, cells) }
     bar(info, keys, cells)
 }

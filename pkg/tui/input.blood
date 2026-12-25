@@ -3,7 +3,7 @@ namespace tui
 @derive(Eq)
 pub enum Key {
     Text(str), Backspace, Delete, Enter, AltEnter, Escape, Up, Down, Left, Right,
-    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, Interrupt, Eof
+    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, Eof
 }
 
 priv const PASTE_END: str = "\x1b[201~"
@@ -138,6 +138,7 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
             8 | 127 => keys.push(.Backspace)
             9 => keys.push(.Tab)
             10 | 13 => keys.push(.Enter)
+            15 => keys.push(.ToggleTools)
             21 => keys.push(.Clear)
             27 => k.escape = "\x1b"
             _ => {}
