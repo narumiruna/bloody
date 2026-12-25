@@ -14,6 +14,7 @@ priv enum StorageError {
     InvalidAuth
     LoginRequired
     LoginUncertain
+    LoginChanged
     StorageUnavailable
 }
 
@@ -187,13 +188,15 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
     }
 }
 
-priv fn current_credential_with(dir: str, provider: ai.Provider, refresh: ai.Credential -> Result<ai.Credential, ai.Error>)
+priv fn current_credential_with(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>,
+    refresh: ai.Credential -> Result<ai.Credential, ai.Error>)
     -> ai.Credential needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let lock = lock_dir(dir, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
     let auth = read_auth(root)?
     let old = auth.remove(provider.id()) ?? fail .LoginRequired
+    if binding != .Some(identity(old)) { fail .LoginChanged }
     if !old.expired() { return old }
 
     // Retire the expired record before spending its single-use refresh token.
@@ -209,7 +212,7 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, refresh: ai.Cre
     updated
 }
 
-priv fn current_credential(dir: str, provider: ai.Provider) -> ai.Credential
+priv fn current_credential(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StorageError } {
-    current_credential_with(dir, provider) { old => try ai.refresh(old) }?
+    current_credential_with(dir, provider, binding) { old => try ai.refresh(old) }?
 }

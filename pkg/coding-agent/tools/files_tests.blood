@@ -1,5 +1,22 @@
 namespace coding_agent
 
+test "an edit detects replacement of the file between read and publication" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-replace") { root =>
+            let path = "$root/file"
+            std.sys.write_text(path, "old text")?
+            let snapshot = std.sys.Fs.lstat(path)?
+            let args: Map<str, str> = Map.new()
+            args.insert("old_text", "old")
+            args.insert("new_text", "new")
+            std.sys.write_text(path, "unrelated update")?
+            assert edit_file(path, "old text", args, snapshot)?.starts_with("Error: file changed")
+            assert std.sys.Fs.read_text(path)? == "unrelated update"
+            assert std.sys.Fs.list(root)?.len() == 1
+        }?
+    }
+}
+
 test "project boundaries, config directory and links are checked before file operations" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-paths") { base =>

@@ -39,6 +39,10 @@ class Terminal:
 
     def start(self, cwd="/mock/project"):
         self.pending = b""
+        mounts = []
+        if cwd == "/mock/parent/project":
+            auth = self.root / "home/.bd"
+            mounts = ["--ro-bind", auth, cwd + "/alias", "--ro-bind", auth / "auth.json", cwd + "/alias-file"]
         self.proc = subprocess.Popen(
             [
                 "bwrap", "--unshare-net", "--die-with-parent", "--clearenv",
@@ -47,7 +51,7 @@ class Terminal:
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 "--bind", self.root, "/mock", "--ro-bind", self.root / "curl", "/usr/bin/curl",
                 "--setenv", "HOME", "/mock/home", "--setenv", "PATH", "/mock/home/.local/bin:/usr/bin",
-                "--chdir", cwd, "bd",
+                *mounts, "--chdir", cwd, "bd",
             ],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
         )
@@ -160,6 +164,11 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[-2]["call_id"] == "skip" and "Skipped" in history[-2]["output"]
     assert history[-1]["content"][0]["text"] == "change"
+    for name in ("alias/auth.json", "alias-file"):
+        t.respond(result(call("read", name, path=name)))
+        _, data = t.request()
+        assert "sk-dummy-private" not in data
+        assert json.loads(data)["input"][-1]["output"].startswith("Error:")
     # A replacement ancestor must not redirect automatic reads, approved writes or Bash.
     (t.root / "parent").rename(t.root / "original")
     (t.root / "parent").symlink_to(".")

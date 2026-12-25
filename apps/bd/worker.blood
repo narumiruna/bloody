@@ -27,21 +27,16 @@ priv fn explain(e: ai.Error) -> str {
 priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
         .Model { model, input, binding } => {
-            let credential = try { current_credential(dir, model.provider)? } catch {
+            let credential = try { current_credential(dir, model.provider, binding)? } catch {
+                StorageError.LoginChanged => return .Error("The login changed. Use /login to start a fresh conversation.")
                 e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")
-            }
-            if binding != .Some(identity(credential)) {
-                return .Error("The login changed. Use /login to start a fresh conversation.")
             }
             match try ai.respond(model, credential, input, coding_agent.tools()) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(explain(e))
             }
         }
-        .Tool { call, approved } => {
-            let config = std.sys.Fs.resolve(dir) ?? return .Tool("Error: cannot locate protected bd directory.")
-            .Tool(coding_agent.execute(call, project, config, approved))
-        }
+        .Tool { call, approved } => .Tool(coding_agent.execute(call, project, dir, approved))
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
             .Err(e) => .Error(explain(e))

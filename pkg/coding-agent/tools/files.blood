@@ -3,6 +3,25 @@ namespace coding_agent
 priv const FILE_LIMIT: u64 = 1024 * 1024
 priv const NOT_REGULAR: str = "Error: expected a regular project file without links."
 
+// A bind mount can expose a protected directory or a single file under
+// another name without adding a hard link. Compare device and inode as well.
+priv fn protected_ids(dir: str) -> Vec<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<std.sys.FileId> = []
+    for path in [dir.clone(), "$dir/auth.json", "$dir/settings.json"] {
+        if std.sys.Fs.exists(path)? {
+            let id = std.sys.Fs.lstat(path)?.file_id() ?? fail std.sys.io(.Denied, path)
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn protected(stat: std.sys.Stat, ids: [std.sys.FileId]) -> bool {
+    let id = stat.file_id() ?? return true
+    for blocked in ids { if id == blocked { return true } }
+    false
+}
+
 priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = args.get("path") ?? return INVALID
@@ -13,7 +32,9 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) 
     // The name is for policy checks only. All I/O starts from the session's pinned directory.
     let root = std.sys.Fs.read_link(anchor)?
     let full = std.path.normalize(std.path.join(root, path))
-    if !std.path.is_under_in(.Posix, full, root) || full == config_dir || std.path.is_under_in(.Posix, full, config_dir) {
+    let config = std.sys.Fs.resolve(config_dir)?
+    let ids = protected_ids(config_dir)?
+    if !std.path.is_under_in(.Posix, full, root) || full == config || std.path.is_under_in(.Posix, full, config) {
         return "Error: path outside the project or in the protected bd directory."
     }
 
@@ -22,21 +43,23 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) 
     let parts = std.path.relative(root, full).split("/")
     let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move dir)
+    if protected(std.sys.Fs.stat_fd(dir)?, ids) { return NOT_REGULAR }
     for i in 0..parts.len() - 1 {
         let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[i]}"
         if name == "write" && !std.sys.Fs.exists(parent)? { std.sys.Fs.create_dir(parent)? }
         let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
         std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
-        if std.sys.Fs.stat_fd(dir)?.kind != .Dir { return NOT_REGULAR }
+        let stat = std.sys.Fs.stat_fd(dir)?
+        if stat.kind != .Dir || protected(stat, ids) { return NOT_REGULAR }
     }
     let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
-    apply_file(name, args, file)?
+    apply_file(name, args, file, ids)?
 }
 
-priv fn apply_file(name: str, args: Map<str, str>, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if name != "write" || std.sys.Fs.exists(file)? {
         let stat = std.sys.Fs.lstat(file)?
-        if stat.kind != .File || stat.nlink > 1 { return NOT_REGULAR }
+        if stat.kind != .File || stat.nlink != 1 || protected(stat, ids) { return NOT_REGULAR }
     }
     if name == "write" {
         let content = args.get_view("content") ?? return INVALID
@@ -45,17 +68,18 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str) -> str needs { std
     }
     let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
-    if std.sys.Fs.stat_fd(fd)?.nlink > 1 { return NOT_REGULAR }
+    let snapshot = std.sys.Fs.stat_fd(fd)?
+    if snapshot.kind != .File || snapshot.nlink != 1 || protected(snapshot, ids) { return NOT_REGULAR }
     let text = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?.to_str() ?? return "Error: expected UTF-8 text."
     if name == "read" {
         // Keep a successful read distinct from a tool error in the terminal.
         if text.starts_with("Error:") { return bounded("File contents:\n$text") }
         return bounded(move text)
     }
-    edit_file(file, text, args)?
+    edit_file(file, text, args, snapshot)?
 }
 
-priv fn edit_file(file: str, text: str, args: Map<str, str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn edit_file(file: str, text: str, args: Map<str, str>, snapshot: std.sys.Stat) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let old = args.get_view("old_text") ?? return INVALID
     let new = args.get_view("new_text") ?? return INVALID
     if old.is_empty() { return "Error: old_text must not be empty." }
@@ -63,6 +87,21 @@ priv fn edit_file(file: str, text: str, args: Map<str, str>) -> str needs { std.
     // Search from the next byte, not the end of the match: matches can overlap.
     if text.find_sub_in(start + 1, text.len(), old).is_some() { return "Error: old_text is ambiguous; include more context." }
     if text.len() - old.len() + new.len() > FILE_LIMIT { return "Error: edit would exceed 1 MiB." }
-    std.sys.write_text(file, "${text[0..start]}$new${text[start + old.len()..text.len()]}")?
+    let replacement = "${text[0..start]}$new${text[start + old.len()..text.len()]}"
+    let staged = std.sys.AtomicFile.create(file, (snapshot.mode & 0o777).to_u32())?
+    let current = try {
+        staged.write_all(replacement)?
+        std.sys.Fs.lstat(file)?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    if current != snapshot {
+        std.sys.AtomicFile.abort(move staged)
+        return "Error: file changed since it was read. Read it again before editing."
+    }
+    std.sys.AtomicFile.commit(move staged)?
     "Edited one match."
 }

@@ -15,9 +15,9 @@ test "private storage starts empty and remembers independent provider records" {
         assert (std.sys.Fs.lstat(dir)?.mode & 0o7777) == 0o700
         assert load_settings(dir)? == Settings {}
         assert std.sys.Fs.list(dir)?.is_empty()
-        assert (try current_credential(dir, .OpenAI)) is .Err(.LoginRequired)
+        assert (try current_credential(dir, .OpenAI, .Some(identity(fake_key())))) is .Err(.LoginRequired)
         save_login(dir, key_settings(), fake_key())?
-        assert (try current_credential(dir, .OpenAICodex)) is .Err(.LoginRequired)
+        assert (try current_credential(dir, .OpenAICodex, .Some(identity(fake_account())))) is .Err(.LoginRequired)
         let old = std.sys.Fs.lstat("$dir/auth.json")?
         save_login(dir, account_settings(), fake_account())?
         assert std.sys.Fs.lstat("$dir/auth.json")?.inode != old.inode
@@ -27,8 +27,8 @@ test "private storage starts empty and remembers independent provider records" {
         let reopened = open_dir(home.path())?
         assert load_settings(reopened)? == account_settings()
         assert std.sys.Fs.read_text("$dir/settings.json")? == std.json.encode(account_settings())
-        assert current_credential(reopened, .OpenAI)? == fake_key()
-        assert current_credential(reopened, .OpenAICodex)? == fake_account()
+        assert current_credential(reopened, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+        assert current_credential(reopened, .OpenAICodex, .Some(identity(fake_account())))? == fake_account()
         let records = std.sys.Fs.read_text("$dir/auth.json")?
         let entries = std.json.Cursor.new(records)
         assert entries.field("openai")?.decode<ai.Credential>()? == fake_key()
@@ -74,7 +74,7 @@ test "corrupt or mismatched auth cannot be read or silently replaced" {
             r#"{"openai":{"type":"api_key","key":"A"},"openai":{"type":"api_key","key":"B"}}"#
         ] {
             std.sys.write_text("$dir/auth.json", bad)?
-            assert (try current_credential(dir, .OpenAI)) is .Err(.InvalidAuth)
+            assert (try current_credential(dir, .OpenAI, .Some(identity(fake_key())))) is .Err(.InvalidAuth)
             assert (try save_login(dir, account_settings(), fake_account())) is .Err(.InvalidAuth)
             assert std.sys.Fs.read_text("$dir/auth.json")? == bad
         }
@@ -132,28 +132,35 @@ test "expired OAuth refresh holds the lock and persists the entire rotation befo
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
         let probe = std.sys.Fs.open(dir, .Read)?
         defer std.sys.Fs.close_quiet(move probe)
+        let before = std.sys.Fs.lstat("$dir/auth.json")?
+        let stale = try current_credential_with(dir, .OpenAICodex, .Some(std.crypto.sha256("different"))) { _ =>
+            assert false
+            .Err(.TransportFailed)
+        }
+        assert stale is .Err(.LoginChanged)
+        assert std.sys.Fs.lstat("$dir/auth.json")? == before
         for error in [ai.Error.TransportFailed, ai.Error.InvalidToken] {
-            let failed = try current_credential_with(dir, .OpenAICodex) { _ => .Err(error) }
+            let failed = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Err(error) }
             assert failed is .Err(.LoginRequired)
-            let retry = try current_credential_with(dir, .OpenAICodex) { _ => .Ok(rotated_account()) }
+            let retry = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
             assert retry is .Err(.LoginRequired)
-            assert current_credential(dir, .OpenAI)? == fake_key()
+            assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
             save_login(dir, account_settings(), fake_account())?
         }
-        let other = try current_credential_with(dir, .OpenAICodex) { _ =>
+        let other = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ =>
             .Ok(.OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "OTHER" })
         }
         assert other is .Err(.LoginRequired)
         save_login(dir, account_settings(), fake_account())?
         let original = saved_identity(dir, "openai-codex")?
-        let fresh = current_credential_with(dir, .OpenAICodex) { old =>
+        let fresh = current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { old =>
             assert old == fake_account()
             assert (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
             .Ok(rotated_account())
         }?
         assert fresh == rotated_account() && original == .Some(identity(fresh))
-        assert current_credential(open_dir(home.path())?, .OpenAICodex)? == fresh
-        assert current_credential(dir, .OpenAI)? == fake_key()
+        assert current_credential(open_dir(home.path())?, .OpenAICodex, .Some(identity(fake_account())))? == fresh
+        assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
         assert !std.sys.Fs.read_text("$dir/auth.json")?.contains("BEFORE")
     }
 }
@@ -188,8 +195,8 @@ test "a failed login publication restores the selection and leaves the previous 
             assert (try save_login(dir, key_settings(), next)) is .Err(.LoginUncertain)
         }
         assert load_settings(dir)? == key_settings()
-        assert current_credential(dir, .OpenAI)? == fake_key()
-        assert (try current_credential(dir, .OpenAICodex)) is .Err(.LoginRequired)
+        assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
+        assert (try current_credential(dir, .OpenAICodex, .Some(identity(fake_account())))) is .Err(.LoginRequired)
         assert std.sys.Fs.list(dir)?.len() == 2
     }
 }
@@ -203,11 +210,11 @@ test "failure to publish rotated tokens requires another login without replaying
         save_login(dir, account_settings(), fake_account())?
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
         provide { FailSecondRename } {
-            let result = try current_credential_with(dir, .OpenAICodex) { _ => .Ok(rotated_account()) }
+            let result = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
             assert result is .Err(.LoginRequired)
         }
-        let retry = try current_credential_with(dir, .OpenAICodex) { _ => .Ok(rotated_account()) }
+        let retry = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
         assert retry is .Err(.LoginRequired)
-        assert current_credential(dir, .OpenAI)? == fake_key()
+        assert current_credential(dir, .OpenAI, .Some(identity(fake_key())))? == fake_key()
     }
 }
