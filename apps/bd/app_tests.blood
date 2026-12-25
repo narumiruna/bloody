@@ -45,33 +45,63 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
     }
 }
 
-test "project changes run automatically but each shell command needs approval" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+test "YOLO and project files run without a menu and return one result per call" {
+    provide { std.sys.MemFs } {
         let app = sample_app()
         submit(mut app, "change", false)
         schedule(mut app)
-        let _ = app.job.take()
+        assert app.job.take() is .Some(.Model { approval: .Yolo, .. })
         let cmd = ai.Call { name: "bash", call_id: "cmd", arguments: r#"{"command":"printf ok"}"# }
         let file = ai.Call { name: "write", call_id: "file", arguments: r#"{"path":"a","content":"ok"}"# }
         let change = ai.Call { name: "edit", call_id: "change", arguments: r#"{"path":"a","old_text":"ok","new_text":"done"}"# }
         let next = ai.Call { name: "bash", call_id: "next", arguments: r#"{"command":"printf next"}"# }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [cmd, file, change, next] }))
-        schedule(mut app)
-        assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
-        assert frame(mut app, 80, 24).contains("→ Deny")
-        on_key(mut app, .Down)
-        on_key(mut app, .Enter)
-        assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "cmd" && approved
-        for id in ["file", "change"] {
-            receive(mut app, .Tool("ok"))
+        for id in ["cmd", "file", "change", "next"] {
             schedule(mut app)
-            assert app.screen is .Chat && app.pending.is_none()
-            assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == id && approved
+            assert app.screen is .Chat
+            assert app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == id
+            receive(mut app, .Tool("ok"))
+            assert app.session.history[app.session.history.len() - 1] is .Output { call_id, .. } && call_id == id
         }
-        receive(mut app, .Tool("ok"))
         schedule(mut app)
-        assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
-        on_key(mut app, .Escape)
-        assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "next" && !approved
+        assert app.job.take() is .Some(.Model { input, .. }) && input.len() == 10
+    }
+}
+
+test "Auto skip and invalid calls continue the same task without extra model turns" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-loop") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let app = sample_app()
+            app.settings.approval = .Auto
+            submit(mut app, "check", false)
+            schedule(mut app)
+            assert app.job.take() is .Some(.Model { approval: .Auto, .. })
+            submit(mut app, "/settings", false)
+            assert app.screen is .Chat && app.transcript.contains("Finish the task")
+            let skip = ai.Call {
+                name: "bash", call_id: "a"
+                arguments: r#"{"reason":"Not needed","risk":"unknown","approved":false,"command":"> marker"}"#
+            }
+            let bad = ai.Call { name: "bash", call_id: "b", arguments: r#"{"command":"> marker"}"# }
+            receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [skip.clone(), bad.clone()] }))
+            for id in ["a", "b"] {
+                schedule(mut app)
+                let .Some(job) = app.job.take() else { assert false; return }
+                assert job is .Tool { call, approval: .Auto } && call.call_id == id
+                receive(mut app, work(job, project, root))
+            }
+            assert !std.sys.Fs.exists("$root/marker")?
+            assert !app.transcript.contains("denied") && !app.transcript.contains("Completed")
+            assert app.transcript.contains("Skipped by model: Not needed")
+            schedule(mut app)
+            let .Some(.Model { input, approval: .Auto, .. }) = app.job.take() else { assert false; return }
+            assert input.len() == 6
+            assert input[2] is .Call(a) && a == skip
+            assert input[3] is .Call(b) && b == bad
+            assert input[4] is .Output { call_id: "a", output } && output == "Skipped by model: Not needed"
+            assert input[5] is .Output { call_id: "b", output } && output.starts_with("Error:")
+        }?
     }
 }

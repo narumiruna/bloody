@@ -32,6 +32,34 @@ test "validate_call requires an exact object of unique string arguments for a kn
     }
 }
 
+test "typed parameters use the same required fields and types on the wire and in calls" {
+    let tool = Tool { name: "choose", description: "Choose", parameters: ["label", "size", "apply"] }
+    tool.types.insert("apply", .Boolean)
+    tool.types.insert("size", .StringEnum(["small", "large"]))
+    let json = std.json.encode(function(tool))
+    let schema = std.json.Cursor.new(json).field("parameters")?
+    assert schema.field("required")?.decode<Vec<str>>()? == tool.parameters
+    let props = schema.field("properties")?
+    assert props.field("apply")?.field("type")?.as_str()? == "boolean"
+    assert props.field("size")?.field("type")?.as_str()? == "string"
+    assert props.field("size")?.field("enum")?.decode<Vec<str>>()? == ["small", "large"]
+    assert json.contains(r#""label":{"type":"string"}"#)
+    let tools = [move tool]
+    let call = Call { call_id: "id", name: "choose", arguments: r#"{"size":"small","label":"true","apply":false}"# }
+    let args = validate_call(tools, call)?
+    assert args.get("label")? == "true" && args.get("apply")? == "false"
+    for bad in [
+        r#"{"label":"x","size":"other","apply":true}"#
+        r#"{"label":"x","size":false,"apply":true}"#
+        r#"{"label":"x","size":"large","apply":"true"}"#
+        r#"{"label":"x","size":"large","apply":1}"#
+        r#"{"label":"x","size":"large","apply":null}"#
+    ] {
+        call.arguments = bad.clone()
+        assert (try validate_call(tools, call)) is .Err(.InvalidResponse)
+    }
+}
+
 test "tool history requires one matching output for each distinct call before posting" {
     let call = Item.Call(read_call())
     let result = Item.Output { call_id: "call_1", output: "done" }

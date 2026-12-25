@@ -14,22 +14,47 @@ priv fn model_menu(mut app: App) {
     choose(mut app, .Models, "Select model · ${provider.id()}", move labels, index)
 }
 
+priv fn approval_name(approval: coding_agent.Approval) -> str {
+    match approval { .Yolo => "YOLO", .Auto => "Auto" }
+}
+
 priv fn settings_menu(mut app: App) {
+    let approval = "Approval  ·  ${approval_name(app.settings.approval)}"
     let provider = active_provider(app) ?? {
-        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected"], 0)
+        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected", approval], 0)
         return
     }
     let method = if provider.auth() is .OAuth { "OAuth" } else { "API key" }
     let info = "Settings  ·  ${provider.id()}  ·  $method"
     let model = "Model  ·  ${app.settings.model}"
-    choose(mut app, .Settings, info, [model, "Sign in with another method"], 0)
+    choose(mut app, .Settings, info, [model, "Sign in with another method", approval], 0)
+}
+
+priv fn approval_menu(mut app: App) {
+    choose(mut app, .Approval, "Approval · Bash runs without a sandbox", [
+        "YOLO (default)  ·  Run Bash commands without approval."
+        "Auto  ·  Let the model approve or skip each Bash command."
+    ], if app.settings.approval is .Auto { 1 } else { 0 })
+}
+
+priv fn select_approval(mut app: App, approval: coding_agent.Approval) needs { std.sys.Fs } {
+    if (try save_approval(app.dir, approval)) is .Err(e) {
+        line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save approval: $e. Check ~/.bd/settings.json." })
+        return
+    }
+    app.settings.approval = approval
+    line(mut app, "  approval  ", approval_name(approval))
 }
 
 priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
-    let next = Settings { provider: app.settings.provider.clone(), model: id.clone() }
+    let next = app.settings.clone()
+    next.model = id.clone()
     if (try save_settings(app.dir, next)) is .Err(e) {
         if e is .SettingsNotSynced {
             line(mut app, "  ! ", "Model changed, but bd could not sync ~/.bd. A crash may lose this change.")
+        } else if e is .ApprovalChanged {
+            line(mut app, "  ! ", "Bash approval changed in another session. Restart bd.")
+            return
         } else {
             line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save settings: $e" })
             return

@@ -98,26 +98,16 @@ test "no command suggestions while busy or in a secret field" {
     }
 }
 
-test "scrolling and shrinking never let an off-screen shell approval run" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
-        let app = sample_app()
-        line(mut app, "  tool  ", "old command\nprevious result\nother output")
-        line(mut app, "  tool  ", "bash command=pending")
-        app.pending = .Some(ai.Call { name: "bash", call_id: "cmd", arguments: "{}" })
-        choose(mut app, .Allow, "Run unsandboxed shell command?", ["Deny", "Allow once"], 0)
-        assert frame(mut app, 40, 7).contains("pending")
-        on_key(mut app, .Down)
-        on_key(mut app, .PageUp)
-        assert frame(mut app, 40, 7).contains("PgDn to review")
-        on_key(mut app, .Enter)
-        assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
-        on_key(mut app, .PageDown)
-        assert frame(mut app, 40, 6).contains("Resize")
-        on_key(mut app, .Enter)
-        assert app.screen is .Allow && app.job.is_none()
-        on_key(mut app, .Escape)
-        assert app.job.take() is .Some(.Tool { approved, .. }) && !approved
-    }
+test "welcome shows the active mode and unsandboxed Bash access before any task" {
+    let app = sample_app()
+    let start = frame(mut app, 80, 24)
+    assert start.contains("Bash approval: YOLO. No user prompts. No sandbox.")
+    assert start.contains("outside the project with your permissions")
+    app.settings.approval = .Auto
+    let compact = frame(mut app, 32, 7)
+    assert compact.contains("Bash Auto: no prompt or sandbox")
+    assert compact.contains("outside the project") && compact.contains("with your permissions")
+    assert frame(mut app, 80, 24).contains("Bash approval: Auto.")
 }
 
 priv fn shell_preview(command: str) -> App {
@@ -133,37 +123,26 @@ priv fn shell_preview(command: str) -> App {
     app
 }
 
-test "a shell preview needs measured dimensions and shows the full short command at minimum size" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
-        let app = shell_preview("echo hello")
-        assert app.screen is .Allow
-        assert frame(mut app, 0, 0).contains("Resize")
-        on_key(mut app, .Down)
-        on_key(mut app, .Enter)
-        assert app.job.is_none() && app.screen is .Allow
-        let small = frame(mut app, 32, 7)
-        assert small.contains("bash command=\"echo hello\"") && small.contains("→ Deny")
+test "Bash is scheduled without a prompt even before the first measured frame" {
+    let app = shell_preview("echo hello")
+    assert app.screen is .Chat && app.job is .Some(.Tool { approval: .Yolo, .. })
+    let widths: Vec<u64> = [0, 32, 80]
+    for cols in widths {
+        let view = frame(mut app, cols, 7)
+        assert view.contains("bash command=\"echo hello\"") && !view.contains("Deny")
     }
 }
 
-test "a long shell preview starts at the command and needs a paint after each page" {
+test "a long Bash preview scrolls and reflows without gating or rescheduling the job" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456789")
-        let first = frame(mut app, 32, 7)
-        assert first.contains("bash command=\"echo") && !first.contains("Allow once")
+        let tail = frame(mut app, 32, 5)
+        assert tail.contains("789\"") && !tail.contains("Allow once")
+        on_key(mut app, .PageUp)
+        assert frame(mut app, 32, 5).contains("bash command=\"echo")
         on_key(mut app, .PageDown)
-        on_key(mut app, .PageDown)
-        on_key(mut app, .Down)
-        on_key(mut app, .Enter)
-        assert app.job.is_none() && app.screen is .Allow
-        let end = frame(mut app, 32, 7)
-        assert end.contains("789\"") && end.contains("→ Deny")
-        assert frame(mut app, 33, 7).contains("PgDn to review")
-        on_key(mut app, .PageDown)
-        assert frame(mut app, 33, 7).contains("→ Deny")
-        on_key(mut app, .Down)
-        on_key(mut app, .Enter)
-        assert app.job.take() is .Some(.Tool { approved, .. }) && approved
+        assert frame(mut app, 80, 12).contains("789\"")
+        assert app.screen is .Chat && app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == "test"
     }
 }
 

@@ -36,6 +36,61 @@ test "private storage starts empty and remembers independent provider records" {
     }
 }
 
+test "legacy settings default to YOLO and invalid explicit approval is never replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        assert load_settings(dir)?.approval is .Yolo
+        write_private("$dir/settings.json", r#"{"provider":"openai","model":"gpt-5.4-mini"}"#)?
+        assert load_settings(dir)? == key_settings()
+        for field in [r#""AUTO""#, r#""""#, "null", "true", r#""auto","approval":"yolo""#] {
+            let bad = "{\"provider\":\"openai\",\"model\":\"gpt-5.4-mini\",\"approval\":$field}"
+            write_private("$dir/settings.json", bad)?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+            assert (try save_approval(dir, .Yolo)) is .Err(.InvalidSettings)
+            assert std.sys.Fs.read_text("$dir/settings.json")? == bad
+        }
+    }
+}
+
+test "approval is available before login and survives a restart, model change and provider switch" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: load_settings(dir)? }
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.screen is .Approval && app.menu.index == 0 && app.menu.labels.len() == 2
+        assert app.menu.labels[0].starts_with("YOLO (default)") && app.menu.labels[1].starts_with("Auto")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.screen is .Chat && app.settings.approval is .Auto
+        assert load_settings(open_dir(home.path())?)? == app.settings
+        provide { FailSecondRename } { signed_in(mut app, fake_key()) }
+        assert app.binding.is_none() && load_settings(dir)?.approval is .Auto
+        signed_in(mut app, fake_key())
+        select_model(mut app, "gpt-5.4")
+        assert app.settings.model == "gpt-5.4" && app.settings.approval is .Auto
+        assert load_settings(dir)? == app.settings
+        signed_in(mut app, fake_account())
+        assert app.settings.provider == "openai-codex" && app.settings.approval is .Auto
+        assert load_settings(dir)? == app.settings
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        assert app.screen is .Approval && app.menu.index == 1
+        on_key(mut app, .Up)
+        on_key(mut app, .Escape)
+        assert load_settings(dir)?.approval is .Auto && app.settings.approval is .Auto
+        select_approval(mut app, .Yolo)
+        assert load_settings(dir)?.approval is .Yolo
+        assert app.settings == account_settings()
+    }
+}
+
 test "old model IDs remain editable but invalid settings and failed logins never replace data" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let home = std.r#test.TempDir.new()?
@@ -177,6 +232,26 @@ priv layer FailSecondRename: std.sys.Fs needs { std.sys.Fs } {
 priv layer FailDirectorySync: std.sys.Fs needs { std.sys.Fs } {
     fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
     ..
+}
+
+test "failed approval saves keep Auto and stale login and model saves cannot restore YOLO" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        select_approval(mut app, .Auto)
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        select_approval(mut app, .Yolo)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.transcript.contains(BUSY_MESSAGE) && app.settings.approval is .Auto
+        provide { FailDirectorySync } { select_approval(mut app, .Yolo) }
+        assert app.transcript.contains("Cannot save approval") && app.settings.approval is .Auto
+        assert (try save_settings(app.dir, key_settings())) is .Err(.ApprovalChanged)
+        assert (try save_login(app.dir, account_settings(), fake_account())) is .Err(.ApprovalChanged)
+        assert load_settings(app.dir)? == app.settings
+    }
 }
 
 test "a model change stays visible after publication even if the directory sync fails" {

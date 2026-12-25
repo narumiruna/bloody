@@ -17,8 +17,6 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
         let (cols, rows) = terminal.size()
         if cols != app.cols || rows != app.rows {
             render(mut app, terminal)?
-            // Input already in this read predates the resized preview.
-            if app.screen is .Allow && !events.is_empty() { app.review = .Redraw }
         }
         if !events.is_empty() { break move events }
         if busy { return }
@@ -38,7 +36,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     check_config(app)?
     app.working = match job {
         .Model { .. } => "Thinking"
-        .Tool { call, .. } => "Running ${call.name}"
+        .Tool { call, .. } => "Handling ${call.name}"
         .Login { .. } => "Signing in"
     }
     render(mut app, terminal)?
@@ -113,6 +111,10 @@ pub fn main() -> u8 {
             }
             StorageError.ConfigChanged => {
                 std.sys.Stdio.eprintln("The ~/.bd directory changed. Restart bd.")
+                1
+            }
+            StorageError.InvalidSettings => {
+                std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto'.")
                 1
             }
             StorageError.UnsafePermissions => {

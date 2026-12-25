@@ -52,7 +52,8 @@ Select authentication method:
 | --- | --- |
 | `/settings` works before and after sign-in without exposing credentials. | Before login, open `/settings` and verify it indicates that no account is connected. After login, verify it shows the selected provider, sign-in method, and model, but no key or token. |
 | `/settings` and `/model` use the same saved selection. | Change the model from `/settings` and open `/model`. The new model is highlighted. Press `Esc` without confirming another change. The saved selection stays unchanged. |
-| Keep user configuration under `~/.bd/`. Remember the provider and model in `~/.bd/settings.json`. | Restart `bd` in another repository. The same provider and model are selected. No credentials appear in `settings.json` or the project directory. |
+| Change Bash approval only while idle. | Open **Approval** before or after sign-in. Choose **YOLO (default)** or **Auto**. The next request uses the selected schema and retains conversation history. Esc or a failed save leaves the mode unchanged. |
+| Keep user configuration under `~/.bd/`. Remember the provider, model and approval mode in `~/.bd/settings.json`. | Restart `bd` in another repository. The same provider, model and approval mode are selected. Missing approval means YOLO; invalid values stop startup. No credentials appear in `settings.json` or the project directory. |
 | Keep credentials separate from settings and conversation content. | Sign in with each method. Verify that the two records do not overwrite each other and that keys, tokens, and callback URLs do not appear in the transcript, model input, or logs. |
 
 Proposed storage: `~/.bd/auth.json` holds one credential per provider. On Linux, use owner-only permissions for the directory (`0700`) and both files (`0600`). The credential file contains plaintext secrets, not encrypted storage.
@@ -62,7 +63,8 @@ Example `~/.bd/settings.json` (not a default model choice):
 ```json
 {
   "provider": "openai-codex",
-  "model": "gpt-6.3-astra"
+  "model": "gpt-6.3-astra",
+  "approval": "auto"
 }
 ```
 
@@ -105,6 +107,6 @@ Package responsibilities: `apps/bd` owns commands, settings, and integration; `p
 
 First-version choices:
 
-1. Allow regular project-file reads, writes and edits automatically. Require confirmation for each shell command. [File and output limits](../../README.md#what-bd-can-access) do not sandbox Bash. An approved command can access files outside the repository, including `~/.bd/`.
+1. Allow regular project-file reads, writes and edits automatically. At startup, show the current Bash mode and warn that commands run without asking the user, without a sandbox, and with the user's permissions outside the project. [YOLO](../../README.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
 2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
 3. On cancellation, an unrecoverable model error, or the task limit, show undispatched inputs and clear the queues. Let the model handle individual tool failures.
