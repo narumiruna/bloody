@@ -1,6 +1,6 @@
 namespace coding_agent
 
-priv const FILE_LIMIT: u64 = 1024 * 1024
+priv const FILE_LIMIT: u64 = 8 * 1024 * 1024
 priv const NOT_REGULAR: str = "Error: expected a regular project file without links."
 
 // A bind mount can expose a protected directory or a single file under
@@ -86,7 +86,7 @@ priv fn edit_file(file: str, text: str, args: Map<str, str>, snapshot: std.sys.S
     let start = text.find(old) ?? return "Error: old_text not found."
     // Search from the next byte, not the end of the match: matches can overlap.
     if text.find_sub_in(start + 1, text.len(), old).is_some() { return "Error: old_text is ambiguous; include more context." }
-    if text.len() - old.len() + new.len() > FILE_LIMIT { return "Error: edit would exceed 1 MiB." }
+    if text.len() - old.len() + new.len() > FILE_LIMIT { return "Error: edit would exceed 8 MiB." }
     let replacement = "${text[0..start]}$new${text[start + old.len()..text.len()]}"
     let staged = std.sys.AtomicFile.create(file, (snapshot.mode & 0o777).to_u32())?
     let current = try {

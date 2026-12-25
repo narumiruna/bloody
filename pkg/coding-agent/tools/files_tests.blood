@@ -78,7 +78,7 @@ test "read and edit reject directories, invalid UTF-8 and oversized files; read 
             std.sys.write_text(path, body)?
             let result = run(root, "read", read)
             assert result.len() <= OUTPUT_LIMIT
-            assert result.starts_with("a🌏")
+            assert result.starts_with("a🌏") && result.ends_with("🌏xyz")
             assert result.contains("truncated")
             let grow = r#"{"path":"f","old_text":"a","new_text":"ab"}"#
             assert run(root, "edit", grow).starts_with("Error: ")

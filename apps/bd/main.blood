@@ -67,6 +67,7 @@ priv fn run(mut app: App) needs {
     let terminal = tui.Terminal.open()?
     defer terminal.close()
     line(mut app, "bd  ", std.sys.Fs.resolve(".")?)
+    line(mut app, "  ! ", "Project files can be changed automatically. Bash requires approval.")
     while !app.quit {
         schedule(mut app)
         if app.job.take() is .Some(job) {

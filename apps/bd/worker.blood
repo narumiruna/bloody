@@ -87,13 +87,13 @@ priv fn schedule(mut app: App) {
         .Tool(call) => {
             let preview = coding_agent.preview(call)
             line(mut app, "  tool  ", preview)
-            if call.name == "read" || preview.starts_with("Error:") {
-                app.job = .Some(.Tool { call, approved: false })
+            if call.name != "bash" || preview.starts_with("Error:") {
+                let approved = call.name == "write" || call.name == "edit"
+                app.job = .Some(.Tool { call, approved })
                 return
             }
-            let title = if call.name == "bash" { "Run unsandboxed shell command?" } else { "Allow file change?" }
             app.pending = .Some(move call)
-            choose(mut app, .Allow, title, ["Deny", "Allow once"], 0)
+            choose(mut app, .Allow, "Run unsandboxed shell command?", ["Deny", "Allow once"], 0)
         }
     }
 }

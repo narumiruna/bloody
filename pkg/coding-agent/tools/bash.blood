@@ -21,9 +21,12 @@ priv fn bash(command: str, root: str, timeout_ns: u64) -> str needs { std.sys.Pr
     let out = std.bytes.Bytes.new()
     try {
         while child.read_stdout_some(mut out)? > 0 {
-            if out.len() > OUTPUT_LIMIT {
-                child.abort()
-                return bash_output("Error: bash exceeded 64 KiB of output.", out)
+            // Drain both streams to completion. Compact in batches, keeping
+            // enough on either side for bounded() to trim at UTF-8 boundaries.
+            if out.len() > 2 * OUTPUT_LIMIT {
+                let keep = OUTPUT_LIMIT / 2 + 4
+                out.copy_within(keep, out.len() - keep, keep)
+                out.truncate(2 * keep)
             }
         }
     } catch {

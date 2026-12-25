@@ -105,6 +105,6 @@ Package responsibilities: `apps/bd` owns commands, settings, and integration; `p
 
 First-version choices:
 
-1. Allow regular project-file reads and require confirmation for each write, edit, and shell command. [File and output limits](../../README.md#what-bd-can-access) do not sandbox Bash. An approved command can access files outside the repository, including `~/.bd/`.
+1. Allow regular project-file reads, writes and edits automatically. Require confirmation for each shell command. [File and output limits](../../README.md#what-bd-can-access) do not sandbox Bash. An approved command can access files outside the repository, including `~/.bd/`.
 2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
 3. On cancellation, an unrecoverable model error, or the task limit, show undispatched inputs and clear the queues. Let the model handle individual tool failures.

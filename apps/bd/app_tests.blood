@@ -45,7 +45,7 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
     }
 }
 
-test "approval is never reused by the next call and Esc denies the request" {
+test "project changes run automatically but each shell command needs approval" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let app = sample_app()
         submit(mut app, "change", false)
@@ -53,16 +53,24 @@ test "approval is never reused by the next call and Esc denies the request" {
         let _ = app.job.take()
         let cmd = ai.Call { name: "bash", call_id: "cmd", arguments: r#"{"command":"printf ok"}"# }
         let file = ai.Call { name: "write", call_id: "file", arguments: r#"{"path":"a","content":"ok"}"# }
-        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [cmd, file] }))
+        let change = ai.Call { name: "edit", call_id: "change", arguments: r#"{"path":"a","old_text":"ok","new_text":"done"}"# }
+        let next = ai.Call { name: "bash", call_id: "next", arguments: r#"{"command":"printf next"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [cmd, file, change, next] }))
         schedule(mut app)
         assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
         on_key(mut app, .Down)
         on_key(mut app, .Enter)
         assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "cmd" && approved
+        for id in ["file", "change"] {
+            receive(mut app, .Tool("ok"))
+            schedule(mut app)
+            assert app.screen is .Chat && app.pending.is_none()
+            assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == id && approved
+        }
         receive(mut app, .Tool("ok"))
         schedule(mut app)
         assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
         on_key(mut app, .Escape)
-        assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "file" && !approved
+        assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "next" && !approved
     }
 }

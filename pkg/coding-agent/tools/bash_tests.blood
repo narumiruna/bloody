@@ -11,16 +11,14 @@ test "bash runs in the root with no stdin, merges both streams and reports exit 
     }
 }
 
-test "bash times out during output or wait and aborts excessive stderr" {
+test "bash enforces timeouts but drains large stderr through the final exit status" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-limits") { root =>
             assert bash("sleep 5", root, 50_000_000).starts_with("Error: bash timed out")
             assert bash("exec >/dev/null 2>&1; sleep 5", root, 50_000_000).starts_with("Error: bash timed out")
-            let flood = bash(r#"echo $$ >pid; exec yes x >&2"#, root, 2_000_000_000)
-            assert flood.starts_with("Error: bash exceeded")
-            assert flood.len() <= OUTPUT_LIMIT
-            let pid = std.sys.Fs.read_text("$root/pid")?.trim()
-            assert !std.sys.Fs.exists("/proc/$pid")?
+            let flood = bash("printf first; head -c 2000000 /dev/zero | tr '\\0' x >&2; printf last; exit 17", root, 5_000_000_000)
+            assert flood.starts_with("Error: exit status: 17\nfirst")
+            assert flood.len() <= OUTPUT_LIMIT && flood.contains("truncated") && flood.ends_with("last")
         }?
     }
 }
