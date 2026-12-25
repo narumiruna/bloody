@@ -42,6 +42,7 @@ priv fn explain(e: ai.Error) -> str {
             "Authentication failed. Use /login to sign in again."
         .Http { status: 403 } | .Http { status: 404 } | .UnknownModel =>
             "Check account access or choose another model with /model."
+        .RequestTooLarge => "The current turn exceeds 8 MiB. Send a shorter message to continue."
         .InvalidCallback => "Invalid redirect URL. Start again with /login."
         _ => "OpenAI request failed: $e"
     }
@@ -53,7 +54,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
             let credential = current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            match try ai.respond(model, credential, input, coding_agent.tools(approval)) {
+            match try ai.respond(model, credential, input, coding_agent.tools(approval), true) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(e)
             }
@@ -93,6 +94,7 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
         }
         .Login(credential) => signed_in(mut app, credential)
         .Model(response) => {
+            if response.history_trimmed { line(mut app, "  ! ", "Some history was omitted to fit the 8 MiB request limit.") }
             if !response.text.is_empty() { app.transcript.push_markdown("  bd", response.text) }
             app.session.reply(move response)
             .Ok

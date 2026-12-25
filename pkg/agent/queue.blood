@@ -1,5 +1,7 @@
 namespace agent
 
+pub const INTERRUPTED: str = "Interrupted. Side effects may have occurred. Do not retry."
+
 pub const STOP_NOTICE: str = "The previous task stopped. Wait for a new user request."
 
 pub fn Session.submit(mut s: Session, move text: str, follow_up: bool) -> Submission {
@@ -27,7 +29,7 @@ pub fn Session.queued(s: Session) -> u64 { s.steering.len() + s.followups.len() 
 
 /// Stop the task and return the inputs that were never dispatched.
 pub fn Session.stop(mut s: Session) -> Vec<str> {
-    skip_pending(mut s, "Task stopped. Do not retry.")
+    skip_pending(mut s, INTERRUPTED)
     if s.running { message(mut s, .Developer, STOP_NOTICE.clone()) }
     s.running = false
     s.needs_reply = false

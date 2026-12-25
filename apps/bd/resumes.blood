@@ -75,7 +75,20 @@ priv fn decode_image(url: str) -> ai.Image fails { StorageError } {
     fail .StorageUnavailable
 }
 
-priv fn load_chat(app: App, chat: SavedChat) -> agent.Session needs { std.sys.Fs } fails { StorageError } {
+priv struct ReviewInput {
+    content: str
+    follow: bool
+    resolved: bool = false
+}
+
+// Indices preserve submission order even though steers dispatch before follow-ups.
+priv struct Recovery {
+    inputs: Vec<ReviewInput> = []
+    steers: std.VecDeque<u64> = std.VecDeque.new()
+    followups: std.VecDeque<u64> = std.VecDeque.new()
+}
+
+priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.Session, u64) needs { std.sys.Fs } fails { StorageError } {
     check_config(app)?
     let dir = lock_dir("${app.dir}/sessions", .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move dir)
@@ -98,17 +111,49 @@ priv fn load_chat(app: App, chat: SavedChat) -> agent.Session needs { std.sys.Fs
     for i in 1..lines.len() {
         let entry = std.json.decode<SessionEntry>(lines[i]) ?? fail .StorageUnavailable
         if i == 1 && !(entry is .Message { role: .User, .. }) { fail .StorageUnavailable }
-        restore_entry(mut session, mut pending, move entry)?
+        restore_entry(mut session, mut pending, mut recovery, move entry)?
     }
-    if !pending.is_empty() { fail .StorageUnavailable }
-    move session
+    // A process can disappear before EOF cleanup. Only repair a complete,
+    // validated journal prefix; persist the synthetic results on the next save.
+    let saved = session.history.len()
+    if !pending.is_empty() || !recovery.steers.is_empty() || !recovery.followups.is_empty() {
+        while pending.pop_front() is .Some(call_id) {
+            session.history.push(.Output { call_id, output: agent.INTERRUPTED.clone() })
+        }
+        session.history.push(.Message(ai.Message { role: .Developer, content: agent.STOP_NOTICE.clone() }))
+    }
+    (move session, saved)
 }
 
-priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, move entry: SessionEntry) fails { StorageError } {
+priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
     match move entry {
+        .Queued { content, follow } => {
+            let index = recovery.inputs.len()
+            if follow { recovery.followups.push_back(index) }
+            else { recovery.steers.push_back(index) }
+            recovery.inputs.push(ReviewInput { content, follow })
+        }
+        .Discard {} => {
+            while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
+            while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
+        }
         .Message { role, content, images } => {
             if !pending.is_empty() { fail .StorageUnavailable }
-            if role == .Developer && (content != agent.STOP_NOTICE || !images.is_empty()) { fail .StorageUnavailable }
+            if role == .Developer {
+                if content != agent.STOP_NOTICE || !images.is_empty() { fail .StorageUnavailable }
+                // A stopped turn's remaining inputs are for review only.
+                recovery.steers = std.VecDeque.new()
+                recovery.followups = std.VecDeque.new()
+            } else if role == .User {
+                // The user history record itself acknowledges dispatch, so a crash
+                // cannot separate a delivered message from its acknowledgement.
+                let index = if recovery.steers.is_empty() { recovery.followups.pop_front() }
+                            else { recovery.steers.pop_front() }
+                if index is .Some(i) {
+                    if recovery.inputs[i].content != content { fail .StorageUnavailable }
+                    recovery.inputs[i].resolved = true
+                }
+            }
             let msg = ai.Message { role, content }
             for url in images { msg.images.push(decode_image(url)?) }
             session.history.push(.Message(move msg))
@@ -131,7 +176,8 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
 priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     let chats = std.mem.take(mut app.resumes)
     let chat = chats[index]
-    let session = load_chat(app, chat) catch {
+    let recovery = Recovery {}
+    let (session, saved) = load_chat(app, chat, mut recovery) catch {
         e => return line(mut app, "  ! ", "Cannot resume this conversation: $e. It may have changed or be incomplete.")
     }
     let transcript = tui.Transcript.new()
@@ -148,13 +194,19 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
             .Call(call) => tools.push_back(summary(call, app.settings.approval))
             .Output { output, .. } | .ImageOutput { output, .. } => {
                 let tool = tools.pop_front() ?? "Tool"
-                transcript.push_tool("  · $tool", output)
+                if output == agent.INTERRUPTED { transcript.push_tool("  ! Interrupted · $tool", output) }
+                else { transcript.push_tool("  · $tool", output) }
             }
         }
+    }
+    for input in recovery.inputs {
+        if input.resolved { continue }
+        let tag = if input.follow { "  not sent · follow-up  " } else { "  not sent · steer  " }
+        transcript.push(tag, input.content)
     }
     reset_recall(mut app)
     app.sent = move sent
     app.transcript = move transcript
-    app.journal = Journal { name: chat.name.clone(), file: chat.stat.file_id(), saved: session.history.len(), bytes: chat.stat.len }
+    app.journal = Journal { name: chat.name.clone(), file: chat.stat.file_id(), saved, bytes: chat.stat.len }
     app.session = move session
 }

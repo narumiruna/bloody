@@ -46,7 +46,11 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
         line(mut app, "  ! ", "Not sent. Enter credentials only in /login.")
         return
     }
-    let label = match app.session.submit(text.clone(), follow) {
+    let delivery = app.session.submit(text.clone(), follow)
+    if delivery != .Start {
+        record_queue(mut app, .Queued { content: text.clone(), follow })
+    }
+    let label = match delivery {
         .Start => "  you  "
         .Steer => "  steer  "
         .FollowUp => "  queued  "
@@ -105,6 +109,7 @@ priv fn reset_recall(mut app: App) {
 
 priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if key is .Eof {
+        if app.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.") }
         app.quit = true
         return
     }
@@ -128,6 +133,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         reset_recall(mut app)
         app.suggestions.labels.clear()
         if app.session.busy() || !app.working.is_empty() {
+            if app.session.queued() > 0 { record_queue(mut app, .Discard {}) }
             stop(mut app, "Stopped. Already completed actions are not undone.")
         } else if app.screen is .Chat && app.editor.text.is_empty() {
             app.quit = true
@@ -161,7 +167,10 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         }
         if app.screen is .Chat && (key is .Up || key is .Down) {
             if app.editor.move_line(key is .Up) { return }
+            // Esc dismisses suggestions only until the editor value changes.
+            let before = app.history_offset
             recall(mut app, key is .Up)
+            if before != app.history_offset { complete(mut app) }
             return
         }
         if key is .Enter || key is .AltEnter {

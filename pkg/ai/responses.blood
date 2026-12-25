@@ -23,6 +23,7 @@ pub struct Completion {
     pub text: str
     pub usage: Option<Usage>
     pub calls: Vec<Call> = []
+    pub history_trimmed: bool = false
 }
 
 @derive(Copy, std.Json, Eq, Show)
@@ -112,7 +113,44 @@ priv fn input_message(msg: Message, index: u64, mut image_budget: u64) -> Input 
     .Message { role: msg.role, content, id: "", status: "" }
 }
 
-priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> (Request, Set<str>)
+priv const OMITTED: str = "[Tool result omitted to fit the request. Do not repeat the action.]"
+
+// Reserve space for every call and its result before filling in payloads newest first.
+// The outer JSON embeds output verbatim, so replacing it changes the curl config
+// by exactly the difference in the two curl-quoted JSON fragments.
+priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) -> bool fails { Error } {
+    let remaining = available
+    let trimmed = false
+    let i = input.len()
+    while i > start {
+        i -= 1
+        let index = body.input.len() - (input.len() - i)
+        let .FunctionCallOutput { call_id, output } = body.input[index] else { continue }
+        let budget = remaining + quote(output).len()
+        let encoded = match input[i] {
+            .Output { output: text, .. } => {
+                if text.len() > budget { trimmed = true; continue }
+                std.json.encode(text)
+            }
+            .ImageOutput { output: text, image, .. } => {
+                if text.len() > budget || image.data.len() > budget / 4 * 3 { trimmed = true; continue }
+                let image_budget = budget
+                let parts: Vec<ContentPart> = [
+                    .InputText { text: text.clone() }, image_part(image, mut image_budget)?
+                ]
+                std.json.encode(parts)
+            }
+            _ => fail .InvalidResponse
+        }
+        let size = quote(encoded).len()
+        if size > budget { trimmed = true; continue }
+        remaining = budget - size
+        body.input[index] = .FunctionCallOutput { call_id: call_id.clone(), output: move encoded }
+    }
+    trimmed
+}
+
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
@@ -141,45 +179,80 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
         // Keep developer messages in their original positions in the conversation.
         body.instructions = "Follow the instructions in the conversation."
     }
+    for tool in tools { body.tools.push(function(tool)) }
+    if !tools.is_empty() { body.parallel_tool_calls = .Some(false) }
+    let req = Request { url, headers, body: "", timeout_s: 600 }
     let pending: Set<str> = Set.new()
     let previous: Set<str> = Set.new()
-    // Bound base64 expansion across all turns before building the curl config.
-    let image_budget = LIMIT
-    for item in input {
-        let entry: Input = match item {
-            .Message(msg) => input_message(msg, body.input.len(), mut image_budget)?
+    let latest: u64 = 0
+    for i in 0..input.len() {
+        match input[i] {
+            .Message(msg) => {
+                if msg.role == .User && pending.is_empty() { latest = i }
+            }
             .Call(call) => {
                 if call.call_id.trim().is_empty() || !previous.insert(call.call_id.clone()) { fail .InvalidResponse }
                 let _ = pending.insert(call.call_id.clone())
-                .FunctionCall {
-                    call_id: call.call_id.clone()
-                    name: call.name.clone()
-                    arguments: call.arguments.clone()
-                }
+            }
+            .Output { call_id, .. } | .ImageOutput { call_id, .. } => {
+                if !pending.remove(call_id) { fail .InvalidResponse }
+            }
+        }
+    }
+    if !pending.is_empty() { fail .InvalidResponse }
+    let start: u64 = 0
+    loop {
+        let size = try reserve_inputs(mut body, mut req, input, start)
+        if size is .Ok(used) && used <= LIMIT {
+            let trimmed = fill_outputs(mut body, input, start, LIMIT - used)?
+            if trimmed && !fit_history { fail .RequestTooLarge }
+            if !previous.is_empty() {
+                req.body = std.json.encode(body)
+                if curl_config(req).len() > LIMIT { fail .RequestTooLarge }
+            }
+            return (move req, move previous, trimmed || start != 0)
+        }
+        if size is .Err(e) && e != .RequestTooLarge { fail e }
+        if !fit_history || start != 0 || latest <= 1 { fail .RequestTooLarge }
+        if !(input[0] is .Message(msg) && msg.role == .Developer) { fail .RequestTooLarge }
+        // Drop only complete earlier turns, never part of a tool exchange.
+        start = latest
+    }
+}
+
+priv fn reserve_inputs(mut body: Body, mut req: Request, input: [Item], start: u64) -> u64 fails { Error } {
+    body.input.clear()
+    let image_budget = LIMIT
+    for i in 0..input.len() {
+        if i < start && i != 0 { continue }
+        let entry: Input = match input[i] {
+            .Message(msg) => input_message(msg, i, mut image_budget)?
+            .Call(call) => .FunctionCall {
+                call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone()
             }
             .Output { call_id, output } => {
-                if !pending.remove(call_id) { fail .InvalidResponse }
-                .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(output) }
+                // A short result can be cheaper than the omission notice at the limit.
+                let reserved = std.json.encode(OMITTED)
+                if output.len() < OMITTED.len() {
+                    let actual = std.json.encode(output)
+                    if quote(actual).len() < quote(reserved).len() { reserved = move actual }
+                }
+                .FunctionCallOutput { call_id: call_id.clone(), output: move reserved }
             }
-            .ImageOutput { call_id, output, image } => {
-                if !pending.remove(call_id) { fail .InvalidResponse }
-                let parts: Vec<ContentPart> = [
-                    .InputText { text: output.clone() }, image_part(image, mut image_budget)?
-                ]
-                .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(parts) }
+            .ImageOutput { call_id, image, .. } => {
+                if image.data.is_empty() { fail .InvalidImage }
+                .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(OMITTED) }
             }
         }
         body.input.push(move entry)
     }
-    if !pending.is_empty() { fail .InvalidResponse }
-    for tool in tools { body.tools.push(function(tool)) }
-    if !tools.is_empty() { body.parallel_tool_calls = .Some(false) }
-    (Request { url, headers, body: std.json.encode(body), timeout_s: 600 }, previous)
+    req.body = std.json.encode(body)
+    curl_config(req).len()
 }
 
-priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> Completion
+priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false) -> Completion
     needs { Transport, std.sys.Clock } fails { Error } {
-    let (req, previous) = request(model, credential, input, tools)?
+    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history)?
     let raw = Transport.post(req)?
     let result = try {
         match model.provider {
@@ -196,12 +269,14 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
     for call in result.calls {
         if previous.contains(call.call_id) { fail .InvalidResponse }
     }
+    result.history_trimmed = trimmed
     result
 }
 
-pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool]) -> Completion
+/// Set fit_history for agent sessions with an initial developer prompt.
+pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    provide { Curl } { respond_with(model, credential, input, tools)? }
+    provide { Curl } { respond_with(model, credential, input, tools, fit_history)? }
 }
 
 priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion

@@ -26,9 +26,10 @@ test "session journal appends model history once and rotates on /new" {
         save_session(mut app)
         save_session(mut app)
         let text = std.sys.Fs.read_text(path)?
-        assert text.starts_with(first) && text.ends_with("\n") && !text.contains("not sent")
+        assert text.starts_with(first) && text.ends_with("\n")
         let lines = text.lines()
-        assert lines.len() == 6
+        assert lines.len() == 7
+        assert std.json.decode<SessionEntry>(lines[5])? is .Queued { content, follow } && content == "not sent" && follow
         assert std.json.decode<SessionEntry>(lines[1])? is .Message { role: .User, content, .. } && content == "第一行\nsecond"
         assert std.json.decode<SessionEntry>(lines[2])? is .Message { role: .Assistant, .. }
         assert std.json.decode<SessionEntry>(lines[3])? is .Call { call_id, .. } && call_id == "a"
@@ -114,5 +115,48 @@ test "/resumes keeps the current conversation if a journal changed or is incompl
         submit(mut app, "/resumes", false)
         on_key(mut app, .Enter)
         assert app.session.history[1] is .Message(msg) && msg.content == "current"
+    }
+}
+
+test "resumed oversized image history reaches transport without replaying tools or rewriting the journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        save_login(app.dir, app.settings, fake_key())?
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        submit(mut app, "inspect", false)
+        for id in ["a", "b"] {
+            let call = ai.Call { name: "read", call_id: id.clone(), arguments: "{}" }
+            app.session.reply(ai.Completion { text: "", calls: [call], usage: .None })
+            app.session.image_result("ok", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, 1) })
+        }
+        stop(mut app, "RequestTooLarge")
+        save_session(mut app)
+        let name = app.journal.name.clone()
+        let bytes = app.journal.bytes
+        let resumed = sample_app()
+        resumed.dir = app.dir.clone()
+        resumed.config_path = app.dir.clone()
+        submit(mut resumed, "/resumes", false)
+        on_key(mut resumed, .Enter)
+        assert resumed.journal.name == name && resumed.session.next() is .Idle
+        submit(mut resumed, "continue", false)
+        schedule(mut resumed)
+        let .Some(job) = resumed.job.take() else { assert false; return }
+        assert job is .Model { .. }
+        // Process.Test rejects spawn: construction must have passed the real Curl size guard.
+        assert work(job, project, resumed.dir) is .Error(.TransportFailed)
+        receive(mut resumed, .Model(ai.Completion { text: "done", usage: .None, history_trimmed: true }))
+        schedule(mut resumed)
+        assert resumed.job.is_none() && !resumed.session.busy() && resumed.transcript.contains("omitted")
+        save_session(mut resumed)
+        assert resumed.journal.saved == 9 && resumed.journal.bytes > bytes && resumed.journal.bytes < bytes + 1024
+        for i in [3u64, 5] {
+            assert resumed.session.history[i] is .ImageOutput { image, .. } && image.data.len() == 3456 * 1024
+        }
     }
 }

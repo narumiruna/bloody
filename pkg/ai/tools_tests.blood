@@ -97,7 +97,7 @@ test "native tools preserve ordered history, correlated results and provider rou
             let log = Probe.requests()
             assert log.len() == 1
             let req = log[0]
-            let (plain, _) = request(model, credential, input, [])?
+            let (plain, _, _) = request(model, credential, input, [])?
             assert req.headers == plain.headers && req.url == plain.url
             let body = std.json.Cursor.new(req.body)
             assert !body.field("parallel_tool_calls")?.as_bool()?
@@ -141,7 +141,7 @@ test "image tool results are content parts correlated with the call on both prov
             let image = Image { format: .Png, data: [137, 80, 78, 71] }
             let result = Item.ImageOutput { call_id: "call_1", output: "screenshot", image }
             assert (try request(model, credential, [result.clone()], [])) is .Err(.InvalidResponse)
-            let (req, _) = request(model, credential, [.Call(read_call()), result], functions())?
+            let (req, _, _) = request(model, credential, [.Call(read_call()), result], functions())?
             let answer = std.json.Cursor.new(req.body).field("input")?.index(1)?
             assert answer.field("type")?.as_str()? == "function_call_output"
             assert answer.field("call_id")?.as_str()? == "call_1"
@@ -151,5 +151,89 @@ test "image tool results are content parts correlated with the call on both prov
             assert part.field("type")?.as_str()? == "input_image"
             assert part.field("image_url")?.as_str()? == "data:image/png;base64,iVBORw=="
         }
+    }
+}
+
+test "two 4.5 MiB encoded images fit locally by omitting only the older payload" {
+    let model = provider("openai")?.model("gpt-5.4")?
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "instructions" }),
+        .Message(Message { role: .User, content: "compare" })
+    ]
+    for id in ["first", "second"] {
+        input.push(.Call(Call { call_id: id.clone(), name: "read", arguments: "{}" }))
+        let image = Image { format: .Png, data: Vec.filled(3456 * 1024, 1) }
+        input.push(.ImageOutput { call_id: id.clone(), output: "image $id", image })
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
+        assert (try respond_with(model, key(), input, functions())) is .Err(.RequestTooLarge)
+        assert Probe.requests().is_empty()
+        let reply = respond_with(model, key(), input, functions(), true)?
+        assert reply.history_trimmed && reply.calls.is_empty()
+        input.push(.Message(Message { role: .Assistant, content: reply.text.clone() }))
+        input.push(.Message(Message { role: .User, content: "continue" }))
+        assert respond_with(model, key(), input, functions(), true)?.text == "你好🌏!"
+        let log = Probe.requests()
+        assert log.len() == 2 && log[1].body.contains("continue")
+        for req in log {
+            assert curl_config(req).len() <= LIMIT
+            let items = std.json.Cursor.new(req.body).field("input")?
+            assert items.index(2)?.field("call_id")?.as_str()? == "first"
+            assert items.index(3)?.field("call_id")?.as_str()? == "first"
+            assert items.index(3)?.field("output")?.as_str()? == OMITTED
+            assert items.index(4)?.field("call_id")?.as_str()? == "second"
+            assert items.index(5)?.field("call_id")?.as_str()? == "second"
+            assert items.index(5)?.field("output")?.index(1)?.field("type")?.as_str()? == "input_image"
+        }
+    }
+}
+
+test "repeated text results budget curl escaping beyond the JSON body before posting" {
+    let model = provider("openai-codex")?.model("gpt-6.1-sol")?
+    let input: Vec<Item> = []
+    // JSON doubles each quote and curl doubles it again, before headers and tools.
+    for i in 0..4 {
+        input.push(.Call(Call { call_id: "id$i", name: "read", arguments: "{}" }))
+        input.push(.Output { call_id: "id$i", output: "result$i${std.text.repeat("\"", LIMIT / 16)}" })
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(terminal(RESPONSE))) } {
+        assert (try respond_with(model, oauth(), input, functions())) is .Err(.RequestTooLarge)
+        assert Probe.requests().is_empty()
+        assert respond_with(model, oauth(), input, functions(), true)?.history_trimmed
+        let log = Probe.requests()
+        assert log.len() == 1 && curl_config(log[0]).len() <= LIMIT
+        assert log[0].body.contains(OMITTED) && !log[0].body.contains("result0")
+        for i in 1..4 { assert log[0].body.contains("result$i") }
+    }
+}
+
+test "an unsendable user turn does not block a later short request" {
+    let model = provider("openai")?.model("gpt-5.4")?
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "keep instructions" }),
+        .Message(Message { role: .User, content: std.text.repeat("x", LIMIT) })
+    ]
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
+        assert (try respond_with(model, key(), input, [], true)) is .Err(.RequestTooLarge)
+        assert Probe.requests().is_empty()
+        input.push(.Message(Message { role: .User, content: "short" }))
+        assert respond_with(model, key(), input, [], true)?.history_trimmed
+        let log = Probe.requests()
+        assert log.len() == 1 && log[0].body.contains("keep instructions") && log[0].body.contains("short")
+    }
+}
+
+test "curl limit includes headers and tools and permits exactly 8 MiB" {
+    let model = provider("openai")?.model("gpt-5.4")?
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
+        let input: Vec<Item> = [.Call(read_call()), .Output { call_id: "call_1", output: "" }]
+        let (empty, _, _) = request(model, key(), input, functions())?
+        let space = LIMIT - curl_config(empty).len()
+        input[1] = .Output { call_id: "call_1", output: std.text.repeat("x", space) }
+        assert !respond_with(model, key(), input, functions(), true)?.history_trimmed
+        input[1] = .Output { call_id: "call_1", output: std.text.repeat("x", space + 1) }
+        assert (try respond_with(model, key(), input, functions())) is .Err(.RequestTooLarge)
+        let log = Probe.requests()
+        assert log.len() == 1 && curl_config(log[0]).len() == LIMIT
     }
 }

@@ -1,0 +1,110 @@
+namespace bd
+
+priv fn reopen(dir: str) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let app = sample_app()
+    app.dir = dir.clone()
+    app.config_path = dir.clone()
+    submit(mut app, "/resumes", false)
+    on_key(mut app, .Enter)
+    move app
+}
+
+test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
+    provide { std.sys.Host } {
+        for between in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = sample_app()
+            app.dir = open_dir(home.path())?
+            app.config_path = app.dir.clone()
+            submit(mut app, "start", false)
+            let calls: Vec<ai.Call> = []
+            for id in ["a", "b"] { calls.push(ai.Call { name: "read", call_id: id.clone(), arguments: "{}" }) }
+            app.session.reply(ai.Completion { text: "", calls, usage: .None })
+            schedule(mut app)
+            save_session(mut app)
+            assert app.job.take() is .Some(.Tool { .. })
+            app.working = "Running read"
+            if between {
+                receive(mut app, .Tool { summary: "Read", output: "done" })
+                on_key(mut app, .Eof)
+            } else {
+                let keyboard = tui.Keyboard.new()
+                for key in keyboard.feed("\x04") { on_key(mut app, key) }
+            }
+            save_session(mut app)
+            assert app.quit && !app.session.busy() && app.session.history.len() == 7
+            let resumed = reopen(app.dir)
+            assert resumed.session.next() is .Idle && resumed.journal.saved == 7
+            let first = if between { "done" } else { agent.INTERRUPTED }
+            assert resumed.session.history[4] is .Output { call_id, output } && call_id == "a" && output == first
+            assert resumed.session.history[5] is .Output { call_id, output } && call_id == "b" && output == agent.INTERRUPTED
+            submit(mut resumed, "continue", false)
+            schedule(mut resumed)
+            assert resumed.job.take() is .Some(.Model { .. })
+            resumed.session.reply(ai.Completion { text: "ok", usage: .None })
+            schedule(mut resumed)
+            save_session(mut resumed)
+            let size = resumed.journal.bytes
+            on_key(mut resumed, .Eof)
+            save_session(mut resumed)
+            assert resumed.quit && resumed.journal.bytes == size && resumed.journal.saved == 9
+        }
+    }
+}
+
+test "unexpected exit with pending tools recovers interleaved submissions only for review" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "start", false)
+        let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
+        app.session.reply(ai.Completion { text: "", calls: [call], usage: .None })
+        save_session(mut app)
+        for text in ["later", "change", "later2", "change2"] {
+            submit(mut app, text, text.starts_with("later"))
+            save_session(mut app)
+        }
+        on_key(mut app, .Text("draft"))
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.sent == ["start"] && resumed.editor.text.is_empty() && !resumed.transcript.contains("draft")
+        assert resumed.session.next() is .Idle && resumed.session.queued() == 0 && resumed.session.history.len() == 5
+        assert resumed.transcript.contains("not sent · follow-up  later\r\n  not sent · steer  change\r\n  not sent · follow-up  later2\r\n  not sent · steer  change2")
+        save_session(mut resumed)
+        submit(mut resumed, "new", false)
+        save_session(mut resumed)
+        let again = reopen(app.dir)
+        assert again.sent == ["start", "new"] && again.journal.saved == 6
+    }
+}
+
+test "dispatch consumes queued records once and Ctrl+C discards the remainder" {
+    provide { std.sys.Host } {
+        for cancel in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = sample_app()
+            app.dir = open_dir(home.path())?
+            app.config_path = app.dir.clone()
+            submit(mut app, "start", false)
+            submit(mut app, "same", true)
+            submit(mut app, "same", false)
+            submit(mut app, "last", true)
+            save_session(mut app)
+            assert app.session.next() is .Model
+            app.session.reply(ai.Completion { text: "done", usage: .None })
+            assert app.session.next() is .Model
+            save_session(mut app)
+            on_key(mut app, if cancel { .Interrupt } else { .Eof })
+            save_session(mut app)
+            let resumed = reopen(app.dir)
+            assert resumed.sent == ["start", "same", "same"] && resumed.session.next() is .Idle
+            assert !resumed.transcript.contains("not sent · steer") && !resumed.transcript.contains("follow-up  same")
+            assert resumed.transcript.contains("not sent · follow-up  last") == !cancel
+        }
+    }
+}

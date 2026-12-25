@@ -1,11 +1,24 @@
 namespace bd
 
+// Insert queue records at their original position without counting them as model history.
+priv struct QueueEvent {
+    at: u64
+    entry: SessionEntry
+}
+
+priv fn record_queue(mut app: App, move entry: SessionEntry) {
+    if !app.journal.failed {
+        app.journal.unsaved.push(QueueEvent { at: app.session.history.len(), entry })
+    }
+}
+
 priv struct Journal {
     name: str = ""
     file: Option<std.sys.FileId> = .None
     saved: u64 = 0
     bytes: u64 = 0
     failed: bool = false
+    unsaved: Vec<QueueEvent> = []
 }
 
 priv fn reset_session(mut app: App) {
@@ -16,6 +29,8 @@ priv fn reset_session(mut app: App) {
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum SessionEntry {
+    Queued { content: str, follow: bool }
+    Discard {}
     Message { role: ai.Role, content: str, images: Vec<str> }
     Call { call_id: str, name: str, arguments: str }
     Output { call_id: str, output: str }
@@ -70,18 +85,27 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Random } fails 
         if previous != id { fail .UnsafePermissions }
     }
     app.journal.file = .Some(id)
-    while app.journal.saved < app.session.history.len() {
-        let entry = session_entry(app.session.history[app.journal.saved])
-        let record = "${std.json.encode(entry)}\n"
+    let events = std.mem.take(mut app.journal.unsaved)
+    let i: u64 = 0
+    while app.journal.saved < app.session.history.len() || i < events.len() {
+        let entry = if i < events.len() && events[i].at == app.journal.saved {
+            i += 1
+            std.json.encode(events[i - 1].entry)
+        } else {
+            let item = session_entry(app.session.history[app.journal.saved])
+            app.journal.saved += 1
+            std.json.encode(item)
+        }
+        let record = "$entry\n"
         std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
         app.journal.bytes += record.len()
-        app.journal.saved += 1
     }
 }
 
 priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Random } {
     // Don't create a file for the initial developer prompt alone.
-    if app.journal.failed || app.session.history.len() <= 1 || app.journal.saved == app.session.history.len() { return }
+    if app.journal.failed || app.session.history.len() <= 1 { return }
+    if app.journal.saved == app.session.history.len() && app.journal.unsaved.is_empty() { return }
     if (try append_session(mut app)).is_err() {
         // A write may have left a partial line. Never append after a failure.
         app.journal.failed = true

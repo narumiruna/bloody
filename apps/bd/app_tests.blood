@@ -271,3 +271,29 @@ test "startup prompt accepts one nonblank message or no arguments" {
     }
     assert initial_prompt(["--unknown", "hello"]).is_none()
 }
+
+test "recall refreshes dismissed or busy slash suggestions for the restored draft only" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for busy in [false, true] {
+            let app = sample_app()
+            submit(mut app, "prior", false)
+            if busy { on_key(mut app, .Text("/mod")) }
+            app.session.reply(ai.Completion { text: "done", usage: .None })
+            schedule(mut app)
+            if !busy {
+                on_key(mut app, .Text("/mod"))
+                on_key(mut app, .Escape)
+            }
+            on_key(mut app, .Left)
+            assert app.suggestions.labels.is_empty()
+            on_key(mut app, .Up)
+            assert app.editor.text == "prior" && app.suggestions.labels.is_empty()
+            on_key(mut app, .Down)
+            assert app.editor.text == "/mod" && app.suggestions.labels == ["/model"]
+            on_key(mut app, .Text("!"))
+            assert app.editor.text == "/mo!d" && app.suggestions.labels.is_empty()
+            on_key(mut app, .Enter)
+            assert app.screen is .Chat && app.transcript.contains("Commands:")
+        }
+    }
+}
