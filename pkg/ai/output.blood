@@ -23,9 +23,14 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
     if stream.calls.contains(index) { fail .InvalidResponse }
     let _ = stream.non_calls.insert(index)
     if tag == "refusal" { fail .Refused }
-    if tag != "message" || added { return [] }
-    if item.str_or("status", "completed")? != "completed" { fail .Incomplete }
-    let parts = item.field("content")?
+    if tag != "message" { return [] }
+    let status = item.str_or("status", "completed")?
+    if status != "completed" && !(added && status == "in_progress") { fail .Incomplete }
+    // Added snapshots are not final text, but can already contain a refusal.
+    let parts = item.opt_field("content")? ?? {
+        if added { return [] }
+        fail .InvalidResponse
+    }
     let text: Vec<str> = []
     while parts.next_elem()? is .Some(part) { text.push(part_text(part)?) }
     text

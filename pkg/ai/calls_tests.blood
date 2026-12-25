@@ -67,6 +67,21 @@ test "JSON and Codex reject duplicate, replayed, malformed and unfinished calls 
     }
 }
 
+test "a refusal in an added message blocks subsequent Codex tools" {
+    let added = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","status":"in_progress","content":[{"type":"refusal","refusal":"No"}]}}"#)
+    let done = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$added$done$end")) } {
+        assert (try tool_reply(.OpenAICodex, [])) is .Err(.Refused)
+    }
+    let empty = added.replace(r#"{"type":"refusal","refusal":"No"}"#, "")
+    let message = item_done(0, MESSAGE_ITEM)
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$empty$message$done$end")) } {
+        let reply = tool_reply(.OpenAICodex, [])?
+        assert reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
