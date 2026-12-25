@@ -139,7 +139,7 @@ priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
         lines.push("")
     } else if room >= 3 { lines.push("bd") }
     if room >= 2 { lines.push("What would you like to build?") }
-    if room >= 1 { lines.push("/model    /settings    /thinking    /login    /reload    /resumes    /new") }
+    if room >= 1 { lines.push("/model   /settings   /thinking   /login   /reload   /resumes   /compact   /new") }
     if logo { lines.push("") }
     if show_files { lines.push(if cells >= 43 { "Project files can be changed automatically." } else { "Auto-edit: on" }) }
     for i in 0..count { lines.push(warning[i].clone()) }
@@ -167,6 +167,7 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
             "/settings" => "View settings"
             "/reload" => "Reload settings"
             "/resumes" => "Resume a saved conversation"
+            "/compact" => "Summarize conversation context"
             "/new" => "Start a new session"
             _ => "Sign in"
         }

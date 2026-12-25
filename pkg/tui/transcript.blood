@@ -12,6 +12,7 @@ pub struct Transcript {
     priv expanded: bool = false
     priv gaps: Set<u64> = Set.new()
     priv tight: bool = false
+    priv prompts: Map<u64, u64> = Map.new()
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
     priv preview: Option<u64> = .None
@@ -36,8 +37,16 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let at = start
     let indent: u64 = 0
     let url = false
+    let prompt_end: u64 = 0
+    let prompt_first: u64 = 0
+    let padding: u64 = 0
     while at < t.text.len() {
         if t.tight && t.gaps.contains(at) { at += 2; continue }
+        if t.prompts.lookup(at) is .Some(stop) {
+            prompt_end = stop
+            prompt_first = t.starts.len()
+            padding = t.cols
+        }
         t.starts.push(at)
         if !t.expanded && t.groups.lookup(at) is .Some(group) { at = group.stop; continue }
         if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
@@ -63,6 +72,17 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
             }
             left -= std.num.min(left, glyph.width)
             at = glyph.end
+        }
+        // Shift the whole prompt by the space left on its widest row.
+        if row < prompt_end {
+            padding = std.num.min(padding, left)
+            if at == prompt_end && padding > 0 {
+                for i in prompt_first..t.starts.len() {
+                    let pos = t.starts[i]
+                    let extra = t.indents.lookup(pos) ?? 0
+                    t.indents.insert(pos, padding + extra)
+                }
+            }
         }
     }
 }
@@ -109,6 +129,7 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
         first = false
     }
     t.spans.push(Span { start: base, end: t.text.len(), style: .Primary })
+    t.prompts.insert(label, t.text.len() + 2) // Include finish_entry's CRLF.
     t.finish_entry(start)
     t.latest = label
     t.message_end = t.text.len()

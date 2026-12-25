@@ -29,7 +29,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/new"]
+        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/compact", "/new"]
         on_key(mut app, .Up)
         assert frame(mut app, 50, 4).contains("→ /new")
         on_key(mut app, .Down)

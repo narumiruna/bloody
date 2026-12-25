@@ -12,6 +12,29 @@ priv fn handoff_result(ticket: Ticket) -> Summary {
     Summary { ticket, response: .Some(ai.Completion { text: "summary only", usage: .None }) }
 }
 
+test "/compact works with auto compact off and only summarizes new history once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        app.settings.compaction_threshold = 0
+        submit(mut app, "/compact", false)
+        assert app.compact.active.is_none() && app.transcript.contains("Nothing new")
+        submit(mut app, std.text.repeat("goal ", 100), false)
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        submit(mut app, "/compact", false)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        assert snapshot.ticket.manual && app.job.is_none() && !app.session.busy()
+        submit(mut app, "/compact", false)
+        assert app.compact.queued.is_none() && app.transcript.contains("already in progress")
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.session.generation() == 1 && app.transcript.contains("Context compacted")
+        submit(mut app, "/compact", false)
+        assert app.compact.active.is_none() && app.sent.len() == 1 && app.session.history.len() == 3
+    }
+}
+
 test "threshold freezes once, isolates prompt, ignores stale usage and invalidates old tickets" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let below = at_capacity(163199)

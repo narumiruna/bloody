@@ -5,6 +5,7 @@ priv struct Ticket {
     epoch: u64
     generation: u64
     id: u64
+    manual: bool
     boundary: u64
     binding: Option<[u8; 32]>
 }
@@ -54,6 +55,9 @@ priv fn finish_compaction(mut app: App, move result: Summary) {
         app.compact.failures = 0
         app.compact.retry_at = 0
         update_percent(mut app)
+        if t.manual { line(mut app, "  ✓ ", "Context compacted.") }
+    } else if t.manual {
+        line(mut app, "  ! ", "Could not compact context. The conversation is unchanged.")
     } else {
         app.compact.failures += 1
         app.compact.retry_at = app.compact.now + app.compact.failures * 30_000_000_000
@@ -73,6 +77,46 @@ priv fn update_percent(mut app: App) {
     app.compact.percent = input_tokens(app) * 100 / model.context_window
 }
 
+priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens: u64, manual: bool) {
+    let prompt = ai.Item.Message(ai.Message { role: .Developer, content: coding_agent.handoff_prompt() })
+    if tokens + agent.estimate([prompt.clone()]) + 8192 > model.context_window { return }
+    let effort = effective_thinking(app.settings)
+    let frozen = input.clone()
+    frozen.push(move prompt)
+    if !ai.fits(model, frozen, coding_agent.tools(app.settings.approval), effort, true) { return }
+    app.compact.serial += 1
+    let ticket = Ticket { epoch: app.compact.epoch, generation: app.session.generation(), manual,
+        id: app.compact.serial, boundary: app.session.history.len(), binding: app.binding }
+    app.compact.active = .Some(ticket)
+    app.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, approval: app.settings.approval })
+}
+
+priv fn manual_compact(mut app: App) {
+    if app.compact.active.is_some() {
+        line(mut app, "  ! ", "Compaction is already in progress.")
+        return
+    }
+    let start = if app.session.checkpoint is .Some(cp) { cp.boundary } else { 1 }
+    if app.session.history.len() <= start {
+        line(mut app, "  ! ", "Nothing new to compact.")
+        return
+    }
+    let provider = active_provider(app) ?? {
+        line(mut app, "  ! ", "Use /login to sign in first.")
+        return
+    }
+    let model = provider.model(app.settings.model) ?? {
+        line(mut app, "  ! ", "Unknown model. Use /model to select another.")
+        return
+    }
+    let input = app.session.context()
+    let tokens = input_tokens(app)
+    queue_summary(mut app, model, input, tokens, true)
+    if app.compact.active.is_none() {
+        line(mut app, "  ! ", "Cannot compact: the conversation exceeds the token or 8 MiB request limit.")
+    }
+}
+
 priv fn plan_request(mut app: App, model: ai.Model) {
     let input = app.session.context()
     let tokens = input_tokens(app)
@@ -85,18 +129,7 @@ priv fn plan_request(mut app: App, model: ai.Model) {
         ai.fits(model, input, coding_agent.tools(app.settings.approval), effort)
     let enabled = threshold > 0 && app.compact.failures < 3 && app.compact.now >= app.compact.retry_at
     if enabled && !app.compact.waiting && app.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
-        let prompt = ai.Item.Message(ai.Message { role: .Developer, content: coding_agent.handoff_prompt() })
-        if tokens + agent.estimate([prompt.clone()]) + 8192 <= window {
-            let frozen = input.clone()
-            frozen.push(move prompt)
-            if ai.fits(model, frozen, coding_agent.tools(app.settings.approval), effort, true) {
-                app.compact.serial += 1
-                let ticket = Ticket { epoch: app.compact.epoch, generation: app.session.generation(),
-                    id: app.compact.serial, boundary: app.session.history.len(), binding: app.binding }
-                app.compact.active = .Some(ticket)
-                app.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, approval: app.settings.approval })
-            }
-        }
+        queue_summary(mut app, model, input, tokens, false)
     }
     if !safe {
         if app.compact.active.is_some() { app.compact.waiting = true; return }
