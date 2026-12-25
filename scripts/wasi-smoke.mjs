@@ -135,6 +135,19 @@ function smoke(workers) {
   both([start('let i32Count=1; {count:i32Count}'), done({ count: 1 })]);
   both([start('let x={v:1}.v\n(x+1)'), done(2)]);
   both([start('await Tools.lookup(1); Tools.lookup(Promise.withResolvers().promise)'), failed('argument_type')]);
+  for (const expr of [
+    'await Promise.resolve(Promise.withResolvers()).then(await Promise.resolve())',
+    'await Promise.resolve(Promise.withResolvers()).catch(await Promise.resolve(undefined))',
+    '{resolve: Promise.withResolvers().resolve}',
+    '[Promise.withResolvers()][0]',
+  ]) {
+    const program = start(`await Tools.lookup(1); let {resolve}=${expr}; Tools.lookup(resolve)`);
+    both([{ ...program, op: 'check' }, failed('argument_type')], [program, failed('argument_type')]);
+  }
+  replace(
+    [start('let {resolve}={resolve:2}; Tools.lookup(resolve)'), waiting([lookup(1, 2)])],
+    [reply(1, 4), done(4)],
+  );
   replace(
     [{ op: 'start', source: 'let n=(await Tools.list()).length; n=n+1; n', allow: ['list'] },
       waiting([{ id: 1, name: 'list', arg: null }])],

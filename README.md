@@ -277,7 +277,7 @@ Ready callbacks run in first-in, first-out order before a worker pauses. Blood's
 
 The CLI reports `failed` with a `code` and an `at` byte offset (`0` when not applicable).
 
-- `syntax`, `unknown_tool`, or a statically known `argument_type` error: validation failed before dispatch, even inside an unused callback. Arguments whose type depends on a callback result are checked before issuing that call.
+- `syntax`, `unknown_tool`, or a statically known `argument_type` error: validation failed before dispatch, even inside an unused callback. For example, preflight rejects resolver handles read from literal records or arrays, including through `Promise.resolve` and pass-through handlers. A field named `resolve` can still hold ordinary JSON data. If a callback result or a computed index determines the argument type, the worker checks the argument before issuing that call.
 - `stale_reply`: the ID does not match a pending call, or the run has ended. A mismatched ID leaves the pending call intact.
 - In Promise mode, `error: true` rejects that tool promise with `"tool_error"`. Use `.catch` or `allSettled` to handle it. A rejection without an observer when the ready queue drains ends the run with `tool_error`, `aggregate_error`, or `unhandled_rejection`.
 - `reply_type`, `cancelled`, `overflow`, a synchronous `tool_error`, or an exhausted run budget: the run has ended. Do not send another reply.

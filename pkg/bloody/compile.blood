@@ -6,9 +6,15 @@ priv const EXTENDED_COMPILER: str = "extended-v2"
 // Dynamic values (for example a callback parameter) are checked when consumed.
 @derive(Copy, Eq)
 priv enum Hint {
-    Plain { kind: Kind }, Future { kind: Kind }
-    Object, FutureObject, Kit, FutureKit, Integer, FutureInteger, Undefined, Dynamic
+    Plain { kind: Kind }, Text { pc: u64 }, Literal { kind: Kind, index: u64 }
+    // ready means a rejection handler cannot run, not that callbacks ran synchronously.
+    Future { index: u64, ready: bool }, Settled { index: u64 }
+    Callable, Kit, KitField, Integer, Undefined, Dynamic
 }
+
+// Store children once in the parser. Aliases and repeated references copy
+// only an index, even for a deeply shared literal.
+priv struct Shape { keys: Vec<str> = [], items: Vec<Hint> }
 
 // An addition of two unknown integers has a numeric result, but neither
 // operand fixes its width. An enclosing expression can still supply it.
@@ -16,17 +22,15 @@ priv fn Hint.unknown_width(h: Hint) -> bool {
     h == .Dynamic || h == .Plain(.Json) || h == .Integer
 }
 
-priv fn Hint.field_hint(receiver: Hint, key: str) -> Hint {
-    if receiver == .Kit {
-        return if key == "promise" { .Future(.None) } else { .Object }
-    }
-    if key == "length" && receiver is .Plain(.Array) | .Plain(.Strings) | .Plain(.Str) { return .Plain(.I32) }
-    .Dynamic
+priv fn Hint.may_handle(h: Hint) -> bool {
+    h is .Callable | .KitField | .Dynamic
 }
 
 priv fn Hint.accepts(h: Hint, kind: Kind) -> bool {
     if h == .Dynamic || h == .Plain(kind) { return true }
     if h == .Integer { return numeric(kind) || kind == .Number || kind == .Json }
+    if h is .Text(_) { return kind == .Str || kind == .Json }
+    if h is .Literal { kind: k, .. } { return Hint.Plain(k).accepts(kind) }
     if h is .Plain(k) {
         if k == .Json || kind == .Json { return true }
         if kind == .Number && numeric(k) { return true }
@@ -41,10 +45,114 @@ priv struct Parser {
     src: str
     at: u64 = 0
     locals: Vec<Local> = []
+    shapes: Vec<Shape> = []
+    results: Vec<Hint> = []
     program: Program
     depth: u64 = 0
     scope: u64 = 0
     can_await: bool = true
+}
+
+priv fn Parser.future(mut p: Parser, hint: Hint, ready: bool = false) -> Hint {
+    if hint is .Future { return hint }
+    let index = p.results.len()
+    p.results.push(hint)
+    .Future { index, ready }
+}
+
+priv fn Parser.awaited(p: Parser, hint: Hint) -> Hint {
+    if hint is .Future { index, .. } { return p.results[index] }
+    if hint == .KitField { return .Dynamic }
+    hint
+}
+
+priv fn Parser.field_hint(mut p: Parser, receiver: Hint, key: str) -> Hint {
+    if receiver == .Kit {
+        if key == "promise" { return p.future(.Dynamic) }
+        return if key == "resolve" || key == "reject" { .Callable } else { .Undefined }
+    }
+    if receiver is .Literal { kind: .Object, index } {
+        for i in 0..p.shapes[index].keys.len() {
+            if p.shapes[index].keys[i] == key { return p.shapes[index].items[i] }
+        }
+        return .Undefined
+    }
+    if receiver is .Settled(index) {
+        if key == "value" { return p.results[index] }
+        if key == "status" { return .Plain(.Str) }
+        if key == "reason" { return .Dynamic }
+    }
+    if receiver is .Plain(.Json) | .Plain(.Object) { return .Plain(.Json) }
+    if key == "length" && receiver is .Literal { kind: .Array, .. } | .Plain(.Array) | .Plain(.Strings) | .Plain(.Str) | .Text(_) {
+        return .Plain(.I32)
+    }
+    // No other built-in value has resolver fields.
+    if receiver != .Dynamic && (key == "promise" || key == "resolve" || key == "reject") { return .Undefined }
+    .Dynamic
+}
+
+priv fn Parser.index_hint(mut p: Parser, receiver: Hint, key: Hint, start: u64) -> Hint {
+    if key is .Text(pc) && p.program.code[pc] is .Push(.Text(text)) {
+        let name = text.clone()
+        return p.field_hint(receiver, name)
+    }
+    // For mutable indices only a hint shared by all entries is safe.
+    if receiver is .Literal { kind: .Array, index } {
+        if !(key is .Plain(.I32) | .Plain(.U64) | .Integer) { return .Dynamic }
+        if p.program.code.len() != start + 1 { return common_item(p.shapes[index].items) }
+        let i = match p.program.code[start] {
+            .Async(.Data(.Scalar(.Int(n)))) => if n < 0 { return .Undefined } else { n.to_u64() }
+            .Async(.Data(.Scalar(.Count(n)))) => n
+            _ => return common_item(p.shapes[index].items)
+        }
+        if i < p.shapes[index].items.len() { return p.shapes[index].items[i] }
+        return .Undefined
+    }
+    if receiver is .Plain(.Json) | .Plain(.Object) { return .Plain(.Json) }
+    // A computed kit field is not data, but may be callable or awaitable.
+    if receiver == .Kit { return .KitField }
+    .Dynamic
+}
+
+priv fn common_item(items: Vec<Hint>) -> Hint {
+    if items.is_empty() { return .Dynamic }
+    for item in items { if item != items[0] { return .Dynamic } }
+    items[0]
+}
+
+priv fn Parser.chain_hint(mut p: Parser, receiver: Hint, method: Method, args: Vec<Hint>) -> Hint {
+    let count = args.len()
+    if receiver is .Future { index, ready } {
+        let first = count > 0 && args[0].may_handle()
+        if method is .Finally { return .Future { index, ready: ready && !first } }
+        // A rejection handler cannot replace a known fulfillment.
+        let good = method is .Then && first
+        let bad = if method is .Catch { first } else { count == 2 && args[1].may_handle() }
+        if !good && (ready || !bad) { return receiver }
+    }
+    p.future(.Dynamic)
+}
+
+// A join unwraps each input once. Only all/allSettled preserve positions.
+priv fn Parser.group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
+    let ordered = kind == .All || kind == .Settled
+    let .Literal { kind: .Array, index } = source else {
+        return p.future(if ordered { .Plain(.Array) } else { .Dynamic })
+    }
+    let items: Vec<Hint> = []
+    let ready = true
+    for item in p.shapes[index].items {
+        if item is .Future { ready: false, .. } | .Dynamic | .KitField { ready = false }
+        let value = p.awaited(item)
+        if kind == .Settled {
+            items.push(.Settled(p.results.len()))
+            p.results.push(value)
+        } else { items.push(value) }
+    }
+    if !ordered { return p.future(common_item(items), ready) }
+    let shape = p.shapes.len()
+    p.shapes.push(Shape { items: move items })
+    p.future(.Literal { kind: .Array, index: shape }, ready || kind == .Settled)
 }
 
 priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -156,7 +264,7 @@ priv fn Parser.call(mut p: Parser) -> Hint fails { Fault } {
         p.expect(")")?
         p.program.code.push(.Call(i))
         let result = p.program.tools[i].output
-        return if p.program.promises { .Future(result) } else { .Plain(result) }
+        return if p.program.promises { p.future(.Plain(result)) } else { .Plain(result) }
     }
     fail Fault { code: "unknown_tool", at: start }
 }
@@ -279,10 +387,15 @@ priv fn Parser.loop_body(mut p: Parser) fails { Fault } {
     if p.name()? != "in" { fail Fault { code: "syntax", at: p.at } }
     let source = p.name()?
     let list = p.lookup(source, p.at)?
-    if !list.hint.accepts(.Strings) && !(p.program.promises && list.hint == .Object) {
+    if !list.hint.accepts(.Strings) && !(p.program.promises && list.hint == .Callable) {
         fail Fault { code: "type", at: p.at }
     }
-    let item = p.declare(name, if list.hint == .Plain(.Strings) { .Plain(.Str) } else { .Dynamic })?
+    let element: Hint = match list.hint {
+        .Plain(.Strings) => .Plain(.Str)
+        .Literal { kind: .Array, index } => common_item(p.shapes[index].items)
+        _ => .Dynamic
+    }
+    let item = p.declare(name, element)?
     let index = p.program.slots
     p.program.slots = index + 1
     if p.program.promises { p.emit(.Reserve(index)) }
@@ -390,22 +503,19 @@ priv fn Parser.enter(mut p: Parser) fails { Fault } {
     p.depth = p.depth + 1
 }
 
-priv fn Parser.arguments(mut p: Parser, end: str) -> (u64, bool) fails { Fault } {
-    let n = 0u64
-    let may_handle = false
+priv fn Parser.arguments(mut p: Parser, end: str) -> Vec<Hint> fails { Fault } {
+    let args: Vec<Hint> = []
     while !p.eat(end) {
-        if n == MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
-        let arg = p.expr(.None)?
-        if arg == .Object || arg == .Dynamic { may_handle = true }
-        n = n + 1
+        if args.len() == MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+        args.push(p.expr(.None)?)
         if !p.eat(",") { p.expect(end)?; break }
     }
-    (n, may_handle)
+    move args
 }
 
 priv fn Parser.invoke(mut p: Parser, method: Method, min: u64, max: u64) fails { Fault } {
     p.expect("(")?
-    let (count, _) = p.arguments(")")?
+    let count = p.arguments(")")?.len()
     if count < min || count > max { fail Fault { code: "arity", at: p.at } }
     p.emit(.Invoke { method, count })
 }
@@ -422,7 +532,8 @@ priv fn Parser.resolvers(mut p: Parser) fails { Fault } {
     p.expect("=")?
     let receiver = p.expr(.None)?
     for name in names {
-        let slot = p.declare(name, receiver.field_hint(name))?
+        let hint = p.field_hint(receiver, name)
+        let slot = p.declare(name, hint)?
         p.emit(.Reserve(slot))
         p.emit(.Dup)
         p.emit(.Field(name.clone()))
@@ -438,18 +549,12 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
     if name == "withResolvers" { p.invoke(.WithResolvers, 0, 0)?; return .Kit }
     if name == "resolve" {
         p.expect("(")?
-        if p.eat(")") { p.emit(.Invoke { method: .Resolve, count: 0 }); return .FutureObject }
-        let hint = p.expr(.None)?
-        let _ = p.eat(",")
-        p.expect(")")?
-        p.emit(.Invoke { method: .Resolve, count: 1 })
-        return match hint {
-            .Plain(k) | .Future(k) => .Future(k)
-            .Object | .FutureObject | .Undefined => .FutureObject
-            .Integer | .FutureInteger => .FutureInteger
-            .Kit | .FutureKit => .FutureKit
-            .Dynamic => .Future(.None)
-        }
+        let args = p.arguments(")")?
+        if args.len() > 1 { fail Fault { code: "arity", at: p.at } }
+        let hint = if args.is_empty() { Hint.Undefined } else { args[0] }
+        p.emit(.Invoke { method: .Resolve, count: args.len() })
+        if hint == .KitField || hint == .Dynamic { return p.future(.Dynamic) }
+        return p.future(hint, true)
     }
     else if name == "reject" { p.invoke(.Reject, 0, 1)? }
     else if name == "try" { p.invoke(.Try, 1, MAX_ITEMS)? }
@@ -457,10 +562,13 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
         let kind: Join = if name == "all" { .All } else if name == "allSettled" { .Settled }
             else if name == "any" { .Any } else if name == "race" { .Race }
             else { fail Fault { code: "unknown_method", at } }
-        p.invoke(.Combine(kind), 1, 1)?
-        if kind == .All || kind == .Settled { return .Future(.Array) }
+        p.expect("(")?
+        let args = p.arguments(")")?
+        if args.len() != 1 { fail Fault { code: "arity", at: p.at } }
+        p.emit(.Invoke { method: .Combine(kind), count: 1 })
+        return p.group_hint(kind, args[0])
     }
-    .Future(.None)
+    p.future(.Dynamic)
 }
 
 priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
@@ -468,21 +576,18 @@ priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
     let name = p.name()?
     let after = p.at
     if !p.suffix("(") {
-        let hint = receiver.field_hint(name)
+        let hint = p.field_hint(receiver, name)
         p.emit(.Field(move name))
         return hint
     }
     if name == "then" || name == "catch" || name == "finally" {
-        let (count, may_handle) = p.arguments(")")?
+        let args = p.arguments(")")?
+        let count = args.len()
         let max = if name == "then" { 2u64 } else { 1u64 }
         if count > max { fail Fault { code: "arity", at: p.at } }
         let method: Method = if name == "then" { .Then } else if name == "catch" { .Catch } else { .Finally }
         p.emit(.Invoke { method, count })
-        // Only a callable then/catch handler can replace the fulfilled value.
-        if (name == "finally" || !may_handle) && (receiver is .Future(_) | .FutureObject | .FutureKit | .FutureInteger) {
-            return receiver
-        }
-        return .Future(.None)
+        return p.chain_hint(receiver, method, args)
     }
     p.at = after
     if name == "map" { p.invoke(.Map, 1, 1)?; return .Plain(.Array) }
@@ -534,8 +639,9 @@ priv fn Parser.callback(mut p: Parser, names: Vec<str>, asynchronous: bool) fail
     p.scope = scope
 }
 
-priv fn Parser.record(mut p: Parser) fails { Fault } {
+priv fn Parser.record(mut p: Parser) -> Hint fails { Fault } {
     let keys: Vec<str> = []
+    let items: Vec<Hint> = []
     while !p.eat("}") {
         if keys.len() >= MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
         p.space()
@@ -544,10 +650,13 @@ priv fn Parser.record(mut p: Parser) fails { Fault } {
         let _ = string_cost(key)?
         keys.push(move key)
         p.expect(":")?
-        let _ = p.expr(.None)?
+        items.push(p.expr(.None)?)
         if !p.eat(",") { p.expect("}")?; break }
     }
+    let index = p.shapes.len()
+    p.shapes.push(Shape { keys: keys.clone(), items: move items })
     p.emit(.Record(move keys))
+    .Literal { kind: .Object, index }
 }
 
 priv fn Parser.number(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
@@ -576,29 +685,32 @@ priv fn Parser.number(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
 priv fn Parser.primary(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
     p.space()
     if p.word("Promise") { return p.static_method()? }
-    if p.word("new") { p.expect("Promise")?; p.invoke(.New, 1, 1)?; return .Future(.None) }
+    if p.word("new") { p.expect("Promise")?; p.invoke(.New, 1, 1)?; return p.future(.Dynamic) }
     if p.word("undefined") { p.program.code.push(.Push(.None)); return .Undefined }
     if p.word("null") { p.emit(.Data(.Null)); return .Plain(.Null) }
     if p.word("true") { p.emit(.Data(.Bool(true))); return .Plain(.Bool) }
     if p.word("false") { p.emit(.Data(.Bool(false))); return .Plain(.Bool) }
-    if p.eat("{") { p.record()?; return .Plain(.Object) }
+    if p.eat("{") { return p.record()? }
     if p.peek() == '"' {
         let s = p.quoted()?
+        let pc = p.program.code.len()
         p.program.code.push(.Push(.Text(move s)))
-        return .Plain(.Str)
+        return .Text(pc)
     }
     if digit(p.peek()) || p.peek() == '-' { return p.number(expected)? }
     if p.eat("[") {
-        let (count, _) = p.arguments("]")?
-        p.emit(.Array(count))
-        return .Plain(.Array)
+        let items = p.arguments("]")?
+        p.emit(.Array(items.len()))
+        let index = p.shapes.len()
+        p.shapes.push(Shape { items: move items })
+        return .Literal { kind: .Array, index }
     }
     if p.peek() == '(' || letter(p.peek()) {
         let start = p.at
         let asynchronous = p.word("async")
         if (try p.parameters()) is .Ok(names) {
             p.callback(names, asynchronous)?
-            return .Object
+            return .Callable
         }
         p.at = start
         if p.eat("(") {
@@ -623,28 +735,19 @@ priv fn Parser.promise_operand(mut p: Parser, expected: Kind) -> Hint fails { Fa
         let hint = p.promise_operand(expected)?
         p.emit(.Await)
         p.depth = p.depth - 1
-        if hint is .Future(k) { return if k == .None { .Dynamic } else { .Plain(k) } }
-        if hint is .FutureObject { return .Object }
-        if hint is .FutureKit { return .Kit }
-        if hint is .FutureInteger { return .Integer }
-        return hint
+        return p.awaited(hint)
     }
     let hint = p.primary(expected)?
     loop {
         if p.suffix("[") {
             let start = p.program.code.len()
-            let _ = p.expr(.I32)?
+            let key = p.expr(.I32)?
             p.expect("]")?
-            hint = if p.program.code.len() == start + 1 && p.program.code[start] is .Push(.Text(key)) {
-                hint.field_hint(key)
-            } else if hint == .Kit {
-                // No kit field is data. Only awaiting its promise can produce data.
-                .Future(.None)
-            } else { .Dynamic }
+            hint = p.index_hint(hint, key, start)
             p.emit(.Index)
         } else if p.eat(".") { hint = p.member(hint)? }
         else if p.suffix("(") {
-            let (n, _) = p.arguments(")")?
+            let n = p.arguments(")")?.len()
             p.emit(.Invoke { method: .Apply, count: n })
             hint = .Dynamic
         } else { break }
@@ -694,7 +797,7 @@ priv fn Parser.named_function(mut p: Parser) -> bool fails { Fault } {
     let asynchronous = p.word("async")
     if !p.word("fn") { p.at = start; return false }
     let name = p.name()?
-    let slot = p.declare(name, .Object)?
+    let slot = p.declare(name, .Callable)?
     p.emit(.Reserve(slot))
     let params = p.parameters(true)?
     p.space()

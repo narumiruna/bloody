@@ -28,12 +28,53 @@ test "preflight rejects resolver fields before any earlier tool can run" {
 }
 
 test "pass-through chains retain resolver hints but real handlers can replace the value" {
-    for chain in ["then()", "catch()", "finally()", "then(null)", "then(undefined).catch(1)", "finally(() => 1)"] {
+    for chain in ["then()", "catch()", "finally()", "then(null)", "then(undefined).catch(1)", "finally(() => 1)",
+                  "then(await Promise.resolve())", "catch(await Promise.resolve(undefined))",
+                  "then(await Promise.resolve(undefined).then().finally())", "then(null, () => 2)", "catch(() => 2)"] {
         let source = "await Tools.lookup(1); let {resolve}=await Promise.resolve(Promise.withResolvers()).$chain; Tools.lookup(resolve)"
         assert codec_error(try compile(source, lookup_tools())) == "argument_type"
     }
-    let changed = "let n=await Promise.resolve(Promise.withResolvers()).then(() => 2); Tools.lookup(n)"
-    let (_, call) = start(compile(changed, lookup_tools())?)
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    let bad = "await Tools.lookup(1); Tools.lookup(await Tools.list().catch(await Promise.resolve(undefined)))"
+    assert codec_error(try compile(bad, tools)) == "argument_type"
+    for changed in ["then(() => 2)", "then(await Promise.resolve(() => 2))", "finally(() => {throw 3}).catch(() => 2)"] {
+        let source = "let n=await Promise.resolve(Promise.withResolvers()).$changed; Tools.lookup(n)"
+        let (_, call) = start(compile(source, lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+}
+
+test "literal fields and indices preserve handles without reserving ordinary JSON keys" {
+    for expr in ["{resolve: Promise.withResolvers().resolve}", "[Promise.withResolvers()][0]",
+                 "{x: Promise.withResolvers()}.x", r#"{x: [0,Promise.withResolvers()]}["x"][1]"#,
+                 "(await Promise.resolve([Promise.withResolvers()]).then().then())[0]"] {
+        let source = "await Tools.lookup(1); let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let prefix = r#"let key="k"; let a={k:[Promise.withResolvers()]}; let b=await Promise.resolve(a).then(); "#
+    for arg in ["b[key][0].reject", "b.k[0].promise", r#"b.k[0]["resolve"]"#] {
+        assert codec_error(try compile("${prefix}await Tools.lookup(1); Tools.lookup($arg)", lookup_tools())) == "argument_type"
+    }
+    for expr in ["{resolve:2}", "[{resolve:2}][0]", "await Promise.resolve({resolve:2}).finally()"] {
+        let (_, call) = start(compile("let {resolve}=$expr; Tools.lookup(resolve)", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let dynamic = "let i=0; i=i+1; Tools.lookup([Promise.withResolvers().resolve,2][i])"
+    let (_, call) = start(compile(dynamic, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "known array items keep resolver types across loops and Promise groups" {
+    for expr in ["xs[i]", "(await Promise.all(xs))[0]", "(await Promise.allSettled(xs))[0].value",
+                 "await Promise.race(xs)", "await Promise.any(xs)"] {
+        let src = "let xs=[Promise.withResolvers()]; let i=await Tools.lookup(1); let {resolve}=$expr; Tools.lookup(resolve)"
+        assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+    }
+    let looped = "await Tools.lookup(1); let xs=[Promise.withResolvers()]; for k in xs { let {resolve}=k; Tools.lookup(resolve) }; 1"
+    assert codec_error(try compile(looped, lookup_tools())) == "argument_type"
+    let good = "let xs=[Promise.withResolvers(), Promise.resolve({resolve:2})]; let {resolve}=(await Promise.all(xs))[1]; Tools.lookup(resolve)"
+    let (_, call) = start(compile(good, lookup_tools())?)
     assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
 }
 
@@ -231,7 +272,12 @@ test "a callback can recover from a tool error but cannot dispatch a bad dynamic
     let (run, _) = start(compile("Tools.lookup(1).catch(() => 6).then(x => Tools.lookup(x))", lookup_tools())?)
     assert run.resume(1, .Error)? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(6) }])
     assert run.resume(2, .Ok(.Int(12)))? == Event.Done(.Int(12))
-    let (bad, _) = start(compile("Tools.lookup(1).then(x => Tools.lookup([x][9]))", lookup_tools())?)
+    let known = "Tools.lookup(1).then(x => Tools.lookup([x][9]))"
+    assert codec_error(try compile(known, lookup_tools())) == "argument_type"
+    let dynamic = "Tools.lookup(1).then(x => Tools.lookup([x][x]))"
+    let (valid, _) = start(compile(dynamic, lookup_tools())?)
+    assert valid.resume(1, .Ok(.Int(0)))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(0) }])
+    let (bad, _) = start(compile(dynamic, lookup_tools())?)
     assert bad.resume(1, .Ok(.Int(1)))? == Event.Failed("argument_type")
     assert bad.call_id() == 1 && bad.pending_ids().is_empty()
 }
