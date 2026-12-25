@@ -1,7 +1,23 @@
 namespace bd
 
+priv fn suggesting(app: App) -> bool {
+    // Keep at least one full command name and the input visible together.
+    let fits = (app.cols == 0 || app.cols >= 12) && (app.rows == 0 || app.rows >= 2)
+    app.screen is .Chat && !app.suggestions.labels.is_empty() && fits
+}
+
+priv fn complete(mut app: App) {
+    app.suggestions.labels.clear()
+    app.suggestions.index = 0
+    if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
+    for name in ["/model", "/settings", "/login"] {
+        if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
+    }
+}
+
 priv fn submit(mut app: App, text: str, follow: bool) {
     if text.is_empty() { return }
+    app.transcript.follow()
     if text.starts_with("/") {
         if app.session.busy() {
             line(mut app, "  ! ", "Finish the task or press Ctrl+C before changing settings.")
@@ -31,12 +47,16 @@ priv fn submit(mut app: App, text: str, follow: bool) {
     line(mut app, label, text)
 }
 
+priv fn approval_fits(app: App) -> bool { app.cols >= 32 && app.rows >= 7 }
+
 priv fn confirm_tool(mut app: App, approved: bool) {
     let .Some(call) = app.pending.take() else { return }
+    app.transcript.follow()
     app.job = .Some(.Tool { call, approved })
 }
 
 priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
+    app.transcript.follow()
     let screen = app.screen
     app.screen = .Chat
     let index = app.menu.index
@@ -60,7 +80,18 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
         app.quit = true
         return
     }
+    if key is .PageUp || key is .PageDown {
+        if app.screen is .Allow {
+            // One page per paint, even when a read contains multiple keys.
+            if app.review is .Start || app.review is .Redraw { return }
+            app.review = .Redraw
+            app.menu.index = 0
+        }
+        app.transcript.page(key is .PageUp)
+        return
+    }
     if key is .Interrupt {
+        app.suggestions.labels.clear()
         if app.session.busy() || !app.working.is_empty() {
             stop(mut app, "Stopped. Already completed actions are not undone.")
         } else if app.screen is .Chat && app.editor.text.is_empty() {
@@ -73,18 +104,38 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random } 
     }
     if !app.working.is_empty() && !app.session.busy() { return }
     if key is .Escape {
+        app.suggestions.labels.clear()
         if app.screen is .Allow { confirm_tool(mut app, false) }
         if app.screen is .ApiKey || app.screen is .Callback { let _ = app.editor.take() }
         app.screen = .Chat
         app.login = .None
         return
     }
+    // A scrollback page may show a different command from the pending one.
+    if app.screen is .Allow && app.review != .Ready { return }
     if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
+        if suggesting(app) {
+            if key is .Up || key is .Down {
+                app.suggestions.apply(key)
+                return
+            }
+            if key is .Tab || key is .Enter {
+                let name = app.suggestions.labels[app.suggestions.index].clone()
+                let _ = app.editor.take()
+                app.editor.apply(.Text(move name))
+                complete(mut app)
+                if key is .Tab { return }
+            }
+        }
         if key is .Enter || key is .AltEnter {
+            app.suggestions.labels.clear()
             let text = app.editor.take().trim()
             if app.screen is .Chat { submit(mut app, text, key is .AltEnter) }
             else { submit_secret(mut app, text) }
-        } else { app.editor.apply(key) }
+        } else {
+            app.editor.apply(key)
+            complete(mut app)
+        }
     } else if key is .Enter {
         select(mut app)
     } else { app.menu.apply(key) }

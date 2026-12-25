@@ -3,7 +3,7 @@ namespace tui
 @derive(Eq)
 pub enum Key {
     Text(str), Backspace, Delete, Enter, AltEnter, Escape, Up, Down, Left, Right,
-    Home, End, Clear, Interrupt, Eof
+    Home, End, PageUp, PageDown, Tab, Clear, Interrupt, Eof
 }
 
 priv const PASTE_END: str = "\x1b[201~"
@@ -30,6 +30,8 @@ priv fn sequence(code: str) -> Option<Key> {
         "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~" => .Some(.Home)
         "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~" => .Some(.End)
         "\x1b[3~" => .Some(.Delete)
+        "\x1b[5~" => .Some(.PageUp)
+        "\x1b[6~" => .Some(.PageDown)
         "\x1b[13;3u" | "\x1b[27;3;13~" => .Some(.AltEnter)
         _ => .None
     }
@@ -129,6 +131,7 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
             4 => keys.push(.Eof)
             5 => keys.push(.End)
             8 | 127 => keys.push(.Backspace)
+            9 => keys.push(.Tab)
             10 | 13 => keys.push(.Enter)
             21 => keys.push(.Clear)
             27 => k.escape = "\x1b"

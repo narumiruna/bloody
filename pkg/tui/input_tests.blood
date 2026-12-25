@@ -44,6 +44,8 @@ test "keyboard maps line editing and control keys, with just one Enter for CRLF"
     let bytes: Vec<u8> = [1, 5, 8, 127, 21, 3, 4, 13]
     assert k.feed(bytes) == [Key.Home, .End, .Backspace, .Backspace, .Clear, .Interrupt, .Eof, .Enter]
     assert k.feed("\n\n") == [Key.Enter]
+    assert k.feed("\t\x1b[5~\x1b[6~") == [Key.Tab, .PageUp, .PageDown]
+    assert k.feed("\x1b[200~\t\x1b[5~\x1b[201~") == [Key.Text("\t\x1b[5~")]
 }
 
 test "bracketed paste stays one literal text event even with fake keys and split delimiters" {

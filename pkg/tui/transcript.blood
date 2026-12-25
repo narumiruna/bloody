@@ -1,0 +1,110 @@
+namespace tui
+
+// Store sanitized text once. Row starts are byte offsets, independent of ANSI
+// styling. A resize rebuilds the index; normal appends index only the new text.
+pub struct Transcript {
+    priv text: str = ""
+    priv tags: Map<u64, u64> = Map.new()
+    priv starts: Vec<u64> = []
+    priv latest: u64 = 0
+    priv cols: u64 = 0
+    priv height: u64 = 0
+    priv top: Option<u64> = .None
+}
+
+pub fn Transcript.new() -> Transcript { Transcript {} }
+pub fn Transcript.is_empty(t: Transcript) -> bool { t.text.is_empty() }
+pub fn Transcript.contains(t: Transcript, s: str) -> bool { t.text.contains(s) }
+pub fn Transcript.scrolled(t: Transcript) -> bool { t.top.is_some() }
+pub fn Transcript.follow(mut t: Transcript) { t.top = .None }
+
+priv fn Transcript.wrap(mut t: Transcript, start: u64) {
+    let at = start
+    while at < t.text.len() {
+        t.starts.push(at)
+        let left = t.cols
+        while at < t.text.len() {
+            if t.text.byte(at) == 13 {
+                at += 2 // plain() always pairs CR with LF.
+                break
+            }
+            let glyph = std.text.cluster_in(t.text, at, t.text.len())
+            if glyph.width > left && left != t.cols { break }
+            left -= std.num.min(left, glyph.width)
+            at = glyph.end
+        }
+    }
+}
+
+pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
+    let start = t.text.len()
+    t.latest = start
+    if !tag.is_empty() {
+        t.text.push(visible(tag, true))
+        t.tags.insert(start, t.text.len())
+    }
+    t.text.push(plain(text))
+    t.text.push("\r\n")
+    if t.cols > 0 { t.wrap(start) }
+}
+
+priv fn Transcript.last_top(t: Transcript) -> u64 {
+    t.starts.len() - std.num.min(t.starts.len(), t.height)
+}
+
+pub fn Transcript.page(mut t: Transcript, up: bool) {
+    if t.height == 0 { return }
+    let last = t.last_top()
+    let current = t.top ?? last
+    let step = std.num.max(1, t.height - 1)
+    let next = if up { current - std.num.min(current, step) } else { current + step }
+    t.top = if next < last { .Some(next) } else { .None }
+}
+
+priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
+    if cols == t.cols { return }
+    let anchor = if t.top is .Some(i) { t.starts[i] } else { 0 }
+    t.cols = cols
+    t.starts.clear()
+    t.wrap(0)
+    if t.scrolled() {
+        let i: u64 = 0
+        while i + 1 < t.starts.len() && t.starts[i + 1] <= anchor { i += 1 }
+        t.top = .Some(i)
+    }
+}
+
+/// Start at the first row of the newest entry instead of skipping to its tail.
+pub fn Transcript.show_latest(mut t: Transcript, cols: u64) {
+    if cols == 0 || t.is_empty() { return }
+    t.reflow(cols)
+    let i = t.starts.len() - 1
+    while i > 0 && t.starts[i] > t.latest { i -= 1 }
+    t.top = .Some(i)
+}
+
+pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
+    t.height = height
+    if cols == 0 || height == 0 || t.is_empty() { return "" }
+    t.reflow(cols)
+    let last = t.last_top()
+    if t.top is .Some(i) && i >= last { t.follow() }
+    let first = t.top ?? last
+    let end = std.num.min(first + height, t.starts.len())
+    let out = ""
+    for i in first..end {
+        let start = t.starts[i]
+        let stop = t.starts.get_cloned(i + 1) ?? t.text.len()
+        let hard = t.text.byte(stop - 1) == 10
+        let limit = if hard { stop - 2 } else { stop }
+        let tag = std.num.min(t.tags.lookup(start) ?? start, limit)
+        if tag > start { out.push("$LAVENDER${t.text[start..tag]}$RESET") }
+        if cols == 1 && std.text.str_width_range(t.text, tag, limit) > 1 { out.push("…") }
+        else { out.push(t.text[tag..limit]) }
+        // Full rows soft-wrap naturally so a long sign-in URL stays copyable.
+        if i + 1 < end && (hard || std.text.str_width_range(t.text, start, limit) < cols) {
+            out.push("\r\n")
+        }
+    }
+    out
+}

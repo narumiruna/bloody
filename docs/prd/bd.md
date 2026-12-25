@@ -22,9 +22,9 @@ The following checks describe acceptance criteria for the first release.
 
 ### Start `bd`
 
-Running `bd` opens a terminal UI in the current working directory. The first release has three local commands: `/login`, `/model`, and `/settings`.
+Running `bd` opens a full-screen terminal UI in the current working directory. The header shows the directory and activity. The prompt stays at the bottom while the conversation scrolls with Page Up and Page Down. The first release has three local commands: `/login`, `/model`, and `/settings`.
 
-**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation.
+**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation. Type `/mod`, check the `/model` suggestion, and press Tab to complete it. Resize the terminal without typing and verify that the prompt stays at the bottom. Exit with Ctrl+D and verify that the original shell screen returns.
 
 ### Sign in and select a model
 

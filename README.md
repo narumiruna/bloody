@@ -323,6 +323,13 @@ export PATH="$HOME/.local/bin:$PATH"
 bd
 ```
 
+### Full-screen terminal
+
+`bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
+
+- Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
+- Use Page Up and Page Down to scroll the conversation, including while a task runs or a shell approval is open. Page Down to the end to follow new output again. Shell approval requires a reported window size of at least 32 columns by 7 rows. For a long command, use Page Down to review each page before the approval menu appears. Resizing restarts the review. Esc still denies the command while you scroll.
+
 ### First session
 
 1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
@@ -351,7 +358,7 @@ The three commands are local. Use them while idle. If another `bd` is updating `
 
 ### Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises both sign-in methods, model selection, the queue, all four tools, and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, and terminal restoration. It does not verify live OpenAI access.
 
 ## Generate text from a Blood application
 

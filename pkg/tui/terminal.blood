@@ -1,5 +1,7 @@
 namespace tui
 
+priv const LEAVE: str = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l"
+
 pub linear struct Terminal {
     priv fd: std.os.Fd
     priv mode: std.sys.TtyMode
@@ -16,7 +18,8 @@ pub fn Terminal.open() -> Terminal needs { std.sys.Stdio, std.sys.Tty, std.sys.P
     errdefer { let _ = std.os.into_raw(move fd) }
     let mode = std.sys.Tty.raw_mode(fd)?
     errdefer { let _ = try std.sys.Tty.restore(fd, mode) }
-    std.sys.Stdio.write_out("\x1b[?2004h")?
+    errdefer { let _ = try std.sys.Stdio.write_out(LEAVE) }
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?2004h")?
     Terminal { fd, mode, poll }
 }
 
@@ -25,21 +28,23 @@ pub fn Terminal.close(move t: Terminal) needs { std.sys.Stdio, std.sys.Tty, std.
     let restored = try std.sys.Tty.restore(fd, mode)
     let closed = try std.sys.Poll.close(mut poll)
     let _ = std.os.into_raw(move fd)
-    let reset = try std.sys.Stdio.write_out("\r\x1b[J\x1b[0m\x1b[?2004l\x1b[?25h")
+    let reset = try std.sys.Stdio.write_out(LEAVE)
     if restored.is_err() || closed.is_err() || reset.is_err() {
         std.sys.Stdio.eprintln("Terminal cleanup failed. Run reset if needed.")
     }
 }
 
+/// Zero dimensions mean the terminal could not report its size.
 pub fn Terminal.size(t: Terminal) -> (u64, u64) needs { std.sys.Tty } {
-    let size = std.sys.Tty.winsize(t.fd) ?? return (80, 24)
-    if size.cols == 0 || size.rows == 0 { return (80, 24) }
+    let size = std.sys.Tty.winsize(t.fd) ?? return (0, 0)
+    if size.cols == 0 || size.rows == 0 { return (0, 0) }
     (size.cols.to_u64(), size.rows.to_u64())
 }
 
 pub fn Terminal.read(mut t: Terminal, busy: bool) -> Vec<Key>
     needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
-    let timeout: Option<u64> = if busy || t.keyboard.pending_escape() { .Some(40_000_000) } else { .None }
+    // Wake idle sessions to check the window size without waiting for a key.
+    let timeout: Option<u64> = if busy || t.keyboard.pending_escape() { .Some(40_000_000) } else { .Some(150_000_000) }
     if std.sys.Poll.wait(mut t.poll, mut t.events, timeout)? == 0 {
         if t.keyboard.pending_escape() { return t.keyboard.feed([]) }
         return []
