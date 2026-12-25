@@ -10,6 +10,7 @@ priv enum Reply {
     Model(ai.Completion)
     Tool(str)
     Login(ai.Credential)
+    SignedOut(str)
     Error(str)
 }
 
@@ -28,7 +29,8 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
     match job {
         .Model { model, input, binding } => {
             let credential = try { current_credential(dir, model.provider, binding)? } catch {
-                StorageError.LoginChanged => return .Error("The login changed. Use /login to start a fresh conversation.")
+                StorageError.LoginRequired => return .SignedOut("Use /login to sign in again.")
+                StorageError.LoginChanged => return .SignedOut("The login changed. Use /login to start a fresh conversation.")
                 e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")
             }
             match try ai.respond(model, credential, input, coding_agent.tools()) {
@@ -47,6 +49,10 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
 priv fn receive(mut app: App, move reply: Reply) needs { std.sys.Fs } {
     app.working = ""
     match move reply {
+        .SignedOut(reason) => {
+            app.binding = .None
+            stop(mut app, reason)
+        }
         .Error(reason) => stop(mut app, reason)
         .Login(credential) => signed_in(mut app, credential)
         .Model(response) => {
@@ -67,7 +73,7 @@ priv fn schedule(mut app: App) {
         .Idle => {}
         .Limit => stop(mut app, "Stopped at the 64-request limit.")
         .Model => {
-            let provider = ai.provider(app.settings.provider) ?? {
+            let provider = active_provider(app) ?? {
                 stop(mut app, "Use /login to sign in.")
                 return
             }

@@ -15,7 +15,7 @@ priv fn submit(mut app: App, text: str, follow: bool) {
         }
         return
     }
-    if app.settings.provider.is_empty() {
+    if app.binding.is_none() {
         line(mut app, "  ! ", "Use /login to sign in first.")
         return
     }
@@ -47,7 +47,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random } {
             select_model(mut app, id)
         }
         .Settings => {
-            if app.settings.provider.is_empty() || index == 1 { login_menu(mut app) }
+            if app.binding.is_none() || index == 1 { login_menu(mut app) }
             else { model_menu(mut app) }
         }
         .Allow => confirm_tool(mut app, index == 1)

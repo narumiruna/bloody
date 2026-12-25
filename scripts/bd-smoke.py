@@ -251,6 +251,36 @@ def run(t):
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
     t.close()
+
+    # A failed refresh retires the login but preserves the model preference.
+    selection = (home / "settings.json").read_bytes()
+    auth = home / "auth.json"
+    records = json.loads(auth.read_text())
+    records["openai-codex"]["expires"] = 1
+    auth.write_text(json.dumps(records))
+    t.start()
+    t.expect("openai-codex / ")
+    t.send("refresh\r")
+    raw, data = t.request()
+    assert "oauth/token" in raw and "dummy-refresh" in data
+    t.respond("{}", 401)
+    t.expect("/login to sign in")
+    t.send("/settings\r")
+    t.expect("No account connected")
+    t.close()
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/model\r")
+    t.expect("Use /login before selecting a model")
+    t.send("do not send\r")
+    t.expect("Use /login to sign in first")
+    t.send("/settings\r")
+    t.expect("No account connected")
+    t.send(ENTER)
+    t.expect("Select authentication method:")
+    t.close()
+    assert (home / "settings.json").read_bytes() == selection
+    assert not (t.root / "request").exists()
     for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code", b"/auth/callback?code"):
         assert secret not in t.transcript
 

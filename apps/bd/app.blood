@@ -19,6 +19,11 @@ priv struct App {
     quit: bool = false
 }
 
+priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {
+    if app.binding.is_none() { fail .LoginRequired }
+    settings_provider(app.settings)?
+}
+
 priv fn line(mut app: App, label: str, text: str) {
     app.transcript.push("\x1b[38;5;147m$label\x1b[0m${tui.plain(text)}\r\n")
 }
@@ -44,7 +49,7 @@ priv fn status(app: App) -> str {
         if !app.session.busy() { return "${app.working}  ·  Ctrl+C cancel" }
         return "${app.working}  ·  ${app.session.queued()} queued  ·  Enter steer  ·  Alt+Enter follow-up  ·  Ctrl+C stop"
     }
-    if app.settings.provider.is_empty() { return "/login to sign in  ·  /settings  ·  Ctrl+D exit" }
+    if app.binding.is_none() { return "/login to sign in  ·  /settings  ·  Ctrl+D exit" }
     "${app.settings.provider} / ${app.settings.model}  ·  /model  ·  /settings  ·  /login"
 }
 

@@ -1,7 +1,7 @@
 namespace bd
 
 priv fn model_menu(mut app: App) {
-    let provider = ai.provider(app.settings.provider) ?? {
+    let provider = active_provider(app) ?? {
         line(mut app, "  ! ", "Use /login before selecting a model.")
         return
     }
@@ -15,7 +15,7 @@ priv fn model_menu(mut app: App) {
 }
 
 priv fn settings_menu(mut app: App) {
-    let provider = ai.provider(app.settings.provider) ?? {
+    let provider = active_provider(app) ?? {
         choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected"], 0)
         return
     }
