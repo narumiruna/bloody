@@ -14,25 +14,36 @@ priv fn part_text(part: std.json.Cursor) -> str fails { Error, std.json.Bad } {
     part.field("text")?.as_str()?
 }
 
+priv fn snapshot_complete(item: std.json.Cursor, added: bool) -> bool fails { Error, std.json.Bad } {
+    if item.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if item.opt_field("incomplete_details")?.is_some() { fail .Incomplete }
+    let .Some(status) = item.get_field("status")? else { return !added }
+    let value = status.as_str()?
+    if value == "completed" { return true }
+    if added && value == "in_progress" { return false }
+    fail .Incomplete
+}
+
 priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added: bool) -> Vec<str> fails { Error, std.json.Bad } {
     let tag = item.field("type")?.as_str()?
     register_item(mut stream, index, tag, item.opt_str("id")?)?
+    if tag == "refusal" { fail .Refused }
+    let complete = snapshot_complete(item, added)?
+    if complete { let _ = stream.pending_items.remove(index) }
+    else { let _ = stream.pending_items.insert(index) }
     if tag == "function_call" {
-        call_item(mut stream, index, item, added)?
+        call_item(mut stream, index, item, added, complete)?
         return []
     }
-    if tag == "refusal" { fail .Refused }
     if tag != "message" { return [] }
-    let status = item.str_or("status", "completed")?
-    if status != "completed" && !(added && status == "in_progress") { fail .Incomplete }
     // Added snapshots are not final text, but can already contain a refusal.
     let parts = item.opt_field("content")? ?? {
-        if added { return [] }
+        if !complete { return [] }
         fail .InvalidResponse
     }
     let text: Vec<str> = []
     while parts.next_elem()? is .Some(part) { text.push(part_text(part)?) }
-    if !added {
+    if complete {
         if stream.message_sizes.lookup(index) is .Some(count) && count != text.len() { fail .InvalidResponse }
         stream.message_sizes.insert(index, text.len())
     }
@@ -71,6 +82,7 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
     else if !stream.anonymous_deltas {
         if index != stream.item_types.len() || matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
+    if !stream.calls.is_empty() && !stream.pending_items.is_empty() { fail .Incomplete }
     let calls = finished_calls(mut stream)?
     if text.is_empty() && calls.is_empty() { fail .InvalidResponse }
     let usage: Option<Usage> = match doc.opt_field("usage")? {
@@ -89,6 +101,7 @@ priv struct Stream {
     parts: Map<Position, Part> = Map.new()
     calls: Map<u64, PendingCall> = Map.new()
     call_indexes: Map<str, u64> = Map.new()
+    pending_items: Set<u64> = Set.new()
     message_sizes: Map<u64, u64> = Map.new()
     item_types: Map<u64, str> = Map.new()
     item_ids: Map<u64, str> = Map.new()
@@ -164,8 +177,9 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
     if kind == "response.output_item.done" || kind == "response.output_item.added" {
         let added = kind == "response.output_item.added"
         let parts = output_item(mut stream, output, doc.field("item")?, added)?
+        let complete = !stream.pending_items.contains(output)
         for i in 0..parts.len() {
-            snapshot_part(mut stream, Position { output, content: i }, parts[i], !added)?
+            snapshot_part(mut stream, Position { output, content: i }, parts[i], complete)?
         }
         if added { return }
         if stream.parts.contains(Position { output, content: parts.len() }) { fail .InvalidResponse }
@@ -180,7 +194,8 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
         let content = doc.u64_or("content_index", stream.content)?
         if content == std.u64.MAX { fail .InvalidResponse }
         let pos = Position { output, content }
-        snapshot_part(mut stream, pos, part_text(doc.field("part")?)?, false)?
+        let part = doc.field("part")?
+        snapshot_part(mut stream, pos, part_text(part)?, snapshot_complete(part, true)?)?
         return
     }
     // Unindexed streams report parts consecutively. A content snapshot can

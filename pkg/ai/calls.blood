@@ -30,7 +30,7 @@ priv fn update_arguments(mut stream: Stream, output: u64, doc: std.json.Cursor, 
     stream.calls.insert(output, move call)
 }
 
-priv fn call_item(mut stream: Stream, output: u64, item: std.json.Cursor, added: bool) fails { Error, std.json.Bad } {
+priv fn call_item(mut stream: Stream, output: u64, item: std.json.Cursor, added: bool, complete: bool) fails { Error, std.json.Bad } {
     let call = stream.calls.take_or(output, PendingCall {})
     let call_id = item.field("call_id")?.as_str()?
     let name = item.field("name")?.as_str()?
@@ -40,15 +40,12 @@ priv fn call_item(mut stream: Stream, output: u64, item: std.json.Cursor, added:
     if stream.call_indexes.lookup(call_id) is .Some(index) && index != output { fail .InvalidResponse }
     stream.call_indexes.insert(move call_id, output)
     let text = item.field("arguments")?.as_str()?
-    if item.get_field("status")? is .Some(status) {
-        let value = status.as_str()?
-        if value != "completed" && !(added && value == "in_progress") { fail .Incomplete }
-    }
-    if added && call.arguments.complete { fail .InvalidResponse }
-    if !added && text.trim().is_empty() { fail .Incomplete }
+    if !complete && call.arguments.complete { fail .InvalidResponse }
+    if complete && text.trim().is_empty() { fail .Incomplete }
     check_snapshot(call.arguments, text)?
-    call.arguments = Part { text, complete: !added }
-    call.complete = !added
+    call.arguments = Part { text, complete }
+    // A sealed argument string is not itself authorization to run a call.
+    if !added { call.complete = true }
     stream.calls.insert(output, move call)
 }
 
