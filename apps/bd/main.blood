@@ -1,9 +1,20 @@
 namespace bd
 
+// A pinned descriptor still works after a rename. Do not let an old session
+// treat a new ~/.bd as project data or save credentials to the retired location.
+priv fn check_config(app: App) needs { std.sys.Fs } fails { StorageError } {
+    let pinned = std.sys.Fs.lstat(app.dir) ?? fail .ConfigChanged
+    let current = std.sys.Fs.lstat(app.config_path) ?? fail .ConfigChanged
+    let id = pinned.file_id() ?? fail .ConfigChanged
+    if current.file_id() != .Some(id) { fail .ConfigChanged }
+    check_dir(current)?
+}
+
 priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, StorageError } {
     let keys = terminal.read(busy)?
     if keys.is_empty() { return }
+    check_config(app)?
     for key in keys {
         let hidden = app.screen is .ApiKey || app.screen is .Callback
         on_key(mut app, key)
@@ -14,7 +25,8 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
 
 priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, job: Job)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
-            std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+            std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
+    check_config(app)?
     app.working = match job {
         .Model { .. } => "Thinking"
         .Tool { call, .. } => "Running ${call.name}"
@@ -29,6 +41,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
         defer worker.cancel()
         while !app.quit && !app.working.is_empty() {
             if replies.try_recv() is .Ok(reply) {
+                check_config(app)?
                 receive(mut app, move reply)
                 return
             }
@@ -48,7 +61,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
 priv fn run(mut app: App) needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
     std.sys.Process, std.sys.Clock, std.tasks.Tasks
-} fails { std.sys.IoError } {
+} fails { std.sys.IoError, StorageError } {
     let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move project)
     let terminal = tui.Terminal.open()?
@@ -81,10 +94,14 @@ pub fn main() -> u8 {
             let dir = "${directory_path(config)}/."
             let settings = load_settings(dir)?
             let binding = saved_identity(dir, settings.provider)?
-            let app = App { dir, settings, binding }
+            let app = App { dir, config_path: std.path.join(home, ".bd"), settings, binding }
             run(mut app)?
             0
         } catch {
+            StorageError.ConfigChanged => {
+                std.sys.Stdio.eprintln("The ~/.bd directory changed. Restart bd.")
+                1
+            }
             StorageError.UnsafePermissions => {
                 std.sys.Stdio.eprintln("Check ~/.bd permissions: directory 0700, files 0600, no symlinks.")
                 1

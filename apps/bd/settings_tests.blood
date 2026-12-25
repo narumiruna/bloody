@@ -209,6 +209,15 @@ test "failure to publish rotated tokens requires another login without replaying
         save_login(dir, key_settings(), fake_key())?
         save_login(dir, account_settings(), fake_account())?
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        provide { FailDirectorySync } {
+            let result = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ =>
+                assert false
+                .Err(.TransportFailed)
+            }
+            assert result is .Err(.LoginRequired)
+        }
+        assert saved_identity(dir, "openai-codex")?.is_none()
+        save_login(dir, account_settings(), fake_account())?
         provide { FailSecondRename } {
             let result = try current_credential_with(dir, .OpenAICodex, .Some(identity(fake_account()))) { _ => .Ok(rotated_account()) }
             assert result is .Err(.LoginRequired)

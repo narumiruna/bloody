@@ -5,6 +5,7 @@ priv enum Screen { Chat, Login, ApiKey, Callback, Models, Settings, Allow }
 
 priv struct App {
     dir: str
+    config_path: str
     binding: Option<[u8; 32]> = .None
     settings: Settings
     session: agent.Session = agent.Session.new(coding_agent.prompt())

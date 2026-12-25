@@ -294,7 +294,29 @@ def run(t):
     t.close()
     assert (home / "settings.json").read_bytes() == selection
     assert not (t.root / "request").exists()
-    for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code", b"/auth/callback?code"):
+    # Replace ~/.bd between the model request and its automatic file read.
+    t.start("/mock/home")
+    t.expect("/login to sign in")
+    t.send("/login\r")
+    t.expect("Select authentication method:")
+    t.send(DOWN + ENTER)
+    t.expect("API key (hidden)")
+    t.send("sk-original-session\r")
+    t.expect("Key saved")
+    t.send("read\r")
+    t.request()
+    home.rename(home.with_name("previous"))
+    home.mkdir(mode=0o700)
+    replacement = home / "auth.json"
+    replacement.touch(mode=0o600)
+    replacement.write_text(json.dumps({"openai": {"type": "api_key", "key": "sk-replaced-private"}}))
+    t.respond(result(call("read", "config", path=".bd/auth.json")))
+    t.expect("Restart bd")
+    assert t.proc.wait(timeout=4) == 1
+    assert termios.tcgetattr(t.slave) == t.before
+    assert not (t.root / "request").exists()
+    for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code",
+                   b"sk-replaced-private", b"sk-original-session", b"/auth/callback?code"):
         assert secret not in t.transcript
 
 

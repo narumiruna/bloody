@@ -10,6 +10,7 @@ priv struct Settings {
 @derive(Copy, Show)
 priv enum StorageError {
     UnsafePermissions
+    ConfigChanged
     InvalidSettings
     InvalidAuth
     LoginRequired
@@ -202,10 +203,14 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, binding: Option
     // Retire the expired record before spending its single-use refresh token.
     // A crash or failed rotation write must never replay it on the next request.
     let path = "$root/auth.json"
-    write_private(path, std.json.encode(auth))?
+    let retirement = stage_private(path, std.json.encode(auth))?
+    if (try std.sys.AtomicFile.commit_durable_staged(move retirement, .Stable)) is .Err(e) {
+        if e is .SyncDir { .. } { fail .LoginRequired }
+        fail .StorageUnavailable
+    }
     // Even a failed exchange may have consumed the token at the provider.
     let .Ok(updated) = refresh(old) else { fail .LoginRequired }
-    check_credential(provider, updated)?
+    check_credential(provider, updated) ?? fail .LoginRequired
     if updated.expired() || identity(updated) != identity(old) { fail .LoginRequired }
     auth.insert(provider.id(), updated.clone())
     write_private(path, std.json.encode(auth)) ?? fail .LoginRequired

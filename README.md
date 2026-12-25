@@ -338,7 +338,7 @@ bd
 | Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
 | Ctrl+D | Exit. |
 
-The three commands are local. Use them while idle. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
+The three commands are local. Use them while idle. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing. On a failed model request, cancellation, or the 64-request task limit, `bd` stops and shows which queued prompts did not run. A tool failure is returned to the model so it can try a correction. Stopping does not undo changes.
 
 ### What bd can access
 
