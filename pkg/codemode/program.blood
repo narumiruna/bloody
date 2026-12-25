@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 @derive(Copy, Eq, std.Json)
 pub enum Kind { None, I32, U64, Str, Strings, Object, Array, Bool, Number, Null, Json }

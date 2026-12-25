@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // A small graph can expand exponentially. Charge bytes before writing and
 // count repeated references, but only reject references on the active path.

@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv const RECOVERY: str = r#"async fn safe(n) {
     try { return 1 + await Tools.lookup(n) }

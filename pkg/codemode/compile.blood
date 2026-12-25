@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // Newline-sensitive calls can move saved frame PCs and session closure addresses.
 priv const EXTENDED_COMPILER: str = "extended-v2"

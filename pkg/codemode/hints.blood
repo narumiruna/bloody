@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // Compiler-only hints share child indices. A use of a literal checks only
 // its immediate children; shared values never expand into a tree here.

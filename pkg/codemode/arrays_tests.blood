@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 test "filter preserves order and find stops at the first match with live captures" {
     let src = r#"let xs = [4, 1, 3, 1]

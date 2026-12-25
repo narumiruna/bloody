@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 test "check source, nesting and literal byte limits before evaluation" {
     let source = "1${std.text.repeat(" ", MAX_SOURCE - 1)}"

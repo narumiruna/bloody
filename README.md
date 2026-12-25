@@ -1,8 +1,8 @@
-# Bloody
+# CodeMode
 
-Bloody is an experimental interpreter for a small subset of [Blood](https://github.com/anomalyco/blood) with Promise support. It lets you stop a worker at a tool call and deliver replies to a new worker **without replaying earlier calls**.
+CodeMode is an experimental interpreter for a small subset of [Blood](https://github.com/anomalyco/blood) with Promise support. It lets you stop a worker at a tool call and deliver replies to a new worker **without replaying earlier calls**.
 
-Bloody checks the whole script before it requests a tool. Your application, the *host*, decides which tools to allow and runs them. Bloody is **not a production sandbox**.
+CodeMode checks the whole script before it requests a tool. Your application, the *host*, decides which tools to allow and runs them. CodeMode is **not a production sandbox**.
 
 This workspace also contains [bd](#bd-terminal-coding-agent), a separate terminal coding agent.
 
@@ -88,7 +88,7 @@ The final `value` keeps the input order:
 [{"status":"fulfilled","value":"TODO"},{"status":"rejected","reason":"tool_error"}]
 ```
 
-To use the first successful result instead, write `Promise.any([Tools.lookup(1), Tools.lookup(2)])`. The run can finish while a tool is still running. Bloody cannot undo external effects.
+To use the first successful result instead, write `Promise.any([Tools.lookup(1), Tools.lookup(2)])`. The run can finish while a tool is still running. CodeMode cannot undo external effects.
 
 ### Query structured data
 
@@ -107,7 +107,7 @@ For a reply of `{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"s
 ## Connect a host
 
 - **From any language:** run [`apps/cli`](apps/cli/) as a child process and exchange JSON over standard input and output.
-- **From Blood:** embed [`pkg/bloody`](pkg/bloody/) directly. The library requires no capabilities.
+- **From Blood:** embed [`pkg/codemode`](pkg/codemode/) directly. The library requires no capabilities.
 
 [`pkg/host`](pkg/host/) is a working example of the first approach. It supplies the tools and manages the worker processes.
 
@@ -158,12 +158,12 @@ Structured signatures use the extended interpreter: tool calls return promises e
 
 ### Embed the Blood library
 
-1. Pass the source and an ordered `Vec<bloody.Tool>` to [`bloody.compile`](pkg/bloody/compile.blood). Each signature specifies a unique name, input kind (`.None` for no argument), and output kind. A `bloody.Fault` reports a code and a zero-based byte offset.
-2. Call [`bloody.start(move program, limits)`](pkg/bloody/run.blood). It returns a `Run` and an `Event`: `.ToolCall { id, name, arg }`, `.Waiting(calls)`, `.Done(value)`, or `.Failed(code)`. For `.Waiting`, dispatch only `calls`. Use `run.pending_ids()` or `run.accepts(id)` to check outstanding requests. Structured answers use `Value.Json(text)` with pre-encoded JSON.
-3. To change workers at a call, save `run.dump()?`. Recompile the same source bytes with the same ordered signatures and call [`bloody.restore(move program, snapshot)?`](pkg/bloody/snapshot.blood). Restore executes no script instructions.
+1. Pass the source and an ordered `Vec<codemode.Tool>` to [`codemode.compile`](pkg/codemode/compile.blood). Each signature specifies a unique name, input kind (`.None` for no argument), and output kind. A `codemode.Fault` reports a code and a zero-based byte offset.
+2. Call [`codemode.start(move program, limits)`](pkg/codemode/run.blood). It returns a `Run` and an `Event`: `.ToolCall { id, name, arg }`, `.Waiting(calls)`, `.Done(value)`, or `.Failed(code)`. For `.Waiting`, dispatch only `calls`. Use `run.pending_ids()` or `run.accepts(id)` to check outstanding requests. Structured answers use `Value.Json(text)` with pre-encoded JSON.
+3. To change workers at a call, save `run.dump()?`. Recompile the same source bytes with the same ordered signatures and call [`codemode.restore(move program, snapshot)?`](pkg/codemode/snapshot.blood). Restore executes no script instructions.
 4. Deliver the result with `run.resume(id, .Ok(value))?`. Use `.Error` for a rejected request or `.Cancel` to end the run. Handle the returned event as in step 2. Drop the `Run` to abandon a wait with no pending ID.
 
-See the [library tests](pkg/bloody/run_tests.blood) for a complete round trip and the [host implementation](pkg/host/fixture.blood) for authorization and process replacement.
+See the [library tests](pkg/codemode/run_tests.blood) for a complete round trip and the [host implementation](pkg/host/fixture.blood) for authorization and process replacement.
 
 ### Keep state between turns
 
@@ -193,7 +193,7 @@ Turn 1 returns `1`. Turn 2 requests `lookup(1)`. After the reply, turns 2 and 3 
 
 For a replacement during turn 2, save the idle state **before** starting turn 2. Use that state and the latest waiting snapshot (`T1`, optionally compressed) in `resume_turn`. Do not re-evaluate the script. A stale session, turn or call ID cannot consume a pending reply. While waiting, a second evaluation, save, reset or close fails with `busy`. Cancel first.
 
-In Blood, use [`open_session` or `load_session`](pkg/bloody/session.blood), then `s.eval(turn, source)?`, `s.waiting(turn)?.dump()?`, `s.resume(turn, id, reply)?` and `s.save()?`. To continue a suspended turn, load the previous checkpoint and call `s.restore_turn(turn, source, snapshot)?`.
+In Blood, use [`open_session` or `load_session`](pkg/codemode/session.blood), then `s.eval(turn, source)?`, `s.waiting(turn)?.dump()?`, `s.resume(turn, id, reply)?` and `s.save()?`. To continue a suspended turn, load the previous checkpoint and call `s.restore_turn(turn, source, snapshot)?`.
 
 - Only successful turns commit. A preflight or initialization error (`Fault` in Blood) leaves the turn number unchanged. For example, if the byte budget cannot cover the root promise or its frame, retry the same turn with a larger budget. Once execution starts, failure (`Event.Failed`) or cancellation consumes that number but discards changes to bindings. This cannot undo external effects.
 - Persist top-level data, undefined and directly bound functions, including named async functions. Resolve promises before storing their values. Handles, settlement records, escaping local closures and uninitialized declarations cannot be committed (`session_value`). Up to 64 top-level bindings and 16 KiB of saved state are allowed, including source fragments that introduce bindings. A rejected commit keeps the previous bindings.
@@ -209,7 +209,7 @@ Run `./host snapshots` for the median of 11 warm-worker trials per mode. Save in
 
 - **Snapshot integrity.** Restore only trusted snapshots from the same runtime build. The checksum in `B1` (synchronous), `P1` (Promise), `J1` (extended), `S1` (idle session), or `T1` (session turn) detects corruption, not forgery. Keep credentials and resource handles out of script data. There is no snapshot migration or replay fallback. The field-access parser fix changes instruction positions. This build rejects earlier Promise, extended and session checkpoints. If the source still compiles, a mismatched compiler identity returns `snapshot`. Otherwise, restore can report the preflight error first. Finish or cancel those runs on the original worker build.
 - **Call identity.** Store the run ID, pending call IDs, source, signatures, deadline, and snapshot together. Keep the original until the next transition succeeds. Reject stale snapshots and recheck permissions before restore, dispatch, and resume.
-- **External effects.** Keep a call log. If a tool might already have completed, check its outcome before retrying. Bloody does not retry calls or guarantee exactly-once tool execution.
+- **External effects.** Keep a call log. If a tool might already have completed, check its outcome before retrying. CodeMode does not retry calls or guarantee exactly-once tool execution.
 
 The example host keeps state in memory. It survives worker restarts, not a crash of the host itself.
 
@@ -254,7 +254,7 @@ values.reduce((sum, n) => sum + n, 0)
 
 ### Promise API
 
-Bloody adds JavaScript-style Promise methods to its script language. It does not run JavaScript. Scripts using structured data, extended expressions, functions, `try`, `Promise` calls, `await`, arrow functions, or chain methods use Promise mode throughout, including calls before the first `await`. The final expression is automatically awaited. Arrays, text, numbers, and settlement records can be returned as JSON. Undefined results become `null`.
+CodeMode adds JavaScript-style Promise methods to its script language. It does not run JavaScript. Scripts using structured data, extended expressions, functions, `try`, `Promise` calls, `await`, arrow functions, or chain methods use Promise mode throughout, including calls before the first `await`. The final expression is automatically awaited. Arrays, text, numbers, and settlement records can be returned as JSON. Undefined results become `null`.
 
 | API | Behavior |
 | --- | --- |
@@ -273,7 +273,7 @@ The four group methods accept arrays, tool lists, or strings (one item per Unico
 
 Callbacks use `x => x + 1` or `async x => { return await Tools.lookup(x) }`. Use `return` in block bodies. Use `await` at the top level or inside an `async` callback. Access results with `items[0]`, `items.length`, or `items.map((item, i) => ...)`. There are no custom JavaScript objects, thenables, subclasses, or timers.
 
-Ready callbacks run in first-in, first-out order before a worker pauses. Blood's `std.VecDeque` holds those jobs. Scoped `std.tasks` operations join their children before leaving the scope; they cannot transfer a live wait to another worker. Bloody saves the pending work as data instead.
+Ready callbacks run in first-in, first-out order before a worker pauses. Blood's `std.VecDeque` holds those jobs. Scoped `std.tasks` operations join their children before leaving the scope; they cannot transfer a live wait to another worker. CodeMode saves the pending work as data instead.
 
 ### Failures
 
@@ -297,7 +297,7 @@ The CLI reports `failed` with a `code` and an `at` byte offset (`0` when not app
 | Managed bytes | 65,536 | `memory_limit` |
 | Output | 20 bytes for a decimal answer; 16,384 JSON bytes in Promise mode | `output_limit` |
 
-Lower `steps`, `calls`, `bytes`, or `output` at start with [`bloody.Limits`](pkg/bloody/limits.blood) or the CLI's `limits` object. The default `output` budget is 16,384 bytes. For synchronous scripts, the runtime caps it at the 20 bytes needed for the largest integer. Values above the configured maxima fail with `limits`. Restoring a snapshot does not reset the counters.
+Lower `steps`, `calls`, `bytes`, or `output` at start with [`codemode.Limits`](pkg/codemode/limits.blood) or the CLI's `limits` object. The default `output` budget is 16,384 bytes. For synchronous scripts, the runtime caps it at the 20 bytes needed for the largest integer. Values above the configured maxima fail with `limits`. Restoring a snapshot does not reset the counters.
 
 Managed bytes measure work, not process memory. Synchronous slots, values, and list entries cost eight bytes plus UTF-8 payloads. Promise runs also charge for bindings, captured variables, promises, and queued work. Discarding a value does not refund its cost. A large batch can hit the snapshot limit before the tool count limit.
 
@@ -305,7 +305,7 @@ The [example host](pkg/host/worker.blood) enforces one five-second deadline acro
 
 ## bd terminal coding agent
 
-`bd` works in the directory where you start it. It is a separate application, not a mode of the Bloody interpreter. On Linux, use the Blood and Clang versions in [Quick start](#quick-start), Bash, `/proc`, and HTTPS curl 8.4 or later at `/usr/bin/curl`.
+`bd` works in the directory where you start it. It is a separate application, not a mode of the CodeMode interpreter. On Linux, use the Blood and Clang versions in [Quick start](#quick-start), Bash, `/proc`, and HTTPS curl 8.4 or later at `/usr/bin/curl`.
 
 From the repository root:
 
@@ -394,7 +394,7 @@ After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Pyt
 
 ## Generate text from a Blood application
 
-[`pkg/ai`](pkg/ai) is a separate Blood library. It does not add commands to the CLI or give Bloody scripts access to a model. On Linux, install curl 8.4 or later with HTTPS support at `/usr/bin/curl`. A workspace application can use this manifest:
+[`pkg/ai`](pkg/ai) is a separate Blood library. It does not add commands to the CLI or give CodeMode scripts access to a model. On Linux, install curl 8.4 or later with HTTPS support at `/usr/bin/curl`. A workspace application can use this manifest:
 
 ```blood
 Package {
@@ -494,7 +494,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 blood lint
 ```
 
-For core tests only, run `blood test pkg/bloody --engine vm`. This does not require either executable.
+For core tests only, run `blood test pkg/codemode --engine vm`. This does not require either executable.
 
 <details>
 <summary>Measure startup, restart, and reply latency</summary>
@@ -511,9 +511,9 @@ Cold check and first call each start a fresh worker and include compilation. Res
 </details>
 
 <details>
-<summary>Why does Bloody use its own interpreter?</summary>
+<summary>Why does CodeMode use its own interpreter?</summary>
 
-Blood 0.0.22 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2299) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2762) owns the instruction position and stack. Bloody keeps that state in its own `Run` so it can save it at a tool call.
+Blood 0.0.22 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2299) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2762) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
 
 The [compiler package](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/package.blood) also requires capabilities the core does not have. To reproduce this boundary, run the following in a new, empty temporary directory with Blood 0.0.22. The final command should reject the dependency because it requires `.Net`.
 
@@ -534,7 +534,7 @@ blood check probe/
 For user-facing changes, use [Changenote 0.18.0](https://github.com/changenote/changenote/releases/tag/v0.18.0) or later. For example:
 
 ```sh
-changenote add update-cli --package bloody --bump patch --message "Update the CLI."
+changenote add update-cli --package codemode --bump patch --message "Update the CLI."
 changenote status
 ```
 

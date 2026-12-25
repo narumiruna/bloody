@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 @derive(Eq)
 pub struct Call { id: u64, name: str, arg: Value }

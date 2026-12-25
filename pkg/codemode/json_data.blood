@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // Count JSON values, not keys. Each occurrence in the expanded document counts.
 priv const MAX_DATA_NODES: u64 = 1024

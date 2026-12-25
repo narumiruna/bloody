@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 test "snapshot compression counts the envelope and keeps the original on fallback" {
     let raw = "aaaaaaaaaa"

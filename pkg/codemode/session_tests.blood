@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 test "idle session checkpoints keep lexical captures and data identity, not temporary runs" {
     let s = open_session(32, lookup_tools())?

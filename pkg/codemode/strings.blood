@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // Preview the exact scalar cost before allocating. put charges it once when
 // the result enters the graph. Only a split adds per-string headers.

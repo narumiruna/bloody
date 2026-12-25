@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv fn type_error(mut m: Machine) -> Outcome fails { Fault } {
     Outcome { value: text_value(mut m, "TypeError")?, rejected: true }

@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv enum TurnInput { Start { frame: Frame }, Resume { id: u64, reply: Reply } }
 

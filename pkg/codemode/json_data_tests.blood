@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv fn codec_machine() -> Machine {
     Machine { state: State { limits: Limits {} }, values: [Item.Scalar(.None)] }

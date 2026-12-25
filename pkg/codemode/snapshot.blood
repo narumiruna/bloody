@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 pub const MAX_SNAPSHOT: u64 = 16384
 

@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // Sources are retained only when they introduce top-level bindings. Value IDs
 // are local to this compact heap, never to an old scheduler or pending call.

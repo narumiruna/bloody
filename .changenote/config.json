@@ -1,9 +1,9 @@
 {
   "$schema": "https://raw.githubusercontent.com/changenote/changenote/main/schema.json",
   "packages": {
-    "bloody": {
+    "codemode": {
       "path": ".",
-      "version_file": "pkg/bloody/package.blood",
+      "version_file": "pkg/codemode/package.blood",
       "additional_version_files": ["apps/cli/package.blood"]
     }
   }

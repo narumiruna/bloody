@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv const LOOKUP: str = "let first = Tools.lookup(7)\nfirst + Tools.lookup(first + 1)"
 

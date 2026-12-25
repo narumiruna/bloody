@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv const SEARCH: str = r#"let page = await Tools.search({query: "TODO", limit: 3})
 let hits = page.items.filter(row => row.open && row.score >= 2)

@@ -1,4 +1,4 @@
-This is a Blood workspace (`workspace.blood`) with packages in `pkg/bloody/`, `apps/cli/`, and `pkg/host/`.
+This is a Blood workspace (`workspace.blood`) with packages in `pkg/codemode/`, `apps/cli/`, and `pkg/host/`.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 

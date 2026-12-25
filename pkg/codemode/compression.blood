@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // Z1:<raw byte count>:<unpadded standard Base64 of one raw DEFLATE stream>.
 // Compress the entire snapshot so restore still verifies its identity and checksum.

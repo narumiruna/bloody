@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv fn structured(kind: Kind) -> bool {
     kind is .Object | .Array | .Number | .Bool | .Null | .Json

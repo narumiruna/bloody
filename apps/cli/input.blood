@@ -1,14 +1,14 @@
 namespace cli
 
 // Count UTF-8 after JSON unescaping, before constructing an owned string.
-priv fn check_text(c: std.json.Cursor, max: u64, code: str) fails { std.json.Bad, bloody.Fault } {
+priv fn check_text(c: std.json.Cursor, max: u64, code: str) fails { std.json.Bad, codemode.Fault } {
     let raw = c.as_str_raw()?
     let i = 0u64
     let size = 0u64
     while i < raw.len {
         if raw[i] == '\\' {
             let .Some(esc) = std.json.decode_escape_at(raw, i, .Reject) else {
-                fail bloody.Fault { code: "message" }
+                fail codemode.Fault { code: "message" }
             }
             let n: u64 = if esc.cp < 128 { 1 } else if esc.cp < 2048 { 2 } else if esc.cp < 65536 { 3 } else { 4 }
             size = size + n
@@ -17,62 +17,62 @@ priv fn check_text(c: std.json.Cursor, max: u64, code: str) fails { std.json.Bad
             size = size + 1
             i = i + 1
         }
-        if size > max { fail bloody.Fault { code: code.clone() } }
+        if size > max { fail codemode.Fault { code: code.clone() } }
     }
 }
 
-priv fn bounded(c: std.json.Cursor, max: u64, code: str) -> str fails { std.json.Bad, bloody.Fault } {
+priv fn bounded(c: std.json.Cursor, max: u64, code: str) -> str fails { std.json.Bad, codemode.Fault } {
     check_text(c, max, code)?
     c.as_str()?
 }
 
-priv fn strings(c: std.json.Cursor, wrong_type: str = "reply_type") -> Vec<str> fails { std.json.Bad, bloody.Fault } {
+priv fn strings(c: std.json.Cursor, wrong_type: str = "reply_type") -> Vec<str> fails { std.json.Bad, codemode.Fault } {
     let array = c
     let n = 0u64
     while array.next_elem()? is .Some(item) {
-        if n == bloody.MAX_ITEMS { fail bloody.Fault { code: "collection_limit" } }
-        if !(item.kind()? is .Str) { fail bloody.Fault { code: wrong_type.clone() } }
-        check_text(item, bloody.MAX_STRING, "string_limit")?
+        if n == codemode.MAX_ITEMS { fail codemode.Fault { code: "collection_limit" } }
+        if !(item.kind()? is .Str) { fail codemode.Fault { code: wrong_type.clone() } }
+        check_text(item, codemode.MAX_STRING, "string_limit")?
         n = n + 1
     }
     c.decode<Vec<str>>()?
 }
 
-priv fn reply(doc: std.json.Cursor, kind: bloody.Kind) -> bloody.Reply fails { std.json.Bad, bloody.Fault } {
+priv fn reply(doc: std.json.Cursor, kind: codemode.Kind) -> codemode.Reply fails { std.json.Bad, codemode.Fault } {
     if doc.bool_or("cancel", false)? { return .Cancel }
     if doc.bool_or("error", false)? { return .Error }
     let value = doc.field("value")?
     if kind is .Object | .Array | .Bool | .Number | .Null | .Json {
         // Keep the exact JSON tokens for the runtime's shape and budget checks.
         let raw = value.raw()?
-        if raw.len > bloody.MAX_SNAPSHOT { fail bloody.Fault { code: "snapshot_limit" } }
-        let text = std.bytes.to_str(raw) ?? fail bloody.Fault { code: "message" }
+        if raw.len > codemode.MAX_SNAPSHOT { fail codemode.Fault { code: "snapshot_limit" } }
+        let text = std.bytes.to_str(raw) ?? fail codemode.Fault { code: "message" }
         return .Ok(.Json(move text))
     }
     match value.kind()? {
         .Number if kind == .U64 => .Ok(.Count(value.as_u64() ?? return .Ok(.None)))
         .Number => .Ok(.Int(value.decode<i32>() ?? return .Ok(.None)))
-        .Str => .Ok(.Text(bounded(value, bloody.MAX_STRING, "string_limit")?))
+        .Str => .Ok(.Text(bounded(value, codemode.MAX_STRING, "string_limit")?))
         .Array => .Ok(.Strings(strings(value)?))
         _ => .Ok(.None)
     }
 }
 
-priv fn builtins(c: std.json.Cursor) -> Vec<bloody.Tool> fails { std.json.Bad, bloody.Fault } {
+priv fn builtins(c: std.json.Cursor) -> Vec<codemode.Tool> fails { std.json.Bad, codemode.Fault } {
     let allow = strings(c, "signature")?
     for name in allow {
-        if name != "lookup" && name != "list" && name != "read" { fail bloody.Fault { code: "unknown_tool" } }
+        if name != "lookup" && name != "list" && name != "read" { fail codemode.Fault { code: "unknown_tool" } }
     }
     // Preserve the original signature order regardless of the order in allow.
-    let tools: Vec<bloody.Tool> = []
-    if allow.contains("lookup") { tools.push(bloody.Tool { name: "lookup", input: .I32, output: .I32 }) }
-    if allow.contains("list") { tools.push(bloody.Tool { name: "list", input: .None, output: .Strings }) }
-    if allow.contains("read") { tools.push(bloody.Tool { name: "read", input: .Str, output: .Str }) }
-    if tools.len() != allow.len() { fail bloody.Fault { code: "signature" } }
+    let tools: Vec<codemode.Tool> = []
+    if allow.contains("lookup") { tools.push(codemode.Tool { name: "lookup", input: .I32, output: .I32 }) }
+    if allow.contains("list") { tools.push(codemode.Tool { name: "list", input: .None, output: .Strings }) }
+    if allow.contains("read") { tools.push(codemode.Tool { name: "read", input: .Str, output: .Str }) }
+    if tools.len() != allow.len() { fail codemode.Fault { code: "signature" } }
     tools
 }
 
-priv fn kind_tag(c: std.json.Cursor) -> bloody.Kind fails { std.json.Bad, bloody.Fault } {
+priv fn kind_tag(c: std.json.Cursor) -> codemode.Kind fails { std.json.Bad, codemode.Fault } {
     let tag = bounded(c, 7, "signature")?
     if tag == "none" { return .None }
     if tag == "i32" { return .I32 }
@@ -85,38 +85,38 @@ priv fn kind_tag(c: std.json.Cursor) -> bloody.Kind fails { std.json.Bad, bloody
     if tag == "number" { return .Number }
     if tag == "null" { return .Null }
     if tag == "json" { return .Json }
-    fail bloody.Fault { code: "signature" }
+    fail codemode.Fault { code: "signature" }
 }
 
-priv fn descriptors(c: std.json.Cursor) -> Vec<bloody.Tool> fails { std.json.Bad, bloody.Fault } {
+priv fn descriptors(c: std.json.Cursor) -> Vec<codemode.Tool> fails { std.json.Bad, codemode.Fault } {
     let array = c
-    let tools: Vec<bloody.Tool> = []
+    let tools: Vec<codemode.Tool> = []
     while array.next_elem()? is .Some(item) {
-        if tools.len() == bloody.MAX_ITEMS { fail bloody.Fault { code: "collection_limit" } }
+        if tools.len() == codemode.MAX_ITEMS { fail codemode.Fault { code: "collection_limit" } }
         // All three fields below are required. A fourth is extra or repeated.
         let fields = item
         let count = 0u64
         while fields.next_field()? is .Some {
-            if count == 3 { fail bloody.Fault { code: "signature" } }
+            if count == 3 { fail codemode.Fault { code: "signature" } }
             count = count + 1
         }
-        let name = bounded(item.field("name")?, bloody.MAX_STRING, "string_limit")?
+        let name = bounded(item.field("name")?, codemode.MAX_STRING, "string_limit")?
         let input = kind_tag(item.field("input")?)?
         let output = kind_tag(item.field("output")?)?
         // compile checks identifiers, duplicate names and the input-only none tag.
-        tools.push(bloody.Tool { name, input, output })
+        tools.push(codemode.Tool { name, input, output })
     }
     tools
 }
 
-priv fn signatures(doc: std.json.Cursor) -> Vec<bloody.Tool> fails { std.json.Bad, bloody.Fault } {
+priv fn signatures(doc: std.json.Cursor) -> Vec<codemode.Tool> fails { std.json.Bad, codemode.Fault } {
     let fields = doc
-    let catalog: Option<Vec<bloody.Tool>> = .None
+    let catalog: Option<Vec<codemode.Tool>> = .None
     while fields.next_field()? is .Some(field) {
         if !field.key_eq("tools") && !field.key_eq("allow") { continue }
-        if catalog.is_some() { fail bloody.Fault { code: "signature" } }
+        if catalog.is_some() { fail codemode.Fault { code: "signature" } }
         let tools = if field.key_eq("tools") { descriptors(field.value)? } else { builtins(field.value)? }
         catalog = .Some(move tools)
     }
-    catalog ?? fail bloody.Fault { code: "message" }
+    catalog ?? fail codemode.Fault { code: "message" }
 }

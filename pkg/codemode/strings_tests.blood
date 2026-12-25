@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 test "split preserves empty fields and splits an empty separator into Unicode scalars" {
     assert result_of(r#""猫::🙂::::".split("::")"#)? == Event.Done(.Strings(["猫", "🙂", "", ""]))

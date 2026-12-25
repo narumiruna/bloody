@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 // All edges in the saved graph are indices. A closure captures binding cells,
 // not copies of their current values. Value 0 is undefined; promise 0 is the run.

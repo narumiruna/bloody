@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv fn result_of(src: str, limits: Limits = Limits {}) -> Event fails { Fault } {
     let (_, event) = start(compile(src, [])?, limits)

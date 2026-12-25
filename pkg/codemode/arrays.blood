@@ -1,4 +1,4 @@
-namespace bloody
+namespace codemode
 
 priv fn array_call(p: Program, mut m: Machine, mut t: Turn, method: Method, receiver: u64, args: Vec<u64>, depth: u64) -> Outcome fails { Fault } {
     let callback = argument(args, 0)
