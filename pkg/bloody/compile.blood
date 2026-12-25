@@ -8,19 +8,24 @@ priv const EXTENDED_COMPILER: str = "extended-v2"
 priv enum Hint {
     Plain { kind: Kind }, Text { pc: u64 }, Index { value: i32 }, Boolean { value: bool }, Literal { kind: Kind, index: u64 }
     Future { index: u64 }, Settled { index: u64 }, Aggregate { index: u64 }
-    Choice { index: u64, data: bool }, List { index: u64 }
-    Callable, AsyncCallable, Resolver, Kit, KitField, Integer, Undefined, Never, Dynamic
+    Choice { index: u64, data: bool }, List { index: u64, nonempty: bool }
+    Callable, AsyncCallable, Resolver, Kit, KitField, Integer, LargeIndex, Decimal, Undefined, Never, Dynamic
 }
 
 // An addition of two unknown integers has a numeric result, but neither
 // operand fixes its width. An enclosing expression can still supply it.
 priv fn Hint.unknown_width(h: Hint) -> bool {
-    h == .Dynamic || h == .Never || h == .Plain(.Json) || h == .Integer || h is .Choice { data: true, .. }
+    h == .Dynamic || h == .Never || h == .Plain(.Json) || h == .Plain(.Number) || h == .Integer || h is .Choice { data: true, .. }
 }
 
 priv fn Hint.accepts(h: Hint, kind: Kind) -> bool {
     if h == .Dynamic || h == .Never || h == .Plain(kind) { return true }
     if h is .Index { return Hint.Plain(.I32).accepts(kind) }
+    if h == .LargeIndex { return Hint.Plain(.U64).accepts(kind) }
+    // A number reply may decode to either integer width. A decimal
+    // literal has already been decoded, and is never an integer.
+    if h == .Plain(.Number) && numeric(kind) { return true }
+    if h == .Decimal { return kind == .Number || kind == .Json }
     if h is .Boolean { return kind == .Bool || kind == .Json }
     if h is .Choice { data, .. } { return data }
     if h == .Integer { return numeric(kind) || kind == .Number || kind == .Json }
@@ -50,6 +55,7 @@ priv struct Parser {
     depth: u64 = 0
     scope: u64 = 0
     can_await: bool = true
+    frame_base: u64 = 0
 }
 
 priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -150,11 +156,11 @@ priv fn Parser.declare(mut p: Parser, name: str, hint: Hint) -> u64 fails { Faul
 // Numeric bindings are mutable. Retain their width but not the literal index.
 priv fn binding_hint(p: Parser, hint: Hint) -> Hint {
     if hint is .Index { return .Plain(.I32) }
-    if hint is .Choice { index, .. } {
-        for item in p.shapes[index].items {
-            if !(item is .Index | .Plain(.I32)) { return hint }
+    if hint == .LargeIndex { return .Plain(.U64) }
+    if hint is .Choice {
+        for kind in [Kind.I32, Kind.U64] {
+            if !compatible(p, hint, kind).no { return .Plain(kind) }
         }
-        return .Plain(.I32)
     }
     hint
 }
@@ -164,7 +170,7 @@ priv fn accepts_argument(p: Parser, hint: Hint, kind: Kind) -> bool {
         for item in p.shapes[index].items { if accepts_argument(p, item, kind) { return true } }
         return false
     }
-    if hint is .Literal { index, .. } {
+    if collection_shape(hint) is .Some(index) {
         if kind == .Strings && !p.shapes[index].strings { return false }
         if !p.shapes[index].json { return false }
     }
@@ -216,8 +222,13 @@ priv fn Parser.atom(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
     if name == "Tools" { return p.call()? }
     let local = p.lookup(name, start)?
     // A binding read during its own initialization can throw TypeError.
-    if local.initializing { let _ = type_error_hint(mut p) }
     p.program.code.push(.Load(local.slot))
+    if local.initializing {
+        // A captured binding may be initialized by the time a callback
+        // runs. A read in its own initializer always throws.
+        if local.slot >= p.frame_base { return type_error_hint(mut p) }
+        let _ = type_error_hint(mut p)
+    }
     local.hint
 }
 
@@ -262,11 +273,7 @@ priv fn Parser.comparison(mut p: Parser, expected: Kind, ordered: bool) -> Hint 
             else if p.eat("<") { .Lt } else if p.eat(">") { .Gt } else { break }
         } else if p.eat("==") { .Eq } else if p.eat("!=") { .Ne } else { break }
         let right = if ordered { p.sum(.None)? } else { p.comparison(.None, true)? }
-        if ordered && !((hint is .Text | .Plain(.Str) && right is .Text | .Plain(.Str)) ||
-            (hint is .Index | .Plain(.I32) | .Plain(.U64) | .Plain(.Number) | .Integer &&
-            right is .Index | .Plain(.I32) | .Plain(.U64) | .Plain(.Number) | .Integer)) {
-            let _ = type_error_hint(mut p)
-        }
+        if ordered { check_pair(mut p, hint, right, true) }
         p.emit(.Compare(kind))
         hint = .Plain(.Bool)
     }
@@ -283,9 +290,9 @@ priv fn Parser.sum(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
         } else if hint is .Plain(k) && numeric(k) { k }
         else { fail Fault { code: "type", at: p.at } }
         let right = p.operand(kind)?
-        if inferred && right == .Plain(.U64) { kind = .U64 }
+        if inferred && binding_hint(p, right) == .Plain(.U64) { kind = .U64 }
         if !right.accepts(kind) { fail Fault { code: "type", at: p.at } }
-        if p.program.promises && (inferred || right.unknown_width()) { let _ = type_error_hint(mut p) }
+        if p.program.promises { check_pair(mut p, hint, right, false) }
         p.program.code.push(.Add)
         hint = if inferred && right.unknown_width() { .Integer } else { .Plain(kind) }
     }
@@ -314,7 +321,7 @@ priv fn Parser.binding(mut p: Parser) fails { Fault } {
     let hint = p.expr(expected)?
     if expected != .None && !hint.accepts(expected) { fail Fault { code: "type", at: p.at } }
     if p.program.promises {
-        if expected != .None && hint.unknown_width() { let _ = type_error_hint(mut p) }
+        if expected != .None && !check_kind(mut p, hint, expected) { p.reachable = false }
         p.locals[local].initializing = false
         p.locals[local].hint = if expected == .None { binding_hint(p, hint) } else { .Plain(expected) }
         p.emit(.Bind { slot: p.locals[local].slot, expected })
@@ -342,12 +349,11 @@ priv fn Parser.loop_body(mut p: Parser) fails { Fault } {
     else { p.program.code.push(.Store(index)) }
     let head = p.program.code.len()
     p.program.code.push(.Jump(0))
-    let entered = p.reachable
-    let known = list.hint is .Literal { kind: .Array, .. }
-    if !known && !(list.hint is .List | .Plain(.Array) | .Plain(.Strings)) { let _ = type_error_hint(mut p) }
-    if element == .Never { p.reachable = false }
+    let array = check_kind(mut p, list.hint, .Array)
+    let skip = p.reachable && can_be_empty(p, list.hint)
+    if !array || element == .Never { p.reachable = false }
     p.block(true)?
-    if !known || element == .Never { p.reachable = entered }
+    p.reachable = skip || p.reachable
     p.program.code.push(.Jump(head))
     let end = p.program.code.len()
     p.program.code[head] = .Next { list: list.slot, index, item, end }
@@ -583,6 +589,8 @@ priv fn Parser.callback(mut p: Parser, names: Vec<str>, asynchronous: bool) fail
     p.scope = p.locals.len()
     p.can_await = asynchronous
     let base = p.program.slots
+    let frame = p.frame_base
+    p.frame_base = base
     for name in names { let _ = p.declare(name, .Dynamic)? }
     let head = p.program.code.len()
     p.program.code.push(.Jump(0))
@@ -594,6 +602,7 @@ priv fn Parser.callback(mut p: Parser, names: Vec<str>, asynchronous: bool) fail
     p.raised.truncate(raised)
     p.reachable = entered
     p.can_await = can_await
+    p.frame_base = frame
     p.scope = scope
 }
 
@@ -634,7 +643,10 @@ priv fn Parser.number(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
         let n = std.num.parse_u64(raw) ?? fail Fault { code: "integer", at }
         Item.Scalar(.Count(n))
     } else { number_item(raw) ?? fail Fault { code: "integer", at } }
-    let hint: Hint = if value is .Scalar(.Int(n)) { .Index(n) } else { .Plain(data_kind(value)) }
+    let hint: Hint = if value is .Scalar(.Int(n)) { .Index(n) }
+        else if value is .Scalar(.Count(n)) && n >= MAX_ITEMS { .LargeIndex }
+        else if value is .Number { .Decimal }
+        else { .Plain(data_kind(value)) }
     p.emit(.Data(move value))
     hint
 }
@@ -835,7 +847,7 @@ priv fn Parser.async_statement(mut p: Parser) -> bool fails { Fault } {
                     let .Plain(kind) = local.hint else { fail Fault { code: "type", at: start } }
                     let value = p.expr(kind)?
                     if !numeric(kind) || !value.accepts(kind) { fail Fault { code: "type", at: start } }
-                    if value.unknown_width() { let _ = type_error_hint(mut p) }
+                    if !check_kind(mut p, value, kind) { p.reachable = false }
                 }
                 p.program.code.push(.Store(local.slot))
                 return false

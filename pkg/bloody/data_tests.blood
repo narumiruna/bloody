@@ -120,6 +120,25 @@ test "nested sums of generic JSON integers keep their width open in both operand
     assert codec_error(try compile("let n=await Tools.get(); Tools.read(n+n)", tools)) == "argument_type"
 }
 
+test "projected number replies keep integer widths without coercing decimals" {
+    let tools = lookup_tools()
+    tools.push(Tool { name: "get", input: .None, output: .Number })
+    tools.push(Tool { name: "count", input: .U64, output: .U64 })
+    let arg = "(await Promise.all([Tools.get()]))[0]"
+    let src = "Tools.lookup($arg)"
+    let (run, _) = start(compile(src, tools)?)
+    let other = restore(compile(src, tools)?, run.dump()?)?
+    assert run.resume(1, .Ok(.Json("2")))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(2) }])
+    assert other.resume(1, .Ok(.Json("2.5")))? == Event.Failed("argument_type")
+    assert other.call_id() == 1
+    let (wide, _) = start(compile("Tools.count($arg)", tools)?)
+    assert wide.resume(1, .Ok(.Json("3000000000")))? == Event.Waiting([Call { id: 2, name: "count", arg: .Count(3000000000) }])
+    let (sum, _) = start(compile("[await Tools.get()][0]+1", tools)?)
+    assert sum.resume(1, .Ok(.Json("2")))? == Event.Done(.Int(3))
+    assert codec_error(try compile("Tools.lookup([2.5][0])", tools)) == "argument_type"
+    assert codec_error(try compile("[2.5][0]+1", tools)) == "type"
+}
+
 test "preflight checks the known contents of structured tool arguments" {
     for kind in [Kind.Json, Kind.Object, Kind.Array, Kind.Strings] {
         let tools = lookup_tools()

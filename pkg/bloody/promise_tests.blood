@@ -295,6 +295,64 @@ test "throwing length access preserves TypeError recovery" {
     assert result_of("{}.length == undefined")? == Event.Done(.Json("true"))
 }
 
+test "even wide integer literals are definite array misses" {
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    for index in ["64", "3000000000", "18446744073709551615"] {
+        let body = "let {resolve}=await Promise.resolve(kit).then([x=>2][$index]); Tools.lookup(resolve)"
+        assert codec_error(try compile("$prefix$body", lookup_tools())) == "argument_type"
+    }
+    let src = "let i=3000000000; i=0; Tools.lookup(await Promise.resolve(1).then([x=>2][i]))"
+    let (_, call) = start(compile(src, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "catch inputs reflect all possible operand types" {
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    let handler = "catch(e){let {resolve}={resolve:e}; return Tools.read(resolve)}"
+    for op in ["let x:i32=await Promise.race([1,2])", "(await Promise.race([1,2]))<3",
+               r#"(await Promise.race(["a","b"])).trim()"#, "1+(await Promise.race([1,2]))",
+               "let xs=await Promise.race([[kit],[kit]]); for x in xs {}"] {
+        let src = "${prefix}try {$op; throw kit.resolve} $handler"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    let mixed = r#"let x:i32=await Promise.race(["foo",2])"#
+    let (_, call) = start(compile("try {$mixed; throw 1} $handler", tools)?)
+    assert call == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+}
+
+test "definite faults and nonempty loops exclude unreachable recovery data" {
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    let handler = "catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1"
+    for op in ["let x=x", r#"1<"s""#, r#"let x:i32=await Promise.race(["a","b"])"#,
+               "let xs=await Promise.race([[kit],[kit]]); for k in xs {throw k}"] {
+        let src = "${prefix}try {$op; throw {resolve:2}} $handler"
+        assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+    }
+    let looped = "let xs=await Promise.race([[],[Promise.withResolvers()]]); for k in xs {throw k}"
+    for op in ["let x=1", looped] {
+        let (_, call) = start(compile("try {$op; throw {resolve:2}} $handler", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+}
+
+test "settlement lists from a nonempty separator always have a control record" {
+    let tools = files()
+    tools.push(Tool { name: "send", input: .Json, output: .Json })
+    let read = r#"let a=await Tools.read("q"); "#
+    for source in [r#"a.split(",")"#, r#"await Promise.all(a.split(","))"#, r#"a.split(await Promise.race([",","|"]))"#] {
+        let src = "${read}let {resolve}={resolve:await Promise.allSettled($source)}; Tools.send(resolve)"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    let script = r#"let a=await Tools.read("q"); Tools.send(await Promise.allSettled(a.split("")))"#
+    let (run, _) = start(compile(script, tools)?)
+    let other = restore(compile(script, tools)?, run.dump()?)?
+    assert run.resume(1, .Ok(.Text("")))? == Event.Waiting([Call { id: 2, name: "send", arg: .Json("[]") }])
+    assert other.resume(1, .Ok(.Text("x")))? == Event.Failed("argument_type")
+    assert other.call_id() == 1
+}
+
 test "subscripts distinguish alternative keys, missing values and throwing receivers" {
     for expr in ["(await Promise.race([[kit],null]))[0]", r#"[kit][await Promise.race([0,"missing"])]"#,
                  r#"[kit,{resolve:3}][await Promise.race([0,"missing"])]"#,
