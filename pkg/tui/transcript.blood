@@ -126,10 +126,14 @@ priv fn Transcript.last_top(t: Transcript) -> u64 {
 
 pub fn Transcript.page(mut t: Transcript, up: bool) {
     if t.height == 0 { return }
+    t.scroll(up, std.num.max(1, t.height - 1))
+}
+
+pub fn Transcript.scroll(mut t: Transcript, up: bool, step: u64) {
+    if t.height == 0 { return }
     let last = t.last_top()
-    let current = t.top ?? last
-    let step = std.num.max(1, t.height - 1)
-    let next = if up { current - std.num.min(current, step) } else { current + step }
+    let current = std.num.min(t.top ?? last, last)
+    let next = if up { current - std.num.min(current, step) } else { current + std.num.min(step, last - current) }
     t.top = if next < last { .Some(next) } else { .None }
 }
 

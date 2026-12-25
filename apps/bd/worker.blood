@@ -11,8 +11,8 @@ priv enum Reply {
     Tool { summary: str, output: str }
     Skipped(str)
     Login(ai.Credential)
-    SignedOut(str)
-    Error(str)
+    Storage(StorageError)
+    Error(ai.Error)
 }
 
 priv fn summary(call: ai.Call, approval: coding_agent.Approval) -> str {
@@ -49,15 +49,12 @@ priv fn explain(e: ai.Error) -> str {
 priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
         .Model { model, input, binding, approval } => {
-            let credential = try { current_credential(dir, model.provider, binding)? } catch {
-                StorageError.StorageBusy => return .Error(BUSY_MESSAGE)
-                StorageError.LoginRequired => return .SignedOut("Use /login to sign in again.")
-                StorageError.LoginChanged => return .SignedOut("The login changed. Use /login to start a fresh conversation.")
-                e => return .Error("Cannot load login: $e. Check ~/.bd or use /login.")
+            let credential = current_credential(dir, model.provider, binding) catch {
+                e => return .Storage(e)
             }
             match try ai.respond(model, credential, input, coding_agent.tools(approval)) {
                 .Ok(reply) => .Model(move reply)
-                .Err(e) => .Error(explain(e))
+                .Err(e) => .Error(e)
             }
         }
         .Tool { call, approval } => {
@@ -67,33 +64,47 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
         }
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
-            .Err(e) => .Error(explain(e))
+            .Err(e) => .Error(e)
         }
     }
 }
 
-priv fn receive(mut app: App, move reply: Reply) needs { std.sys.Fs } {
+priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
     app.transcript.dismiss_preview()
     app.working = ""
     match move reply {
-        .SignedOut(reason) => {
-            app.binding = .None
+        .Storage(e) => {
+            if e is .LoginRequired || e is .LoginChanged { app.binding = .None }
+            let reason = match e {
+                .StorageBusy => BUSY_MESSAGE
+                .LoginRequired => "Use /login to sign in again."
+                .LoginChanged => "The login changed. Use /login to start a fresh conversation."
+                _ => "Cannot load login: $e. Check ~/.bd or use /login."
+            }
             stop(mut app, reason)
+            .StorageError
         }
-        .Error(reason) => stop(mut app, reason)
+        .Error(e) => {
+            stop(mut app, explain(e))
+            .Provider(e)
+        }
         .Login(credential) => signed_in(mut app, credential)
         .Model(response) => {
             if !response.text.is_empty() { app.transcript.push_markdown("  bd", response.text) }
             app.session.reply(move response)
+            .Ok
         }
         .Skipped(output) => {
             line(mut app, "  skip  ", output)
             app.session.result(move output)
+            .Skipped
         }
         .Tool { summary, output } => {
-            if output.starts_with("Error:") { line(mut app, "  ! ", "$summary: $output") }
+            let failed = output.starts_with("Error:")
+            if failed { line(mut app, "  ! ", "$summary: $output") }
             else { app.transcript.push_compact("  ✓ $summary") }
             app.session.result(move output)
+            if failed { .ToolError } else { .Ok }
         }
     }
 }

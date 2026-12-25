@@ -328,14 +328,14 @@ bd
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
-- Use Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Page Down to the end to follow new output again. Scrolling and resizing do not pause Bash commands.
+- Use the mouse wheel or Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Scroll to the end to follow new output again. Scrolling and resizing do not pause Bash commands.
 
 ### First session
 
 1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
    - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
-2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method, model and Bash approval mode. It opens the same model picker.
+2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method, model, Bash approval mode and debug mode. It opens the same model picker.
 3. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
 
 | Key | Behavior |
@@ -361,13 +361,21 @@ A saved change applies to the next request without clearing the conversation. Es
 - `read` reads regular UTF-8 files inside the starting directory without asking. `write` creates or replaces a file, including missing parent directories. `edit` requires exactly one match and checks for file changes before publishing the result. Avoid simultaneous edits: the check and replacement are not one atomic operation. File tools reject links, `..`, and the bd configuration directory. Reads and edits are limited to 8 MiB.
 - `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 256 KiB show the beginning and end. Large output alone does not stop the command.
 
-`~/.bd/settings.json` remembers the provider, model and `approval` (`"yolo"` or `"auto"`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
+`~/.bd/settings.json` remembers the provider, model, `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
 
-`~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and both files at `0600`. If a token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
+`~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and its files at `0600`. If a token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat. Conversations stay in memory and are not saved by `bd`.
+
+### Debug logging
+
+While idle, open **/settings → Debug mode**, select **On** and press Enter. You can do this before signing in. The change takes effect immediately without clearing the conversation. Esc cancels. A missing `debug` setting means **Off**. A non-boolean value prevents startup.
+
+`bd` appends one JSON object per line to `~/.bd/debug.log`, not to the project. Run `tail -f ~/.bd/debug.log` in another terminal to follow it. Entries record startup, activation, login attempts, model requests and tool runs. They include timestamps, tool types, results, elapsed milliseconds and error categories or HTTP status codes. They exclude credentials, URLs, conversation text, paths, commands and tool output.
+
+Choose **Off** to stop writing. Other running instances keep their current setting until restarted. The log is not rotated or deleted automatically. After you stop logging in all instances, you can delete it. If `bd` cannot write the log, it warns you and continues. Use a regular file at mode `0600` with no symlinks or extra hard links.
 
 ### Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, cancellation and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, cancellation and terminal restoration. It does not verify live OpenAI access.
 
 ## Generate text from a Blood application
 

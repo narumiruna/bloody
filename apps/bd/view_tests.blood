@@ -26,7 +26,7 @@ test "full screen keeps the header and prompt pinned, reflows on resize and hide
 }
 
 test "slash suggestions filter immediately, Tab completes and Enter opens a local picker" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
         assert app.suggestions.labels == ["/model", "/settings", "/login"]
@@ -55,7 +55,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
 }
 
 test "short terminals show a command before allowing selection" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
         assert frame(mut app, 80, 3).contains("→ /model")
@@ -83,7 +83,7 @@ test "signing in displays a cancellable wait state without a send prompt" {
 }
 
 test "no command suggestions while busy or in a secret field" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         app.screen = .Callback
         on_key(mut app, .Text("/mod"))
@@ -151,7 +151,7 @@ test "Bash is scheduled without a prompt even before the first measured frame" {
 }
 
 test "a long Bash preview scrolls and reflows without gating or rescheduling the job" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456789")
         let tail = frame(mut app, 32, 5)
         assert tail.contains("789\"") && !tail.contains("Allow once")
@@ -195,7 +195,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
 }
 
 test "running preview is literal across pages and cancellation removes only that entry" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let command = std.text.repeat(r#"echo \"**文字**\" `date` \u001b\n"#, 5)
         let app = shell_preview(command)
         let .Some(.Tool { call, .. }) = app.job.take() else { assert false; return }

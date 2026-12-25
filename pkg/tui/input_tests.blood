@@ -60,3 +60,10 @@ test "bracketed paste stays one literal text event even with fake keys and split
     assert k.feed("~\r") == [Key.Text(body.clone()), .Enter]
     assert k.feed("a\x1b[200~b\n\x1b[201~c") == [Key.Text("a"), .Text("b\n"), .Text("c")]
 }
+
+test "SGR wheel events survive split reads and other mouse events stay out of text" {
+    let k = Keyboard.new()
+    assert k.feed("\x1b[<64;12;").is_empty()
+    assert k.feed("3M\x1b[<65;12;3M") == [Key.WheelUp, .WheelDown]
+    assert k.feed("\x1b[<0;1;2M\x1b[<0;1;2m\x1b[<64;1;2mx") == [Key.Text("x")]
+}

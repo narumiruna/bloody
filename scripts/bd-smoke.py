@@ -79,6 +79,7 @@ class Terminal:
 
     def close(self):
         self.send(b"\x04")
+        self.expect("\x1b[?1000l\x1b[?1006l", raw=True)
         self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
         assert termios.tcgetattr(self.slave) == self.before
@@ -135,9 +136,41 @@ def bash_round(t, request, item, output):
     return following
 
 
+def check_debug_log(path):
+    text = path.read_text()
+    assert text.endswith("\n") and path.stat().st_mode & 0o7777 == 0o600
+    entries = [json.loads(line) for line in text.splitlines()]
+    assert entries[0]["event"] == "debug.enabled"
+    for row in entries:
+        assert type(row["ts_ms"]) is int and row["ts_ms"] > 0
+        fields = {"ts_ms", "event"}
+        if row["event"] not in ("startup", "debug.enabled"):
+            kind, phase = row["event"].split(".")
+            assert kind in ("login", "model", "tool") and phase in ("start", "finish")
+            if kind == "tool":
+                fields.add("tool")
+                assert row["tool"] in ("read", "write", "edit", "bash", "unknown")
+            if phase == "finish":
+                fields.update(("result", "duration_ms"))
+                assert row["result"] in ("ok", "error", "cancelled", "skipped")
+                assert type(row["duration_ms"]) is int and row["duration_ms"] >= 0
+                if row["result"] == "error":
+                    fields.add("error")
+                    assert row["error"] in ("storage", "tool", "http", "auth", "timeout", "transport", "provider")
+                    if row["error"] == "http":
+                        fields.add("status")
+                        assert type(row["status"]) is int
+        assert set(row) == fields
+    for secret in ("sk-", "dummy", "failed-code", "localhost", "auth.openai", "你好", "Tests passed",
+                   "Codex ready", "not now", "grep after", "note.txt", "Not requested", "Exit status:", "/mock"):
+        assert secret not in text
+    return entries
+
+
 def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
+    t.expect("\x1b[?1006h\x1b[?1000h", raw=True)
     t.expect("bd  /mock/project")
     t.expect("What would you like to build?")
     t.expect("Project files can be changed automatically")
@@ -166,6 +199,17 @@ def run(t):
     t.send("/settings\r")
     t.expect("No account connected")
     t.send(ESC)
+    t.expect("/login to sign in")
+    t.send("/settings\r")
+    t.expect("Debug mode  ·  Off")
+    log = t.root / "home/.bd/debug.log"
+    assert not log.exists()
+    t.send(UP + ENTER)
+    t.expect("Debug mode · ~/.bd/debug.log")
+    t.expect("→ Off")
+    t.send(DOWN + ENTER)
+    t.expect("debug  On")
+    assert len(check_debug_log(log)) == 1
     t.expect("/login to sign in")
     t.send("/login\r")
     t.expect("→ Sign in with an account")
@@ -230,10 +274,12 @@ def run(t):
     for file in ("settings.json", "auth.json"):
         assert (home / file).stat().st_mode & 0o777 == 0o600
     assert json.loads((home / "settings.json").read_text()) == {
-        "provider": "openai", "model": "gpt-5.4", "approval": "yolo",
+        "provider": "openai", "model": "gpt-5.4", "approval": "yolo", "debug": True,
     }
     assert not (t.root / "request").exists()
 
+    before_restart = log.read_bytes()
+    assert [row.get("result") for row in check_debug_log(log) if row["event"] == "login.finish"] == ["ok", "error"]
     # Never silently fall back to YOLO for a malformed approval setting.
     settings = home / "settings.json"
     saved = json.loads(settings.read_text())
@@ -242,11 +288,35 @@ def run(t):
     t.expect("approval must be 'yolo' or 'auto'")
     assert t.proc.wait(timeout=4) == 1
     assert not (t.root / "request").exists()
+    settings.write_text(json.dumps({**saved, "debug": "true"}))
+    t.start()
+    t.expect("debug must be true or false")
+    assert t.proc.wait(timeout=4) == 1
+    assert log.read_bytes() == before_restart
+    # Removing debug restores the previous format and must never enable logging.
+    settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
+    t.start()
+    t.expect("openai / gpt-5.4 ")
+    t.close()
+    assert log.read_bytes() == before_restart
     del saved["approval"]  # Simulate an upgrade from a settings file without this field.
     settings.write_text(json.dumps(saved))
     t.start("/mock/parent/project")
     t.expect("Bash approval: YOLO")
     t.expect("openai / gpt-5.4 ")
+    assert log.read_bytes().startswith(before_restart) and check_debug_log(log)[-1]["event"] == "startup"
+    # Make the log unsafe during a model/tool round trip. No output should land in it.
+    prior = log.read_bytes()
+    log.chmod(0o644)
+    t.send("diagnostic failure\r")
+    t.request()
+    t.respond(result(call("write", "log-test", path="probe", content="probe value")))
+    assert "Wrote" in json.loads(t.request()[1])["input"][-1]["output"]
+    t.respond(result(message("Continued normally")))
+    t.expect("Cannot write ~/.bd/debug.log.")
+    t.expect("Continued normally")
+    assert log.read_bytes() == prior
+    log.chmod(0o600)
     t.send("你好x\x7f\r")
     raw, data = t.request()
     assert "Bearer sk-dummy-private" in raw
@@ -309,7 +379,7 @@ def run(t):
 
     t.send("/settings\r")
     t.expect("→ Model")
-    t.send(UP + ENTER)
+    t.send(UP + UP + ENTER)
     t.expect("Approval · Bash runs without a sandbox")
     t.expect("→ YOLO (default)")
     t.send(DOWN + ENTER)
@@ -399,6 +469,10 @@ def run(t):
     lines = "\n".join(f"line {i}" for i in range(30)) + "\nCodex ready"
     t.respond('data: {"type":"response.completed","response":' + result(message(lines)) + '}\n\n')
     t.expect("Codex ready")
+    t.send(b"\x1b[<64;10;5M")
+    t.expect("↑ History")
+    t.send(b"\x1b[<65;10;5M")
+    t.expect("Codex ready")
     t.send(b"\x1b[5~")
     t.expect("↑ History")
     t.expect("line 0")
@@ -412,7 +486,24 @@ def run(t):
     t.expect("not sent  not now")
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
+    t.expect("Debug mode  ·  On")
+    t.send(UP + ENTER)
+    t.expect("→ On")
+    t.send(UP + ENTER)
+    t.expect("debug  Off")
+    entries = check_debug_log(log)
+    assert any(r.get("status") == 403 and r["event"] == "model.finish" for r in entries)
+    assert any(r.get("error") == "auth" and r["event"] == "login.finish" for r in entries)
+    assert {r["result"] for r in entries if r["event"] == "tool.finish"} == {"ok", "error", "skipped", "cancelled"}
+    assert entries[-1]["event"] == "model.finish" and entries[-1]["result"] == "cancelled"
+    assert not (project / ".bd/debug.log").exists() and not (t.root / "project/.bd/debug.log").exists()
+    stopped = log.read_bytes()
+    t.send("disabled request\r")
+    t.request()
+    t.respond('data: {"type":"response.completed","response":' + result(message("Disabled reply")) + '}\n\n')
+    t.expect("Disabled reply")
     t.close()
+    assert log.read_bytes() == stopped
 
     # A failed refresh retires the login but preserves the model preference.
     selection = (home / "settings.json").read_bytes()
@@ -456,6 +547,7 @@ def run(t):
     t.close()
     assert (home / "settings.json").read_bytes() == selection
     assert not (t.root / "request").exists()
+    assert log.read_bytes() == stopped
     # Replace ~/.bd between the model request and its automatic file read.
     t.start("/mock/home")
     t.expect("/login to sign in")
@@ -465,8 +557,16 @@ def run(t):
     t.expect("API key (hidden)")
     t.send("sk-original-session\r")
     t.expect("Key saved")
+    t.send("/settings\r")
+    t.expect("Debug mode  ·  Off")
+    t.send(UP + ENTER)
+    t.expect("→ Off")
+    t.send(DOWN + ENTER)
+    t.expect("debug  On")
     t.send("read\r")
     t.request()
+    assert check_debug_log(log)[-1]["event"] == "model.start"
+    prior = log.read_bytes()
     home.rename(home.with_name("previous"))
     home.mkdir(mode=0o700)
     replacement = home / "auth.json"
@@ -478,6 +578,7 @@ def run(t):
     assert t.proc.wait(timeout=4) == 1
     assert termios.tcgetattr(t.slave) == t.before
     assert not (t.root / "request").exists()
+    assert not log.exists() and (home.with_name("previous") / "debug.log").read_bytes() == prior
     for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code",
                    b"sk-replaced-private", b"sk-original-session", b"sk-busy", b"/auth/callback?code"):
         assert secret not in t.transcript
@@ -498,4 +599,4 @@ if __name__ == "__main__":
             run(terminal)
         finally:
             terminal.cleanup()
-    print("bd PTY: login, settings, model, queues, all tools, approvals and terminal restoration passed")
+    print("bd PTY: login, settings, debug log, model, queues, all tools, approvals and terminal restoration passed")

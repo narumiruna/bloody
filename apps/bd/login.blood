@@ -24,40 +24,44 @@ priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random } {
     app.screen = .Callback
 }
 
-priv fn signed_in(mut app: App, credential: ai.Credential) needs { std.sys.Fs } {
+priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { std.sys.Fs } {
     let provider: ai.Provider = if credential is .OAuth { .. } { .OpenAICodex } else { .OpenAI }
     let model = if provider.id() == app.settings.provider && (try provider.model(app.settings.model)).is_ok() {
         app.settings.model.clone()
     } else if provider is .OpenAICodex { "gpt-6.3-astra" } else { "gpt-5.4-mini" }
-    let next = Settings { provider: provider.id(), model, approval: app.settings.approval }
+    let next = Settings { provider: provider.id(), model, approval: app.settings.approval, debug: app.settings.debug }
     if (try save_login(app.dir, next, credential)) is .Err(e) {
         if e is .LoginUncertain {
             app.binding = .None
-            app.settings = Settings { approval: app.settings.approval }
+            app.settings = Settings { approval: app.settings.approval, debug: app.settings.debug }
             app.session = agent.Session.new(coding_agent.prompt())
         }
         if e is .StorageBusy { line(mut app, "  ! ", BUSY_MESSAGE) }
         else if e is .ApprovalChanged { line(mut app, "  ! ", "Bash approval changed in another session. Restart bd.") }
         else { line(mut app, "  ! ", "Could not save login: $e. Check ~/.bd and use /login again.") }
-        return
+        return .StorageError
     }
     app.binding = .Some(identity(credential))
     app.settings = move next
     app.session = agent.Session.new(coding_agent.prompt())
     if provider is .OpenAI { line(mut app, "  login  ", "Key saved. The first request will check access.") }
     else { line(mut app, "  login  ", "Signed in with OpenAI.") }
+    .Ok
 }
 
-priv fn submit_secret(mut app: App, secret: str) needs { std.sys.Fs } {
+priv fn submit_secret(mut app: App, secret: str) needs { std.sys.Fs, std.sys.Clock } {
     app.screen = .Chat
     if app.login.take() is .Some(login) {
         app.job = .Some(.Login { login, callback: secret.clone() })
     } else {
+        let trace = start_trace(mut app, .Login)
         let credential = ai.Credential.ApiKey { key: secret.clone() }
         if !secret.starts_with("sk-") || secret.len() <= 3 || (try ai.encode_credential(credential)).is_err() {
             line(mut app, "  ! ", "Invalid key format. Try /login again.")
+            log_event(mut app, .Finish { trace, outcome: .Provider(.InvalidCredential) })
             return
         }
-        signed_in(mut app, credential)
+        let outcome = signed_in(mut app, credential)
+        log_event(mut app, .Finish { trace, outcome })
     }
 }

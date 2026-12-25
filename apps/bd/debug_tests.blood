@@ -1,0 +1,93 @@
+namespace bd
+
+test "logging uses only known fields, monotonic durations and safe error classifications" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/debug.log"
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        log_event(mut app, .Startup)
+        assert !std.sys.Fs.exists(path)?
+        select_debug(mut app, true)
+        assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
+        let trace = start_trace(mut app, .Model)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 812_900_000 })
+        let outcome = receive(mut app, .Error(.Http { status: 429 }))
+        log_event(mut app, .Finish { trace, outcome })
+        let call = ai.Call { name: "SECRET\n", call_id: "SECRET", arguments: "SECRET" }
+        let tool = start_trace(mut app, operation(.Tool { call, approval: .Yolo }))
+        log_event(mut app, .Finish { trace: tool, outcome: .Cancelled })
+        let text = std.sys.Fs.read_text(path)?
+        let lines = text.lines()
+        assert lines.len() == 5 && !text.contains("SECRET") && text.ends_with("\n")
+        assert lines[0] == r#"{"ts_ms":0,"event":"debug.enabled"}"#
+        assert lines[1] == r#"{"ts_ms":0,"event":"model.start"}"#
+        let finish = std.json.decode<DebugLine>(lines[2])?
+        assert finish.event == "model.finish" && finish.ts_ms == 812 && finish.duration_ms == .Some(812)
+        assert finish.result == "error" && finish.error == "http" && finish.status == .Some(429)
+        assert lines[3].contains(r#""tool":"unknown""#) && lines[4].contains("cancelled")
+        select_debug(mut app, false)
+        log_event(mut app, .Startup)
+        assert std.sys.Fs.read_text(path)? == text
+        select_debug(mut app, true)
+        assert std.sys.Fs.read_text(path)?.starts_with(text) && std.sys.Fs.read_text(path)?.lines().len() == 6
+    }
+}
+
+test "debug refuses links, non-private modes, directories and FIFOs without changing their targets" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings { debug: true } }
+        let path = "$dir/debug.log"
+        let target = home.join("private")?
+        let entry = debug_line(.Startup)
+        write_private(target, "original")?
+        std.sys.Fs.symlink(target, path)?
+        assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_link(path)? == target
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(path))?
+        assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_text(target)? == "original"
+        std.sys.Fs.remove(path)?
+        write_private(path, "old log")?
+        change_mode(path, 0o644)?
+        assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_text(path)? == "old log"
+        std.sys.Fs.remove(path)?
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        cmd.args.push(path.clone())
+        let _ = std.sys.Process.run(cmd)?
+        assert (try append_debug(app, entry)).is_err()
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        assert (try append_debug(app, entry)).is_err()
+    }
+}
+
+test "unsafe log warns once per activation without hiding Bash disclosure or blocking login" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move pin)
+        let app = App { dir: "${directory_path(pin)}/.", config_path: dir.clone(), settings: Settings { debug: true } }
+        std.sys.Fs.create_dir_mode("$dir/debug.log", 0o700)?
+        save_preference(dir, .Debug(true))?
+        log_event(mut app, .Startup)
+        let start = frame(mut app, 100, 24)
+        assert start.contains(LOG_WARNING) && start.contains("Bash approval: YOLO")
+        select_debug(mut app, false)
+        select_debug(mut app, true)
+        submit_secret(mut app, "sk-not-logged")
+        assert app.binding.is_some() && app.settings.debug
+        assert app.transcript.render(100, 24).split(LOG_WARNING).len() == 2
+        assert !app.transcript.contains("sk-not-logged")
+        std.sys.Fs.rename(dir, home.join("old")?)?
+        let _ = open_dir(home.path())?
+        assert (try check_config(app)) is .Err(.ConfigChanged)
+        assert (try append_debug(app, debug_line(.Startup))) is .Err(.ConfigChanged)
+        assert !std.sys.Fs.exists("$dir/debug.log")?
+    }
+}

@@ -46,17 +46,19 @@ Select authentication method:
 
 ### Manage settings
 
-`/settings` opens an in-terminal settings view. The proposed first version shows the active provider, sign-in method, and model. Selecting the model opens the same picker as `/model`.
+`/settings` opens an in-terminal settings view. It shows the active provider, sign-in method, model, Bash approval mode and debug mode. Selecting the model opens the same picker as `/model`.
 
 | Requirement | Acceptance check |
 | --- | --- |
 | `/settings` works before and after sign-in without exposing credentials. | Before login, open `/settings` and verify it indicates that no account is connected. After login, verify it shows the selected provider, sign-in method, and model, but no key or token. |
 | `/settings` and `/model` use the same saved selection. | Change the model from `/settings` and open `/model`. The new model is highlighted. Press `Esc` without confirming another change. The saved selection stays unchanged. |
 | Change Bash approval only while idle. | Open **Approval** before or after sign-in. Choose **YOLO (default)** or **Auto**. The next request uses the selected schema and retains conversation history. Esc or a failed save leaves the mode unchanged. |
-| Keep user configuration under `~/.bd/`. Remember the provider, model and approval mode in `~/.bd/settings.json`. | Restart `bd` in another repository. The same provider, model and approval mode are selected. Missing approval means YOLO; invalid values stop startup. No credentials appear in `settings.json` or the project directory. |
+| Change **Debug mode** while idle, before or after sign-in. | Select **On** and press Enter. Verify that `~/.bd/debug.log` immediately records activation, then login, model and tool events as JSON Lines. Esc or a failed save leaves the setting unchanged. **Off** stops appends without deleting the file or clearing the conversation. |
+| Keep diagnostic data private. | Verify that the log contains only timestamps, fixed event and tool names, results, durations, error categories and HTTP status codes. It must not include conversation text, credentials, URLs, paths, commands, arguments or output. An unsafe log target triggers one warning per activation without blocking work. |
+| Keep user configuration under `~/.bd/`. Remember the provider, model, approval and debug mode in `~/.bd/settings.json`. | Restart `bd` in another repository. Verify that the same settings apply and logging, if enabled, appends to the same file. Missing approval means YOLO; missing `debug` means **Off**. Invalid values stop startup. No credentials appear in `settings.json` or the project directory. |
 | Keep credentials separate from settings and conversation content. | Sign in with each method. Verify that the two records do not overwrite each other and that keys, tokens, and callback URLs do not appear in the transcript, model input, or logs. |
 
-Proposed storage: `~/.bd/auth.json` holds one credential per provider. On Linux, use owner-only permissions for the directory (`0700`) and both files (`0600`). The credential file contains plaintext secrets, not encrypted storage.
+Proposed storage: `~/.bd/auth.json` holds one credential per provider. On Linux, use owner-only permissions for the directory (`0700`) and all three files (`0600`). After disabling logging in all instances, the user can remove `debug.log` manually. The credential file contains plaintext secrets, not encrypted storage.
 
 Example `~/.bd/settings.json` (not a default model choice):
 
@@ -64,7 +66,8 @@ Example `~/.bd/settings.json` (not a default model choice):
 {
   "provider": "openai-codex",
   "model": "gpt-6.3-astra",
-  "approval": "auto"
+  "approval": "auto",
+  "debug": false
 }
 ```
 

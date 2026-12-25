@@ -48,7 +48,7 @@ test "legacy settings default to YOLO and invalid explicit approval is never rep
             let bad = "{\"provider\":\"openai\",\"model\":\"gpt-5.4-mini\",\"approval\":$field}"
             write_private("$dir/settings.json", bad)?
             assert (try load_settings(dir)) is .Err(.InvalidSettings)
-            assert (try save_approval(dir, .Yolo)) is .Err(.InvalidSettings)
+            assert (try save_preference(dir, .Approval(.Yolo))) is .Err(.InvalidSettings)
             assert std.sys.Fs.read_text("$dir/settings.json")? == bad
         }
     }
@@ -80,6 +80,7 @@ test "approval is available before login and survives a restart, model change an
         assert load_settings(dir)? == app.settings
         submit(mut app, "/settings", false)
         on_key(mut app, .Up)
+        on_key(mut app, .Up)
         on_key(mut app, .Enter)
         assert app.screen is .Approval && app.menu.index == 1
         on_key(mut app, .Up)
@@ -88,6 +89,101 @@ test "approval is available before login and survives a restart, model change an
         select_approval(mut app, .Yolo)
         assert load_settings(dir)?.approval is .Yolo
         assert app.settings == account_settings()
+    }
+}
+
+test "debug is optional, strictly boolean and available without a provider" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/settings.json"
+        assert !load_settings(dir)?.debug
+        write_private(path, r#"{"approval":"auto"}"#)?
+        assert !load_settings(dir)?.debug
+        write_private(path, r#"{"debug":true}"#)?
+        assert load_settings(dir)?.debug
+        for bad in ["{}", r#"{"debug":null}"#, r#"{"debug":"true"}"#, r#"{"debug":1}"#,
+            r#"{"debug":true,"debug":false}"#, r#"{"debug":false,"unknown":true}"#, r#"{"debug":true,"model":"m"}"#] {
+            write_private(path, bad)?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+            assert (try save_preference(dir, .Debug(false))) is .Err(.InvalidSettings)
+            assert std.sys.Fs.read_text(path)? == bad
+        }
+    }
+}
+
+test "debug selection persists before login, survives login rollback and never resets the conversation" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: load_settings(dir)? }
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Up)
+        assert app.menu.labels[app.menu.index] == "Debug mode  ·  Off"
+        on_key(mut app, .Enter)
+        assert app.screen is .Debug && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.screen is .Chat && app.settings.debug && load_settings(dir)?.debug
+        assert !std.sys.Fs.exists("$dir/auth.json")?
+        provide { FailSecondRename } { signed_in(mut app, fake_key()) }
+        assert app.binding.is_none() && load_settings(dir)?.debug
+        signed_in(mut app, fake_key())
+        select_model(mut app, "gpt-5.4")
+        select_approval(mut app, .Auto)
+        signed_in(mut app, fake_account())
+        assert app.settings.debug && load_settings(open_dir(home.path())?)? == app.settings
+        submit(mut app, "hello", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        submit(mut app, "/settings", false)
+        assert app.screen is .Chat && app.settings.debug
+        receive(mut app, .Model(ai.Completion { text: "message", usage: .None }))
+        schedule(mut app)
+        assert app.session.history.len() == 3
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Up)
+        assert app.menu.labels[app.menu.index] == "Debug mode  ·  On"
+        on_key(mut app, .Enter)
+        assert app.screen is .Debug && app.menu.index == 1
+        on_key(mut app, .Up)
+        on_key(mut app, .Escape)
+        assert app.settings.debug && load_settings(dir)?.debug
+        select_debug(mut app, false)
+        assert !app.settings.debug && app.session.history.len() == 3
+        assert app.session.history[1] is .Message(user) && user.content == "hello"
+        assert app.session.history[2] is .Message(reply) && reply.content == "message"
+        assert load_settings(dir)? == app.settings && app.settings.approval is .Auto
+    }
+}
+
+test "failed debug saves preserve state and unrelated stale writes preserve the latest debug setting" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+        select_debug(mut app, true)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.transcript.contains(BUSY_MESSAGE) && !app.settings.debug
+        provide { FailDirectorySync } { select_debug(mut app, true) }
+        assert app.transcript.contains("Cannot save debug mode") && !app.settings.debug
+        assert !load_settings(dir)?.debug && !std.sys.Fs.exists("$dir/debug.log")?
+        signed_in(mut app, fake_key())
+        select_debug(mut app, true)
+        provide { FailDirectorySync } { select_debug(mut app, false) }
+        assert app.settings.debug && load_settings(dir)?.debug
+        save_preference(dir, .Debug(false))?
+        select_model(mut app, "gpt-5.4")
+        assert load_settings(dir)?.model == "gpt-5.4" && !load_settings(dir)?.debug
+        select_approval(mut app, .Auto)
+        signed_in(mut app, fake_account())
+        let saved = load_settings(dir)?
+        assert !saved.debug && saved.approval is .Auto && saved.provider == "openai-codex"
+        assert app.settings.debug
     }
 }
 

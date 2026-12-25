@@ -3,7 +3,7 @@ namespace tui
 @derive(Eq)
 pub enum Key {
     Text(str), Backspace, Delete, Enter, AltEnter, Escape, Up, Down, Left, Right,
-    Home, End, PageUp, PageDown, Tab, Clear, Interrupt, Eof
+    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, Interrupt, Eof
 }
 
 priv const PASTE_END: str = "\x1b[201~"
@@ -22,6 +22,11 @@ pub fn Keyboard.new() -> Keyboard { Keyboard {} }
 pub fn Keyboard.pending_escape(k: Keyboard) -> bool { k.escape == "\x1b" }
 
 priv fn sequence(code: str) -> Option<Key> {
+    // SGR mouse presses end in M; ignore releases, clicks and pointer coordinates.
+    if code.ends_with("M") {
+        if code.starts_with("\x1b[<64;") { return .Some(.WheelUp) }
+        if code.starts_with("\x1b[<65;") { return .Some(.WheelDown) }
+    }
     match code {
         "\x1b[A" | "\x1bOA" => .Some(.Up)
         "\x1b[B" | "\x1bOB" => .Some(.Down)

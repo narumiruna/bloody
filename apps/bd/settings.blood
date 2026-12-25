@@ -6,6 +6,7 @@ priv struct Settings {
     provider: str = ""
     model: str = ""
     approval: coding_agent.Approval = .Yolo
+    debug: bool = false
 }
 
 @derive(Copy, Show)
@@ -56,6 +57,10 @@ priv fn lock_dir(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.
 
 priv fn directory_path(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
 
+priv fn check_private(st: std.sys.Stat) fails { StorageError } {
+    if st.kind != .File || st.nlink != 1 || (st.mode & 0o7777) != 0o600 { fail .UnsafePermissions }
+}
+
 priv fn read_private(path: str) -> Option<str> needs { std.sys.Fs } fails { StorageError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None
@@ -65,7 +70,7 @@ priv fn read_private(path: str) -> Option<str> needs { std.sys.Fs } fails { Stor
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
-    if st.kind != .File || st.nlink != 1 || (st.mode & 0o7777) != 0o600 { fail .UnsafePermissions }
+    check_private(st)?
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, STORAGE_LIMIT) ?? fail .StorageUnavailable
     .Some(bytes.to_str() ?? fail .StorageUnavailable)
 }
@@ -99,9 +104,10 @@ priv fn settings_provider(settings: Settings) -> ai.Provider fails { StorageErro
 priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
     let .Some(json) = read_private("$root/settings.json")? else { return Settings {} }
     let settings = std.json.decode<Settings>(json) ?? fail .InvalidSettings
-    // A user can choose approval before first sign-in. Do not accept an empty object.
+    // Preferences are available before sign-in, but an empty object is invalid.
     if settings.provider.is_empty() && settings.model.is_empty() {
-        let _ = std.json.Cursor.new(json).field("approval") ?? fail .InvalidSettings
+        let fields = std.json.Cursor.new(json)
+        if (try fields.field("approval")).is_err() && (try fields.field("debug")).is_err() { fail .InvalidSettings }
     } else {
         let _ = settings_provider(settings)?
     }
@@ -122,16 +128,24 @@ priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails {
     let old = read_settings(root)?
     if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
     if old.approval != settings.approval { fail .ApprovalChanged }
-    write_private("$root/settings.json", std.json.encode(settings), .SettingsNotSynced)?
+    let next = settings.clone()
+    next.debug = old.debug
+    write_private("$root/settings.json", std.json.encode(next), .SettingsNotSynced)?
 }
 
-priv fn save_approval(dir: str, approval: coding_agent.Approval) needs { std.sys.Fs } fails { StorageError } {
+@derive(Copy)
+priv enum Preference { Approval(coding_agent.Approval), Debug(bool) }
+
+priv fn save_preference(dir: str, preference: Preference) needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
     let old = read_settings(root)?
     let next = old.clone()
-    next.approval = approval
+    match preference {
+        .Approval(value) => next.approval = value
+        .Debug(value) => next.debug = value
+    }
     let path = "$root/settings.json"
     if (try write_private(path, std.json.encode(next), .SettingsNotSynced)) is .Err(e) {
         if e is .SettingsNotSynced { restore_settings(path, old)? }
@@ -193,6 +207,9 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
     let root = directory_path(lock)
     let old = read_settings(root)?
     if old.approval != settings.approval { fail .ApprovalChanged }
+    // A different session may have changed logging since this one started.
+    let next = settings.clone()
+    next.debug = old.debug
     let auth = read_auth(root)?
     let previous = auth.remove(settings.provider)
     auth.insert(settings.provider.clone(), credential.clone())
@@ -200,8 +217,8 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
     // the selection; a directory sync failure is already past that rename.
     let file = stage_private("$root/auth.json", std.json.encode(auth))?
     let path = "$root/settings.json"
-    if old != settings {
-        let selection = stage_private(path, std.json.encode(settings)) ?? {
+    if old != next {
+        let selection = stage_private(path, std.json.encode(next)) ?? {
             std.sys.AtomicFile.abort(move file)
             fail .StorageUnavailable
         }
@@ -217,9 +234,9 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
             let _ = auth.remove(settings.provider)
             if previous is .Some(record) { auth.insert(settings.provider.clone(), move record) }
             let restored = try write_private("$root/auth.json", std.json.encode(auth))
-            if old != settings { restore_settings(path, old) ?? fail .LoginUncertain }
+            if old != next { restore_settings(path, old) ?? fail .LoginUncertain }
             if restored.is_err() { fail .LoginUncertain }
-        } else if old != settings { restore_settings(path, old)? }
+        } else if old != next { restore_settings(path, old)? }
         fail .StorageUnavailable
     }
 }

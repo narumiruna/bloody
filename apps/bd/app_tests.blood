@@ -8,7 +8,7 @@ priv fn sample_app() -> App {
 }
 
 test "slash commands stay local; cancelled sign-in never exposes credentials or changes the model" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         for command in ["/login", "/settings", "/model", "/unknown"] {
             submit(mut app, command, false)
@@ -37,7 +37,7 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
         submit(mut app, "next", true)
         submit(mut app, "correction", false)
         assert app.screen is .Chat && app.session.queued() == 2
-        receive(mut app, .Error(explain(.Http { status: 401 })))
+        receive(mut app, .Error(.Http { status: 401 }))
         schedule(mut app)
         assert app.job.is_none() && !app.session.busy()
         assert app.transcript.contains("not sent") && app.transcript.contains("correction")
@@ -138,7 +138,7 @@ test "only replies render Markdown; queued input survives the running Bash previ
         let running = frame(mut app, 100, 20)
         assert running.contains(preview) && running.contains("**文字**") && running.contains("\x1b[1m文字$RESET")
         submit(mut app, "queued message", true)
-        receive(mut app, .Tool { summary: summary(call, .Yolo), output: "Error: **文字**" })
+        assert receive(mut app, .Tool { summary: summary(call, .Yolo), output: "Error: **文字**" }) is .ToolError
         let done = frame(mut app, 100, 20)
         assert !done.contains(preview) && done.contains("queued message") && done.contains("Error: **文字**")
         assert !done.contains("✓") && !done.contains("Completed")
