@@ -1,0 +1,91 @@
+namespace ai
+
+priv fn document(raw: str) -> std.json.Cursor from { raw } fails { Error, std.json.Bad } {
+    let cursor = std.json.Cursor.new(raw)
+    cursor.skip_value()?
+    if !cursor.at_end() { fail .InvalidResponse }
+    std.json.Cursor.new(raw)
+}
+
+priv fn final_response(doc: std.json.Cursor, deltas: str) -> Completion fails { Error, std.json.Bad } {
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    let status = doc.field("status")?.as_str()?
+    if status == "failed" { fail .ResponseFailed }
+    if status != "completed" || doc.opt_field("incomplete_details")?.is_some() { fail .Incomplete }
+    let text = ""
+    if doc.opt_field("output")? is .Some(output) {
+        let items = output
+        while items.next_elem()? is .Some(item) {
+            if item.field("type")?.as_str()? != "message" { continue }
+            if item.str_or("status", "completed")? != "completed" { fail .Incomplete }
+            let parts = item.field("content")?
+            while parts.next_elem()? is .Some(part) {
+                let kind = part.field("type")?.as_str()?
+                if kind == "refusal" { fail .Refused }
+                if kind != "output_text" { fail .InvalidResponse }
+                text.push(part.field("text")?.as_str()?)
+            }
+        }
+    }
+    // The final response can repeat all streamed text. Prefer it, never append both.
+    if text.is_empty() { text.push(deltas) }
+    if text.is_empty() { fail .InvalidResponse }
+    let usage: Option<Usage> = match doc.opt_field("usage")? {
+        .Some(value) => .Some(value.decode<Usage>()?)
+        .None => .None
+    }
+    Completion { text, usage }
+}
+
+priv struct Stream {
+    deltas: str = ""
+    result: Option<Completion> = .None
+    done: bool = false
+}
+
+priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    if name == "error" || name == "response.failed" { fail .ResponseFailed }
+    if stream.done { fail .InvalidResponse }
+    if data.trim() == "[DONE]" {
+        if stream.result.is_none() { fail .Incomplete }
+        stream.done = true
+        return
+    }
+    let doc = document(data)?
+    let kind = doc.field("type")?.as_str()?
+    if !name.is_empty() && name != "message" && name != kind { fail .InvalidResponse }
+    if kind == "error" || kind == "response.failed" || doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if kind == "response.incomplete" || kind == "response.cancelled" { fail .Incomplete }
+    if kind.starts_with("response.refusal.") { fail .Refused }
+    if stream.result.is_some() { fail .InvalidResponse }
+    if kind == "response.output_text.delta" {
+        stream.deltas.push(doc.field("delta")?.as_str()?)
+    }
+    if kind == "response.completed" || kind == "response.done" {
+        stream.result = .Some(final_response(doc.field("response")?, stream.deltas)?)
+    }
+}
+
+priv fn parse_stream(raw: str) -> Completion fails { Error, std.json.Bad } {
+    let stream = Stream {}
+    let name = ""
+    let data = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let line = raw[start..end]
+        if line.is_empty() {
+            if !data.is_empty() || !name.is_empty() { event(mut stream, name, data)? }
+            name = ""
+            data = ""
+        } else if line.starts_with("event:") {
+            name = line[6..line.len()].trim()
+        } else if line.starts_with("data:") {
+            data.push(line[5..line.len()])
+            data.push("\n")
+        }
+    }
+    if !data.is_empty() || !name.is_empty() { fail .Incomplete }
+    stream.result ?? fail .Incomplete
+}

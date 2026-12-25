@@ -1,0 +1,50 @@
+namespace ai
+
+/// One literal credential. OAuth expiry is Unix time in milliseconds.
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all_fields: "camelCase", deny_unknown_fields)
+pub enum Credential {
+    @std.Json(rename: "api_key")
+    ApiKey { key: str }
+    @std.Json(rename: "oauth")
+    OAuth { access: str, refresh: str, expires: u64, account_id: str }
+}
+
+priv fn visible(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn validate(credential: Credential) fails { Error } {
+    let valid = match credential {
+        .ApiKey { key } => visible(key) && !key.starts_with("!")
+        .OAuth { access, refresh, expires, account_id } =>
+            visible(access) && visible(refresh) && visible(account_id) && expires > 0
+    }
+    if !valid { fail .InvalidCredential }
+}
+
+pub fn decode_credential(json: str) -> Credential fails { Error } {
+    let credential = std.json.decode<Credential>(json) ?? fail .InvalidCredential
+    validate(credential)?
+    credential
+}
+
+pub fn encode_credential(credential: Credential) -> str fails { Error } {
+    validate(credential)?
+    std.json.encode(credential)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+pub fn Credential.expired(credential: Credential) -> bool needs { std.sys.Clock } {
+    match credential {
+        .ApiKey { .. } => false
+        .OAuth { expires, .. } => now_ms() >= expires
+    }
+}

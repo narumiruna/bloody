@@ -1,0 +1,81 @@
+namespace ai
+
+priv fn reply(p: Provider) -> Completion needs { std.sys.Clock, Transport } fails { Error } {
+    let credential = if p is .OpenAI { key() } else { oauth() }
+    complete_with(p.model("gpt-6.1-sol")?, credential, conversation())?
+}
+
+test "Codex accepts a completed delta stream without replaying intermediate done events" {
+    let raw = ": keepalive\n\n$DELTAS"
+    raw.push("data: {\"type\":\"response.output_text.done\",\"text\":\"你好🌏!\"}\n\n")
+    raw.push("data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+        let result = reply(.OpenAICodex)?
+        assert result.text == "你好🌏!" && result.usage.is_none()
+    }
+}
+
+test "JSON and SSE reject refusal, error, incomplete and malformed responses" {
+    let refusal = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"partial"},{"type":"refusal","refusal":"SECRET"}]}]}"#
+    let fixtures: Vec<(str, Error)> = [
+        (refusal, .Refused),
+        (r#"{"status":"incomplete","output":[]}"#, .Incomplete),
+        (r#"{"status":"failed","error":{"message":"SECRET"}}"#, .ResponseFailed),
+        (RESPONSE.replace("completed", "in_progress"), .Incomplete),
+        (RESPONSE.replace(r#""message","status":"completed""#, r#""message","status":"incomplete""#), .Incomplete),
+        (RESPONSE.replace("output_text", "unknown"), .InvalidResponse),
+        (RESPONSE.replace("input_tokens", "missing"), .InvalidResponse),
+        ("{\"status\":\"completed\"}", .InvalidResponse),
+        ("$RESPONSE SECRET", .InvalidResponse),
+        ("SECRET", .InvalidResponse)
+    ]
+    for (json, expected) in fixtures {
+        for p in providers() {
+            let raw = if p is .OpenAI { json.clone() } else { terminal(json) }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = try reply(p)
+                assert result is .Err(e) && e == expected && !std.text.show(e).contains("SECRET")
+                assert Probe.requests().len() == 1
+            }
+        }
+    }
+}
+
+test "partial text, errors and DONE are not successful SSE terminal events" {
+    let fixtures: Vec<(str, Error)> = [
+        ("", .Incomplete),
+        ("data: [DONE]\n\n", .Incomplete),
+        ("data: {\"type\":\"response.incomplete\"}\n\n", .Incomplete),
+        ("data: {\"type\":\"response.failed\"}\n\n", .ResponseFailed),
+        ("event: error\ndata: {\"message\":\"SECRET\"}\n\n", .ResponseFailed),
+        ("data: {\"type\":\"error\",\"message\":\"SECRET\"}\n\n", .ResponseFailed),
+        ("data: {\"type\":\"response.refusal.delta\",\"delta\":\"SECRET\"}\n\n", .Refused),
+        ("data: SECRET\n\n", .InvalidResponse),
+        ("data: {\"type\":\"response.completed\"}\n\n", .InvalidResponse),
+        ("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n", .Incomplete)
+    ]
+    for (tail, expected) in fixtures {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$DELTAS$tail")) } {
+            let result = try reply(.OpenAICodex)
+            assert result is .Err(e) && e == expected && !std.text.show(e).contains("SECRET")
+        }
+    }
+}
+
+test "public failures never carry raw credential, callback, prompt or upstream data" {
+    provide { ZeroRandom, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let login = begin_login()?
+        let model = provider("openai")?.model("gpt-6.1-sol")?
+        let errors = [
+            (try decode_credential("SECRET-KEY")).err(),
+            (try encode_credential(.ApiKey { key: "SECRET-KEY\n" })).err(),
+            (try finish_login(login, "$REDIRECT?code=SECRET-CALLBACK&state=wrong")).err(),
+            (try refresh(oauth())).err(),
+            (try complete(model, key(), conversation())).err()
+        ]
+        for result in errors {
+            let .Some(e) = result else { assert false; return }
+            assert !std.text.show(e).contains("SECRET")
+        }
+    }
+}

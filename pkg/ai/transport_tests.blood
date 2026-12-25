@@ -1,0 +1,40 @@
+namespace ai
+
+test "curl receives secrets and quoted text only on stdin" {
+    let cmd = curl_command()
+    let request = Request {
+        url: "https://example.invalid/"
+        headers: ["Authorization: Bearer KEY", "chatgpt-account-id: ACCOUNT"]
+        body: "PROMPT \"x\"\\\nTOKEN"
+    }
+    assert cmd.args[0] == "-q" && cmd.env is .Some(_)
+    assert !cmd.args.contains("--location") && !cmd.args.contains("-L")
+    for arg in cmd.args {
+        for marker in ["KEY", "TOKEN", "PROMPT", "ACCOUNT"] { assert !arg.contains(marker) }
+    }
+    let input = curl_config(request)
+    assert input.contains("header = \"Authorization: Bearer KEY\"\n")
+    assert input.ends_with("data-raw = \"PROMPT \\\"x\\\"\\\\\\nTOKEN\"\n")
+    provide { std.sys.SystemProcess } {
+        assert run_curl(std.sys.command("/usr/bin/cat"), "${input}200", 4096)? == input
+    }
+}
+
+test "transport distinguishes HTTP failures, timeout, bad output and oversized bodies" {
+    provide { std.sys.SystemProcess } {
+        let echo = std.sys.command("/usr/bin/cat")
+        let statuses: Vec<u64> = [302, 401, 429, 500]
+        for code in statuses {
+            let result = try run_curl(echo, "SECRET$code", 6)
+            assert result is .Err(.Http { status }) && status == code
+        }
+        assert (try run_curl(echo, "SECRET200", 5)) is .Err(.ResponseTooLarge)
+        assert (try run_curl(echo, "短", 6)) is .Err(.InvalidResponse)
+        let binary = std.sys.argv_command(["/usr/bin/printf", "\\377401"])
+        assert (try run_curl(binary, "", 6)) is .Err(.Http { status: 401 })
+        let slow = std.sys.argv_command(["/usr/bin/sleep", "5"])
+        slow.timeout_ns = 50_000_000
+        assert (try run_curl(slow, "", 6)) is .Err(.Timeout)
+        assert (try run_curl(std.sys.command("/usr/bin/false"), "", 6)) is .Err(.TransportFailed)
+    }
+}

@@ -1,0 +1,115 @@
+namespace ai
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Role { Developer, User, Assistant }
+
+pub struct Message {
+    pub role: Role
+    pub content: str
+}
+
+pub struct Completion {
+    pub text: str
+    pub usage: Option<Usage>
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Usage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub total_tokens: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Body {
+    model: str
+    input: Vec<Input>
+    stream: bool
+    store: bool = false
+}
+
+@derive(std.Json)
+priv struct Input {
+    @std.Json(rename: "type")
+    kind: str = "message"
+    role: Role
+    content: Vec<Text>
+    @std.Json(omit_empty)
+    id: str = ""
+    @std.Json(omit_empty)
+    status: str = ""
+}
+
+@derive(std.Json)
+priv struct Text {
+    @std.Json(rename: "type")
+    kind: str
+    text: str
+    @std.Json(omit_empty)
+    annotations: Option<Vec<str>> = .None
+}
+
+priv fn input_message(msg: Message, index: u64) -> Input {
+    if msg.role is .Assistant {
+        let part = Text { kind: "output_text", text: msg.content.clone(), annotations: .Some([]) }
+        return Input {
+            role: msg.role
+            content: [part]
+            id: "msg_bloody_$index"
+            status: "completed"
+        }
+    }
+    Input { role: msg.role, content: [Text { kind: "input_text", text: msg.content.clone() }] }
+}
+
+priv fn request(model: Model, credential: Credential, messages: [Message]) -> Request needs { std.sys.Clock } fails { Error } {
+    let _ = model.provider.model(model.id)?
+    let headers: Vec<str> = ["Content-Type: application/json"]
+    let url = match model.provider {
+        .OpenAI => {
+            let .ApiKey { key } = credential else { fail .WrongCredential }
+            validate(credential)?
+            headers.push("Authorization: Bearer $key")
+            headers.push("Accept: application/json")
+            "https://api.openai.com/v1/responses"
+        }
+        .OpenAICodex => {
+            let .OAuth { access, account_id, .. } = credential else { fail .WrongCredential }
+            validate(credential)?
+            if credential.expired() { fail .Expired }
+            headers.push("Authorization: Bearer $access")
+            headers.push("ChatGPT-Account-Id: $account_id")
+            headers.push("OpenAI-Beta: responses=experimental")
+            headers.push("originator: bloody")
+            headers.push("Accept: text/event-stream")
+            "https://chatgpt.com/backend-api/codex/responses"
+        }
+    }
+    let body = Body { model: model.id.clone(), input: [], stream: model.provider is .OpenAICodex }
+    for msg in messages {
+        let item = input_message(msg, body.input.len())
+        body.input.push(move item)
+    }
+    Request { url, headers, body: std.json.encode(body) }
+}
+
+priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion
+    needs { Transport, std.sys.Clock } fails { Error } {
+    let raw = Transport.post(request(model, credential, messages)?)?
+    try {
+        match model.provider {
+            .OpenAI => final_response(document(raw)?, "")?
+            .OpenAICodex => parse_stream(raw)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+/// Send the conversation once to the selected provider. Never refresh or fall back.
+pub fn complete(model: Model, credential: Credential, messages: [Message]) -> Completion
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    provide { Curl } { complete_with(model, credential, messages)? }
+}
