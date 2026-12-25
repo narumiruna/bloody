@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Eq)
 pub enum Key {
-    Text(str), Backspace, Delete, Enter, AltEnter, Escape, Up, Down, Left, Right,
+    Text(str), Backspace, Delete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
     Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, Eof
 }
 
@@ -37,6 +37,15 @@ priv fn sequence(code: str) -> Option<Key> {
         "\x1b[3~" => .Some(.Delete)
         "\x1b[5~" => .Some(.PageUp)
         "\x1b[6~" => .Some(.PageDown)
+        // Disambiguating terminals may also encode Ctrl+letter as CSI u.
+        "\x1b[97;5u" => .Some(.Home)
+        "\x1b[99;5u" => .Some(.Interrupt)
+        "\x1b[100;5u" => .Some(.Eof)
+        "\x1b[101;5u" => .Some(.End)
+        "\x1b[111;5u" => .Some(.ToggleTools)
+        "\x1b[117;5u" => .Some(.Clear)
+        "\x1b[27u" => .Some(.Escape)
+        "\x1b[13;2u" | "\x1b[27;2;13~" => .Some(.ShiftEnter)
         "\x1b[13;3u" | "\x1b[27;3;13~" => .Some(.AltEnter)
         _ => .None
     }

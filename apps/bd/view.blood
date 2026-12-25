@@ -156,6 +156,15 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         if rows - controls < warning.len() { controls = 1 }
         height = rows - controls
     }
+    let extra: u64 = 0
+    if app.screen is .Chat && height > warning.len() + 1 {
+        let limit = std.num.min(5, height - warning.len() - 1)
+        for b in app.editor.text.chars() {
+            if b == 10 { extra += 1 }
+            if extra == limit { break }
+        }
+        height -= extra
+    }
     let divider = app.screen is .Chat && rows >= 10 && height > warning.len() + 2 &&
         (app.working.is_empty() || app.session.busy())
     if divider { height -= 1 }
@@ -166,7 +175,7 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
     if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
     if height > 0 && !warning.is_empty() { out.push(welcome(warning, top, height, cells)) }
     else { out.push("\x1b[${top};1H$content") }
-    let row = rows + 1 - controls
+    let row = rows + 1 - controls - extra
     if !editing {
         out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")
         return out
@@ -184,7 +193,9 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
         else if app.session.busy() { "Enter steer" } else { "Enter send" }
     let placeholder = if hidden { "" } else if app.session.busy() { "Steer the current task…" }
         else { "Ask bd to work on this project…" }
-    out.push("\x1b[${row};1H${app.editor.field(hidden, cols, placeholder, hint)}")
+    out.push("\x1b[${row};1H")
+    if extra > 0 { out.push(app.editor.multiline_field(cols, extra + 1, hint)) }
+    else { out.push(app.editor.field(hidden, cols, placeholder, hint)) }
     out
 }
 

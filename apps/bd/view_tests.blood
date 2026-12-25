@@ -288,3 +288,20 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
         assert app.session.history[3] is .Output { output, .. } && output == "first\nsecond"
     }
 }
+
+test "Shift Enter adds a visible line in the same unsent chat message" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        on_key(mut app, .Text("第一行"))
+        on_key(mut app, .ShiftEnter)
+        let draft = frame(mut app, 80, 24)
+        assert draft.contains("\x1b[22;1H") && draft.contains("第一行")
+        assert draft.ends_with("\x1b[3G\x1b[?25h")
+        on_key(mut app, .Text("第二行"))
+        assert app.editor.text == "第一行\n第二行" && !app.session.busy()
+        on_key(mut app, .Home)
+        assert frame(mut app, 80, 24).contains("\x1b[1A")
+        on_key(mut app, .Enter)
+        assert app.editor.text.is_empty() && app.session.busy()
+    }
+}

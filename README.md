@@ -342,6 +342,7 @@ bd
 | Key | Behavior |
 | --- | --- |
 | Enter | Send a new task. While busy, steer the current task: let the current operation finish, skip pending calls, and send the correction before another tool runs. |
+| Shift+Enter | Insert a line break without sending (requires a terminal that distinguishes Shift+Enter from Enter). |
 | Alt+Enter | While busy, queue a follow-up. Follow-ups start in order after the previous task finishes. |
 | Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
 | Ctrl+O | Expand or fold all tool results in chat. Folded results show one summary line; expanding shows the text returned to the model. |

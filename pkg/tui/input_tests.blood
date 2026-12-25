@@ -68,3 +68,15 @@ test "SGR wheel events survive split reads and other mouse events stay out of te
     assert k.feed("3M\x1b[<65;12;3M") == [Key.WheelUp, .WheelDown]
     assert k.feed("\x1b[<0;1;2M\x1b[<0;1;2m\x1b[<64;1;2mx") == [Key.Text("x")]
 }
+
+test "Shift Enter decodes across reads in CSI u and modifyOtherKeys" {
+    let k = Keyboard.new()
+    assert k.feed("\x1b[13;").is_empty()
+    assert k.feed("2u\x1b[27;2;13~\r\x1b[27u") == [Key.ShiftEnter, .ShiftEnter, .Enter, .Escape]
+}
+
+test "keyboard disambiguation preserves Ctrl shortcuts" {
+    let k = Keyboard.new()
+    assert k.feed("\x1b[97;5u\x1b[101;5u\x1b[117;5u") == [Key.Home, .End, .Clear]
+    assert k.feed("\x1b[99;5u\x1b[100;5u\x1b[111;5u") == [Key.Interrupt, .Eof, .ToggleTools]
+}

@@ -113,6 +113,31 @@ pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: 
     out
 }
 
+/// Show a window of logical lines, drawing the caret line last.
+pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str) -> str {
+    let lines = e.text.split("\n")
+    let at = cursor(e)
+    let active: u64 = 0
+    while active + 1 < lines.len() && at > lines[active].len() {
+        at -= lines[active].len() + 1
+        active += 1
+    }
+    let end = std.num.min(lines.len(), std.num.max(rows, active + 1))
+    let start = end - std.num.min(end, rows)
+    let out = ""
+    for i in start..end {
+        if i > start { out.push("\r\n") }
+        if i != active {
+            let text = label("  ${lines[i]}", room(cols))
+            out.push("\x1b[48;2;56;52;72m\x1b[K\x1b[38;2;226;228;236m$text$RESET")
+        }
+    }
+    if end > active + 1 { out.push("\r\x1b[${end - active - 1}A") }
+    let line = Editor { text: lines[active].clone(), trailing: lines[active].len() - at }
+    out.push(line.field(false, cols, "", hint))
+    out
+}
+
 pub fn Editor.render(e: Editor, status: str, hidden: bool, cols: u64) -> str {
     let cells = room(cols)
     let prompt = prefix("→ ", cells)

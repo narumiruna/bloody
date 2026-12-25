@@ -158,7 +158,10 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             if app.screen is .Chat { submit(mut app, text, key is .AltEnter) }
             else { submit_secret(mut app, text) }
         } else {
-            app.editor.apply(key)
+            if key is .ShiftEnter {
+                if app.screen != .Chat { return }
+                app.editor.apply(.Text("\n"))
+            } else { app.editor.apply(key) }
             complete(mut app)
         }
     } else if key is .Enter {
