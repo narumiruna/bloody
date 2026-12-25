@@ -81,7 +81,7 @@ test "YOLO and project files run without a menu and return one result per call" 
             schedule(mut app)
             assert app.screen is .Chat
             assert app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == id
-            receive(mut app, .Tool { display: Activity { tool: "Read", literal: id.clone() }, output: "ok" })
+            receive(mut app, .Tool { output: "ok" })
             assert app.session.history[app.session.history.len() - 1] is .Output { call_id, .. } && call_id == id
         }
         schedule(mut app)
@@ -137,6 +137,14 @@ test "summaries validate the active schema and never print file bodies or invali
     assert tui.single_line(activity(call, .Yolo).literal) == "Read"
     call.arguments = r#"{"path":"a\u001b[2J"}"#
     assert tui.single_line(activity(call, .Yolo).literal) == "Read   a␛[2J"
+    call.arguments = r#"{"path":"a","offset":170,"limit":60}"#
+    assert activity(call, .Auto).target == "a:170-229"
+    assert activity(call, .Yolo).literal == "Read   a:170-229"
+    call.arguments = r#"{"path":"a","offset":2,"limit":null}"#
+    assert activity(call, .Yolo).target == "a:2-"
+    call.name = "edit"
+    call.arguments = r#"{"path":"a","edits":[{"old_text":"old","new_text":"new"}]}"#
+    assert activity(call, .Auto).literal == "Edit   a"
     call.name = "bash"
     call.arguments = r#"{"command":"echo ok\r\nls\u202e"}"#
     assert tui.single_line(activity(call, .Yolo).literal) == "Bash   echo ok↵ls�"
@@ -152,14 +160,15 @@ test "only replies render Markdown; queued input survives the running Bash previ
         schedule(mut app)
         let _ = app.job.take()
         let call = ai.Call { name: "bash", call_id: "job", arguments: r#"{"command":"echo **文字**"}"# }
-        receive(mut app, .Model(ai.Completion { text: "**文字**", usage: .None, calls: [call.clone()] }))
+        receive(mut app, .Model(ai.Completion { text: "**文字**", usage: .None, calls: [call] }))
         schedule(mut app)
         let _ = app.job.take()
-        let preview = coding_agent.preview(call)
+        let preview = "… Bash   echo **文字**"
         let running = frame(mut app, 100, 20)
         assert running.contains(preview) && running.contains("**文字**") && running.contains("\x1b[1m文字$RESET")
         submit(mut app, "queued message", true)
-        assert receive(mut app, .Tool { display: activity(call, .Yolo), output: "Error: **文字**" }) is .ToolError
+        assert frame(mut app, 100, 20).contains(preview)
+        assert receive(mut app, .Tool { output: "Error: **文字**" }) is .ToolError
         let done = frame(mut app, 100, 20)
         assert !done.contains(preview) && done.contains("queued message") && done.contains("Error: **文字**")
         assert !done.contains("✓") && !done.contains("Completed")
@@ -296,4 +305,33 @@ test "recall refreshes dismissed or busy slash suggestions for the restored draf
             assert app.screen is .Chat && app.transcript.contains("Commands:")
         }
     }
+}
+
+test "semantic activities accept only simple inspection words and known switches" {
+    for command in ["cat file; ls", "ls > out", "cat a | grep b", "cat `pwd`", "ls *", "rg -e x y", "ls --help", "cat a b", "rg x -g", "git status", "cat a\nls"] {
+        let a = Activity { tool: "Bash", literal: command.clone() }
+        classify(mut a, command)
+        assert a.action.is_empty() && activity_row(a, true).label == tui.single_line(command)
+    }
+    for command in ["rg -n ToolArgTooLarge pkg/ai", "grep -i ToolArgTooLarge pkg/ai"] {
+        let app = shell_preview(command)
+        let compact = frame(mut app, 60, 16)
+        assert compact.contains("Bash · Searching for ToolArgTooLarge in pkg/ai")
+        app.transcript.toggle_tools()
+        assert frame(mut app, 60, 16).contains(command)
+    }
+    let call = ai.Call { name: "bash", call_id: "a", arguments: r#"{"command":"ls -la pkg","reason":"Check package names","risk":"low","approved":true}"# }
+    let display = activity(call, .Auto)
+    assert display.action == "List" && display.target == "pkg"
+    assert activity_row(display, true).label == "Bash · Check package names"
+    let log = tui.Transcript.new()
+    completed(mut log, display, "Exit status: 0\nfile")
+    completed(mut log, display, "Error: exit status: 1\nfailed")
+    completed(mut log, display, "Skipped by model: not needed")
+    let view = log.render(60, 6)
+    assert view.contains("✓ Bash · List pkg") && view.contains("! Bash · List pkg: Error: exit status: 1")
+    assert view.contains("skip Bash") && !view.contains("Bash calls")
+    let read = activity(ai.Call { name: "read", call_id: "b", arguments: r#"{"path":"notes"}"# }, .Yolo)
+    assert completed(mut log, read, "Skipped: examples\nSkipped by model: example") is .Ok
+    assert log.render(60, 1).contains("✓ Read notes")
 }

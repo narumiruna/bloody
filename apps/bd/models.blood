@@ -19,16 +19,17 @@ priv fn approval_name(approval: coding_agent.Approval) -> str {
 }
 
 priv fn settings_menu(mut app: App) {
+    let threshold = "Auto compact  ·  ${app.settings.compaction_threshold}%"
     let approval = "Approval  ·  ${approval_name(app.settings.approval)}"
     let debug = "Debug mode  ·  ${debug_name(app.settings.debug)}"
     let provider = active_provider(app) ?? {
-        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected", approval, debug], 0)
+        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected", approval, threshold, debug], 0)
         return
     }
     let method = if provider.auth() is .OAuth { "OAuth" } else { "API key" }
     let info = "Settings  ·  ${provider.id()}  ·  $method"
     let model = "Model  ·  ${app.settings.model}"
-    choose(mut app, .Settings, info, [model, "Sign in with another method", approval, debug], 0)
+    choose(mut app, .Settings, info, [model, "Sign in with another method", threshold, approval, debug], 0)
 }
 
 priv fn debug_name(enabled: bool) -> str { if enabled { "On" } else { "Off" } }
@@ -64,9 +65,13 @@ priv fn reload_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
         line(mut app, "  ! ", "Provider changed. Settings unchanged. Restart bd to use the new provider.")
         return
     }
+    if next.model != app.settings.model { invalidate_compaction(mut app) }
+    app.settings.compaction_threshold = next.compaction_threshold
     app.settings.model = next.model.clone()
+    if app.settings.approval != next.approval { app.compact.measured = 0 }
     app.settings.approval = next.approval
     app.settings.thinking = next.thinking
+    update_percent(mut app)
     line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(next.approval)} · Debug: ${debug_name(next.debug)}")
     apply_debug(mut app, next.debug)
 }
@@ -84,6 +89,8 @@ priv fn select_approval(mut app: App, approval: coding_agent.Approval) needs { s
         return
     }
     app.settings.approval = approval
+    app.compact.measured = 0
+    update_percent(mut app)
     line(mut app, "  approval  ", approval_name(approval))
 }
 
@@ -101,7 +108,9 @@ priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
             return
         }
     }
+    if next.model != app.settings.model { invalidate_compaction(mut app) }
     app.settings = move next
+    update_percent(mut app)
     line(mut app, "  model  ", id)
 }
 

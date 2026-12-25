@@ -10,7 +10,7 @@ pub enum Approval { Yolo, Auto }
 priv fn bash_tool(approval: Approval) -> ai.Tool {
     let tool = ai.Tool {
         name: "bash"
-        description: "Run command in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr. Timeout: 600 s."
+        description: "Use for discovery, search, builds, tests, Git and operations not covered by file tools. Run one logical operation in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr. Timeout: 600 s."
         parameters: ["command"]
     }
     if approval is .Auto {
@@ -23,28 +23,39 @@ priv fn bash_tool(approval: Approval) -> ai.Tool {
 }
 
 pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
+    let read = ai.Tool {
+        name: "read"
+        description: "Read project text (UTF-8, up to 8 MiB) or an image (PNG, JPEG, WebP, static GIF, up to 4.5 MiB after base64 encoding). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images."
+        parameters: ["path", "offset", "limit"]
+    }
+    read.types.insert("offset", .OptionalPositiveInteger)
+    read.types.insert("limit", .OptionalPositiveInteger)
+    let edit = ai.Tool {
+        name: "edit"
+        description: "Apply one or more exact replacements to a UTF-8 file (up to 8 MiB). Each nonempty old_text must match exactly once in the original file. Matches must not overlap. All changes succeed or none are written. Prefer this over sed -i or scripts."
+        parameters: ["path", "edits"]
+    }
+    edit.types.insert("edits", .StringObjects(["old_text", "new_text"]))
     [
-        ai.Tool {
-            name: "read"
-            description: "Read project text (UTF-8, up to 8 MiB) or an image (PNG, JPEG, WebP, static GIF, up to 4.5 MiB after base64 encoding)."
-            parameters: ["path"]
-        }
+        move read
         ai.Tool {
             name: "write"
-            description: "Create or replace the file at path with the full content. Creates missing parent directories."
+            description: "Create or replace the file at path with the full content. Creates missing parent directories. Prefer this over shell redirection or heredocs."
             parameters: ["path", "content"]
         }
-        ai.Tool {
-            name: "edit"
-            description: "Replace exactly one occurrence of nonempty old_text with new_text in the UTF-8 file at path (up to 8 MiB)."
-            parameters: ["path", "old_text", "new_text"]
-        }
+        move edit
         bash_tool(approval)
     ]
 }
 
-priv fn arguments(call: ai.Call, approval: Approval) -> Map<str, str> fails { ai.Error } {
-    let args = ai.validate_call(tools(approval), call)?
+pub fn arguments(call: ai.Call, approval: Approval) -> Map<str, str> fails { ai.Error } {
+    // Accept the original single-replacement shape when replaying older sessions.
+    let available = tools(approval)
+    let args = ai.validate_call(available, call) ?? {
+        if call.name != "edit" { fail .InvalidResponse }
+        let legacy = ai.Tool { name: "edit", description: "", parameters: ["path", "old_text", "new_text"] }
+        ai.validate_call([move legacy], call)?
+    }
     if call.name == "bash" {
         let command = args.get_view("command") ?? fail .InvalidResponse
         if command.trim().is_empty() || command.contains("\u{0}") { fail .InvalidResponse }
@@ -62,7 +73,7 @@ pub fn preview(call: ai.Call, approval: Approval = .Yolo) -> str {
     out.push_str(call.name)
     args.for_each { key, value =>
         out.push_str(" $key=")
-        if key == "approved" { out.push_str(value) }
+        if key == "approved" || key == "offset" || key == "limit" { out.push_str(value) }
         else { std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }) }
     }
     out.to_str() ?? INVALID

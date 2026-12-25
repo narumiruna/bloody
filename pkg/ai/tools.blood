@@ -2,6 +2,8 @@ namespace ai
 
 pub enum ParameterType {
     Boolean
+    StringObjects(Vec<str>)
+    OptionalPositiveInteger
     StringEnum(Vec<str>)
 }
 
@@ -9,7 +11,7 @@ pub struct Tool {
     pub name: str
     pub description: str
     pub parameters: Vec<str>
-    // Names in parameters are required, in order, and default to string.
+    // Strict schemas require all keys. Optional values use null on the wire.
     pub types: Map<str, ParameterType> = Map.new()
 }
 
@@ -48,9 +50,31 @@ priv struct Parameters {
 }
 
 @derive(std.Json)
-priv struct Property {
+priv struct Scalar {
     @std.Json(rename: "type")
     kind: str = "string"
+    @std.Json(omit_empty)
+    minimum: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct StringObject {
+    @std.Json(rename: "type")
+    kind: str = "object"
+    properties: Map<str, Scalar> = Map.new()
+    required: Vec<str>
+    @std.Json(rename: "additionalProperties")
+    additional_properties: bool = false
+}
+
+@derive(std.Json)
+priv struct Property {
+    @std.Json(rename: "type", omit_empty)
+    kind: str = "string"
+    @std.Json(rename: "anyOf", omit_empty)
+    alternatives: Vec<Scalar> = []
+    @std.Json(omit_empty)
+    items: Option<StringObject> = .None
     @std.Json(rename: "enum", omit_empty)
     choices: Option<Vec<str>> = .None
 }
@@ -60,6 +84,15 @@ priv fn function(tool: Tool) -> Function {
     for name in tool.parameters {
         let property = match tool.types.lookup(name) {
             .None => Property {}
+            .Some(.OptionalPositiveInteger) => Property {
+                kind: ""
+                alternatives: [Scalar { kind: "integer", minimum: .Some(1) }, Scalar { kind: "null" }]
+            }
+            .Some(.StringObjects(keys)) => {
+                let items = StringObject { required: keys.clone() }
+                for key in keys { items.properties.insert(key.clone(), Scalar {}) }
+                Property { kind: "array", items: .Some(move items) }
+            }
             .Some(.Boolean) => Property { kind: "boolean" }
             .Some(.StringEnum(values)) => Property { choices: .Some(move values) }
         }
@@ -70,6 +103,22 @@ priv fn function(tool: Tool) -> Function {
         description: tool.description.clone()
         parameters: Parameters { properties, required: tool.parameters.clone() }
     }
+}
+
+priv fn string_objects(value: std.json.Cursor, keys: Vec<str>) -> str fails { std.json.Bad, Error } {
+    let raw = std.text.from_utf8_slice(value.raw()?) ?? fail .InvalidResponse
+    let array = std.json.Cursor.new(raw)
+    while array.next_elem()? is .Some(item) {
+        let seen: Vec<str> = []
+        let object = item
+        while object.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !keys.contains(key) || seen.contains(key) || field.value.kind()? != .Str { fail .InvalidResponse }
+            seen.push(move key)
+        }
+        if seen.len() != keys.len() { fail .InvalidResponse }
+    }
+    raw
 }
 
 /// Validate arguments separately so the caller can report an error for this call ID.
@@ -84,6 +133,15 @@ pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error }
             if !tool.parameters.contains(key) || args.contains(key) { fail .InvalidResponse }
             let value = match tool.types.lookup(key) {
                 .None => field.value.as_str() ?? fail .InvalidResponse
+                .Some(.StringObjects(keys)) => string_objects(field.value, keys) ?? fail .InvalidResponse
+                .Some(.OptionalPositiveInteger) => {
+                    if (field.value.kind() ?? fail .InvalidResponse) == .Null { "" }
+                    else {
+                        let n = field.value.as_u64() ?? fail .InvalidResponse
+                        if n == 0 { fail .InvalidResponse }
+                        "$n"
+                    }
+                }
                 .Some(.Boolean) => if field.value.as_bool() ?? fail .InvalidResponse { "true" } else { "false" }
                 .Some(.StringEnum(values)) => {
                     let text = field.value.as_str() ?? fail .InvalidResponse
@@ -93,7 +151,13 @@ pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error }
             }
             args.insert(move key, move value)
         }
-        if !cursor.at_end() || args.len() != tool.parameters.len() { fail .InvalidResponse }
+        if !cursor.at_end() { fail .InvalidResponse }
+        // Keep nulls until duplicate detection is complete. Older calls can omit them.
+        for key in tool.parameters {
+            if tool.types.lookup(key) is .Some(.OptionalPositiveInteger) {
+                if args.get_view(key) == .Some("") { let _ = args.remove(key) }
+            } else if !args.contains(key) { fail .InvalidResponse }
+        }
         return args
     }
     fail .InvalidResponse

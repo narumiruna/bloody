@@ -14,7 +14,6 @@ pub fn Session.submit_images(mut s: Session, move text: str, move images: Vec<ai
         s.history.push(.Message(move msg))
         s.running = true
         s.needs_reply = true
-        s.steps = 0
         return .Start
     }
     if follow_up {

@@ -31,6 +31,13 @@ pub struct Usage {
     pub input_tokens: u64
     pub output_tokens: u64
     pub total_tokens: Option<u64>
+    @std.Json(omit_empty)
+    pub input_tokens_details: Option<InputDetails> = .None
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct InputDetails {
+    pub cached_tokens: Option<u64>
 }
 
 @derive(Copy, Eq, std.Json)
@@ -54,6 +61,8 @@ priv struct Body {
     tools: Vec<Function> = []
     @std.Json(omit_empty)
     parallel_tool_calls: Option<bool> = .None
+    @std.Json(omit_empty)
+    tool_choice: str = ""
 }
 
 @derive(std.Json)
@@ -159,7 +168,7 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
     trimmed
 }
 
-priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None) -> (Request, Set<str>, bool)
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
@@ -183,6 +192,27 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
             "https://chatgpt.com/backend-api/codex/responses"
         }
     }
+    let req = Request { url, headers, body: "", timeout_s: 600 }
+    // A handoff may only describe the complete snapshot, never a fitted suffix.
+    prepare(model, input, tools, fit_history && !disable_tools, effort, disable_tools, move req)?
+}
+
+pub fn tool_tokens(tools: [Tool]) -> u64 {
+    let tokens: u64 = 0
+    for tool in tools { tokens += 12 + std.json.encode(function(tool)).len() / 3 }
+    tokens
+}
+
+// Use exactly the transport serializer, including curl escaping. Reserve header
+// room here; request() checks the actual authenticated config again before POST.
+pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false) -> bool {
+    let req = Request { url: "", headers: [], body: "" }
+    let (prepared, _, _) = prepare(model, input, tools, false, effort, disable_tools, move req) ?? return false
+    curl_config(prepared).len() + 16384 <= LIMIT
+}
+
+priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, move req: Request)
+    -> (Request, Set<str>, bool) fails { Error } {
     let body = Body { model: model.id.clone(), input: [], stream: model.provider is .OpenAICodex }
     if effort is .Some(level) { body.reasoning = .Some(Reasoning { effort: level }) }
     if model.provider is .OpenAICodex {
@@ -190,8 +220,8 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
         body.instructions = "Follow the instructions in the conversation."
     }
     for tool in tools { body.tools.push(function(tool)) }
+    if disable_tools { body.tool_choice = "none" }
     if !tools.is_empty() { body.parallel_tool_calls = .Some(false) }
-    let req = Request { url, headers, body: "", timeout_s: 600 }
     let pending: Set<str> = Set.new()
     let previous: Set<str> = Set.new()
     let latest: u64 = 0
@@ -260,9 +290,9 @@ priv fn reserve_inputs(mut body: Body, mut req: Request, input: [Item], start: u
     curl_config(req).len()
 }
 
-priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None) -> Completion
+priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false) -> Completion
     needs { Transport, std.sys.Clock } fails { Error } {
-    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort)?
+    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort, disable_tools)?
     let raw = Transport.post(req)?
     let result = try {
         match model.provider {
@@ -276,6 +306,7 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
         std.json.Bad { .. } => fail .InvalidResponse
         _ => ?
     }
+    if disable_tools && !result.calls.is_empty() { fail .InvalidResponse }
     for call in result.calls {
         if previous.contains(call.call_id) { fail .InvalidResponse }
     }
@@ -284,9 +315,9 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
 }
 
 /// Set fit_history for agent sessions with an initial developer prompt.
-pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None) -> Completion
+pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort)? }
+    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort, disable_tools)? }
 }
 
 priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion

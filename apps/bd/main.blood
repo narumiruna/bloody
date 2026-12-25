@@ -29,12 +29,16 @@ priv fn start_turn(mut app: App) needs { std.sys.Clock } {
 
 priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    let foreground = !app.working.is_empty()
     let keys = loop {
         let events = terminal.read(busy)?
         let (cols, rows) = terminal.size()
         if cols != app.cols || rows != app.rows {
+            if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
-        } else if busy && events.is_empty() && rows >= 3 && cols > 1 && app.turn_start.is_some() {
+        } else if busy && !events.is_empty() {
+            let _ = tick(mut app)
+        } else if busy && rows >= 3 && cols > 1 && app.turn_start.is_some() {
             let before = header(app, cols - 1)
             if tick(mut app) {
                 let after = header(app, cols - 1)
@@ -49,12 +53,12 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
         let hidden = app.screen is .ApiKey || app.screen is .Callback
         on_key(mut app, key)
         save_session(mut app)
-        if app.quit || app.job.is_some() || (busy && app.working.is_empty()) || (hidden && app.screen is .Chat) { return }
+        if app.quit || app.job.is_some() || (foreground && app.working.is_empty()) || (hidden && app.screen is .Chat) { return }
     }
     if busy { render(mut app, terminal)? }
 }
 
-priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, job: Job)
+priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, job: Job, results: std.sync.Channel<Summary>)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     check_config(app)?
@@ -76,8 +80,13 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
         let worker = fork { let _ = replies.try_send(work(job, project, dir)) }
         defer worker.cancel()
         while !app.quit && !app.working.is_empty() {
+            if poll_summary(mut app, results) {
+                save_session(mut app)
+                render(mut app, terminal)?
+            }
             if replies.try_recv() is .Ok(reply) {
                 check_config(app)?
+                if reply is .Model(response) { trace.usage = response.usage }
                 let outcome = receive(mut app, move reply)
                 log_event(mut app, .Finish { trace, outcome })
                 return
@@ -90,6 +99,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     if !app.quit && job is .Model { .. } {
         let saved = saved_identity(app.dir, app.settings.provider) ?? .None
         if saved != app.binding {
+            invalidate_compaction(mut app)
             app.binding = .None
             line(mut app, "  ! ", "Use /login to sign in again.")
         }
@@ -108,13 +118,61 @@ priv fn run(mut app: App, prompt: str) needs {
     log_event(mut app, .Startup)
     if !prompt.is_empty() { submit(mut app, prompt, false) }
     while !app.quit {
-        schedule(mut app)
-        save_session(mut app)
-        if app.job.take() is .Some(job) {
-            run_job(mut app, mut terminal, project, job)?
-        } else {
-            render(mut app, terminal)?
-            input(mut app, mut terminal, false)?
+        // End this scope on session, account or model changes. Cancellation
+        // covers both the blocked channel receive and any in-flight HTTP job.
+        let epoch = app.compact.epoch
+        let jobs = std.sync.Channel.new<Snapshot>(1)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<Summary>(1)
+        defer std.sync.Channel.release(move results)
+        let dir = app.dir.clone()
+        scope {
+            let background = fork {
+                loop {
+                    let snapshot = jobs.recv() ?? break
+                    let _ = results.try_send(summarize(dir, snapshot))
+                }
+            }
+            defer background.cancel()
+            while !app.quit && app.compact.epoch == epoch {
+                let _ = poll_summary(mut app, results)
+                schedule(mut app)
+                if app.compact.waiting && app.compact.wait_trace.is_none() {
+                    let trace = start_trace(mut app, .Wait)
+                    app.compact.wait_trace = .Some(trace)
+                } else if !app.compact.waiting && app.compact.wait_trace.take() is .Some(trace) {
+                    let outcome: Outcome = if app.job.is_some() { .Ok } else { .Cancelled }
+                    log_event(mut app, .Finish { trace, outcome })
+                }
+                save_session(mut app)
+                if app.compact.queued.take() is .Some(snapshot) {
+                    check_config(app)?
+                    let trace = start_trace(mut app, .Compact)
+                    app.compact.trace = .Some(trace)
+                    let ticket = snapshot.ticket
+                    if jobs.try_send(move snapshot) is .Err(_) {
+                        finish_compaction(mut app, Summary { ticket, response: .None })
+                        app.compact.trace = .None
+                        log_event(mut app, .Finish { trace, outcome: .Cancelled })
+                        continue
+                    }
+                }
+                if app.job.take() is .Some(job) {
+                    run_job(mut app, mut terminal, project, job, results)?
+                } else {
+                    render(mut app, terminal)?
+                    if app.compact.active.is_none() {
+                        input(mut app, mut terminal, false)?
+                    } else {
+                        // Don't repaint an idle terminal on every background poll.
+                        while app.compact.active.is_some() && !app.quit && app.job.is_none() &&
+                              (!app.session.busy() || app.compact.waiting) {
+                            input(mut app, mut terminal, true)?
+                            if poll_summary(mut app, results) { break }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -178,7 +236,7 @@ Example:
                 1
             }
             StorageError.InvalidSettings => {
-                std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. Optional thinking levels: low, medium, high, xhigh.")
+                std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: low, medium, high, xhigh.")
                 1
             }
             StorageError.UnsafePermissions => {

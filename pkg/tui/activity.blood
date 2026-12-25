@@ -36,7 +36,12 @@ priv fn compact(row: ToolRow, cols: u64) -> str {
     if !row.target.is_empty() && used + 1 < cols {
         let target = single_line(row.target)
         line.push(" ")
-        line.push(middle(target, cols - used - 1))
+        let room = cols - used - 1
+        if row.action == "Search" && (try target.find(" in ")) is .Ok(split) && room >= 10 {
+            let term = label(target[0..split], room - 6)
+            let path = middle(target[split + 4..target.len()], room - std.text.str_width(term) - 4)
+            line.push("$term in $path")
+        } else { line.push(middle(target, room)) }
     }
     if !row.note.is_empty() { line.push(": ${single_line(row.note)}") }
     label(line, cols)
@@ -74,4 +79,3 @@ priv fn grouped(g: Group, cols: u64) -> str {
     }
     label(line, cols)
 }
-

@@ -1,7 +1,7 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Approval, Debug, Resumes }
+priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes }
 
 priv struct App {
     dir: str
@@ -10,6 +10,7 @@ priv struct App {
     settings: Settings
     debug_warned: bool = false
     session: agent.Session = agent.Session.new(coding_agent.prompt())
+    compact: Compaction = Compaction {}
     journal: Journal = Journal {}
     screen: Screen = .Chat
     editor: tui.Editor = tui.Editor.new()
@@ -55,12 +56,17 @@ priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, 
 }
 
 priv fn stop(mut app: App, reason: str) {
+    app.compact.waiting = false
     app.turn_start = .None
     app.elapsed = 0
     app.active = .None
     app.transcript.follow()
+    app.transcript.dismiss_preview()
+    let before = app.session.history.len()
+    let dropped = app.session.stop()
+    show_undispatched(mut app, before)
     line(mut app, "  ! ", reason)
-    for msg in app.session.stop() { line(mut app, "  not sent  ", msg) }
+    for msg in dropped { line(mut app, "  not sent  ", msg) }
     app.job = .None
     app.screen = .Chat
     app.working = ""

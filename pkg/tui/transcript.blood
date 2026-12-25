@@ -15,19 +15,22 @@ pub struct Transcript {
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
     priv preview: Option<u64> = .None
+    priv message_end: u64 = 0
     priv starts: Vec<u64> = []
     priv latest: u64 = 0
     priv cols: u64 = 0
     priv height: u64 = 0
     priv full_width_rows: u64 = 0
     priv top: Option<u64> = .None
+    // Keep the original byte even if reflow maps it to a group head.
+    priv anchor: Option<u64> = .None
 }
 
 pub fn Transcript.new() -> Transcript { Transcript {} }
 pub fn Transcript.is_empty(t: Transcript) -> bool { t.text.is_empty() }
 pub fn Transcript.contains(t: Transcript, s: str) -> bool { t.text.contains(s) }
 pub fn Transcript.scrolled(t: Transcript) -> bool { t.top.is_some() }
-pub fn Transcript.follow(mut t: Transcript) { t.top = .None }
+pub fn Transcript.follow(mut t: Transcript) { t.top = .None; t.anchor = .None }
 
 priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let at = start
@@ -80,7 +83,8 @@ priv fn Transcript.tag(mut t: Transcript, tag: str) {
 }
 
 priv fn Transcript.gap(mut t: Transcript) {
-    if t.text.is_empty() || t.text.ends_with("\r\n\r\n") { return }
+    if t.text.is_empty() { return }
+    if t.text.ends_with("\r\n\r\n") && !t.tools.contains(t.latest) { return }
     let _ = t.gaps.insert(t.text.len())
     t.text.push("\r\n")
 }
@@ -107,6 +111,7 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
     t.spans.push(Span { start: base, end: t.text.len(), style: .Primary })
     t.finish_entry(start)
     t.latest = label
+    t.message_end = t.text.len()
 }
 
 pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
@@ -152,6 +157,7 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
     doc.lists.for_each { pos, width => t.lists.insert(base + pos, width) }
     t.finish_entry(start)
     t.latest = label_start
+    t.message_end = t.text.len()
 }
 
 pub fn Transcript.push_preview(mut t: Transcript, text: str) {
@@ -168,6 +174,7 @@ pub fn Transcript.dismiss_preview(mut t: Transcript) {
         let _ = t.tools.remove(t.latest)
     }
     t.spans.truncate(t.spans.len() - 1)
+    if t.latest >= 2 && t.gaps.remove(t.latest - 2) { t.latest -= 2 }
     t.text = t.text[0..t.latest].clone()
     while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= t.latest {
         t.starts.truncate(t.starts.len() - 1)
@@ -190,7 +197,9 @@ pub fn Transcript.scroll(mut t: Transcript, up: bool, step: u64) {
     let last = t.last_top()
     let current = std.num.min(t.top ?? last, last)
     let next = if up { current - std.num.min(current, step) } else { current + std.num.min(step, last - current) }
-    t.top = if next < last { .Some(next) } else { .None }
+    if next == last { t.follow(); return }
+    t.top = .Some(next)
+    t.anchor = .Some(t.starts[next])
 }
 
 priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
@@ -203,7 +212,7 @@ pub fn Transcript.toggle_tools(mut t: Transcript) {
 }
 
 priv fn Transcript.reindex(mut t: Transcript, cols: u64) {
-    let anchor = if t.top is .Some(i) { t.starts[i] } else { 0 }
+    let anchor = t.anchor ?? 0
     t.full_width_rows = 0
     t.cols = cols
     t.starts.clear()
@@ -223,6 +232,7 @@ pub fn Transcript.show_latest(mut t: Transcript, cols: u64) {
     let i = t.starts.len() - 1
     while i > 0 && t.starts[i] > t.latest { i -= 1 }
     t.top = .Some(i)
+    t.anchor = .Some(t.latest)
 }
 
 priv fn sgr(style: Style) -> str {
@@ -299,8 +309,9 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
     let last = t.last_top()
-    if t.top is .Some(i) && i >= last { t.follow() }
-    let first = t.top ?? last
+    // A resize or fold can temporarily put the anchor below the last
+    // possible viewport top. Clamp the view, not the user's follow mode.
+    let first = std.num.min(t.top ?? last, last)
     let end = std.num.min(first + height, t.starts.len())
     let thumb = if scrollbar { std.num.max(1, height * height / t.starts.len()) } else { 0 }
     let offset = if scrollbar { first * (height - thumb) / last } else { 0 }
@@ -363,6 +374,8 @@ priv fn Transcript.extend_group(mut t: Transcript, start: u64, row: ToolRow) -> 
 }
 
 pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: str, body: str) {
+    let block = t.text.len()
+    if block == t.message_end { t.gap() }
     let start = t.text.len()
     t.text.push("  ${marker(row.status)} ${plain(literal)}")
     let style: Style = if row.status == .Success || row.status == .Running { .Command } else { .Error }
@@ -375,7 +388,8 @@ pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: s
     let merged = t.extend_group(start, row)
     t.activities.insert(start, move row)
     let hidden = merged && !t.expanded
-    t.finish_entry(start, hidden)
+    t.finish_entry(block, hidden)
+    t.latest = start
 }
 
 pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal: str) {
@@ -385,5 +399,7 @@ pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal
     t.push_activity(move row, literal, "")
     t.preview = .Some(previous)
 }
+
+pub fn Transcript.end_group(mut t: Transcript) { t.group_head = t.text.len() }
 
 pub fn Transcript.details(t: Transcript) -> bool { t.expanded }

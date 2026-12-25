@@ -8,8 +8,8 @@ priv enum Job {
 
 priv enum Reply {
     Model(ai.Completion)
-    Tool { display: Activity, output: str }
-    Image { display: Activity, output: str, image: ai.Image }
+    Tool { output: str }
+    Image { output: str, image: ai.Image }
     Login(ai.Credential)
     Storage(StorageError)
     Error(ai.Error)
@@ -21,7 +21,7 @@ priv fn explain(e: ai.Error) -> str {
             "Authentication failed. Use /login to sign in again."
         .Http { status: 403 } | .Http { status: 404 } | .UnknownModel =>
             "Check account access or choose another model with /model."
-        .RequestTooLarge => "The current turn exceeds 8 MiB. Send a shorter message to continue."
+        .RequestTooLarge => "The full request exceeds 8 MiB. Use /new to start a fresh conversation."
         .InvalidCallback => "Invalid redirect URL. Start again with /login."
         _ => "OpenAI request failed: $e"
     }
@@ -30,10 +30,10 @@ priv fn explain(e: ai.Error) -> str {
 priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
         .Model { model, effort, input, binding, approval } => {
-            let credential = current_credential(dir, model.provider, binding) catch {
+            let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            match try ai.respond(model, credential, input, coding_agent.tools(approval), true, effort) {
+            match try ai.respond(model, credential, input, coding_agent.tools(approval), false, effort) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(e)
             }
@@ -41,8 +41,8 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
         .Tool { call, approval } => {
             let image: Option<ai.Image> = .None
             let output = approval.execute_with_image(call, project, dir, mut image)
-            if move image is .Some(data) { return .Image { display: activity(call, approval), output, image: move data } }
-            .Tool { display: activity(call, approval), output }
+            if move image is .Some(data) { return .Image { output, image: move data } }
+            .Tool { output }
         }
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
@@ -52,12 +52,12 @@ priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Pr
 }
 
 priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
-    app.active = .None
+    let active = app.active.take()
     app.transcript.dismiss_preview()
     app.working = ""
     match move reply {
         .Storage(e) => {
-            if e is .LoginRequired || e is .LoginChanged { app.binding = .None }
+            if e is .LoginRequired || e is .LoginChanged { app.binding = .None; invalidate_compaction(mut app) }
             let reason = match e {
                 .StorageBusy => BUSY_MESSAGE
                 .LoginRequired => "Use /login to sign in again."
@@ -73,19 +73,29 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
         }
         .Login(credential) => signed_in(mut app, credential)
         .Model(response) => {
-            if response.history_trimmed { line(mut app, "  ! ", "Some history was omitted to fit the 8 MiB request limit.") }
+            if app.compact.sent_generation == app.session.generation() {
+                app.compact.measured_at = app.session.history.len()
+                app.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
+            }
             if !response.text.is_empty() { app.transcript.push_markdown("  bd", response.text) }
             // A queued follow-up will start a fresh turn in run_job.
-            if response.calls.is_empty() { app.turn_start = .None; app.elapsed = 0 }
+            if response.calls.is_empty() {
+                app.transcript.end_group()
+                app.turn_start = .None
+                app.elapsed = 0
+            }
             app.session.reply(move response)
+            update_percent(mut app)
             .Ok
         }
-        .Image { display, output, image } => {
+        .Image { output, image } => {
+            let display = active ?? Activity { tool: "Read", literal: "Read" }
             completed(mut app.transcript, display, output)
             app.session.image_result(move output, move image)
             .Ok
         }
-        .Tool { display, output } => {
+        .Tool { output } => {
+            let display = active ?? Activity { tool: "Tool", literal: "Tool" }
             let outcome = completed(mut app.transcript, display, output)
             app.session.result(move output)
             outcome
@@ -95,9 +105,12 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
 
 priv fn schedule(mut app: App) {
     if app.job.is_some() || app.screen != .Chat || !app.session.busy() { return }
-    match app.session.next() {
+    let before = app.session.history.len()
+    if app.compact.waiting && app.compact.active.is_some() { return }
+    let step = if app.compact.waiting { agent.Step.Model } else { app.session.next() }
+    show_undispatched(mut app, before)
+    match move step {
         .Idle => { app.turn_start = .None; app.elapsed = 0 }
-        .Limit => stop(mut app, "Stopped at the 64-request limit.")
         .Model => {
             let provider = active_provider(app) ?? {
                 stop(mut app, "Use /login to sign in.")
@@ -107,9 +120,7 @@ priv fn schedule(mut app: App) {
                 stop(mut app, "Unknown model. Use /model to select another.")
                 return
             }
-            app.job = .Some(.Model {
-                model, effort: effective_thinking(app.settings), input: app.session.history.clone(), binding: app.binding, approval: app.settings.approval
-            })
+            plan_request(mut app, model)
         }
         .Tool(call) => {
             let approval = app.settings.approval

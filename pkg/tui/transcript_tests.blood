@@ -25,6 +25,8 @@ test "wrapping keeps a page anchor through resize and preserves copyable URLs an
     assert log.render(4, 2) == "90\r\n"
     assert log.render(5, 2) == "67890\r\n"
     assert log.render(40, 8) == "1234567890\r\n\r\nnext"
+    assert log.scrolled() && log.render(4, 2) == "90\r\n"
+    log.page(false)
     assert !log.scrolled()
     log.push("", "https://example.org/authorize?test=12345")
     assert log.render(10, 4) == "https://example.org/authorize?test=12345"
@@ -122,4 +124,56 @@ test "folded tools keep literal output and anchor a page inside the body on coll
     log.toggle_tools()
     assert log.render(10, 1) == "${MUTED}✓ Read$RESET"
     assert log.render_scrollable(24, 2) == folded
+}
+
+test "inspection ranges extend in place, never include previews, and split at every boundary" {
+    let log = Transcript.new()
+    log.push_prompt("review")
+    for i in 0..8 {
+        let action = if i < 4 { "Read" } else if i < 7 { "Search" } else { "List" }
+        log.preview_activity(ToolRow { label: "Bash", action: action.clone(), bash: true }, "preview")
+        assert log.render(60, 5).contains("… Bash")
+        log.dismiss_preview()
+        log.push_activity(ToolRow { action, label: "Bash", bash: true }, "Bash command $i", "result $i\x1b[2J")
+    }
+    let folded = log.render(60, 8)
+    assert folded.contains("8 Bash calls · 4 reads, 3 searches, 1 listing") && log.starts.len() == 3
+    log.toggle_tools()
+    let details = log.render(60, 20)
+    assert details.contains("command 7") && details.contains("result 0␛[2J") && !details.contains("preview")
+    log.toggle_tools()
+    assert log.render(60, 8) == folded
+    for status in [ToolStatus.Failed, .Warning, .Interrupted, .Skipped, .Running] {
+        log.push_activity(ToolRow { status, action: "Read", label: "boundary" }, "bad", "")
+        log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
+        log.push_activity(ToolRow { action: "List", bash: true, label: "Bash" }, "two", "")
+        let rows = log.render(60, 2)
+        assert rows.contains("boundary") && rows.contains("2 inspections")
+    }
+    for action in ["Write", "Edit", ""] {
+        log.push_activity(ToolRow { action: action.clone(), label: "boundary" }, "other", "")
+        log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
+        assert log.render(60, 2).contains("boundary") && log.render(60, 1).contains("✓ Read")
+    }
+    log.push("  ! ", "notice")
+    log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
+    assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓ Read")
+}
+
+test "middle clipping preserves graphemes and folding maps a large body to its group" {
+    let log = Transcript.new()
+    let path = "src/${std.text.repeat("界", 45)}/👩‍💻e\u{301}.blood"
+    log.push_activity(ToolRow { action: "Read", label: "Read", target: path.clone() }, path, "first")
+    let row = log.render(40, 1)
+    assert row.contains("…") && row.contains("👩‍💻e\u{301}.blood")
+    log.push_activity(ToolRow { action: "Read", label: "Read" }, "second", std.text.repeat("界", 32000))
+    log.push("", "after\nlast")
+    log.toggle_tools()
+    let _ = log.render(31, 2)
+    log.scroll(true, 10)
+    assert log.render(50, 2).contains("界")
+    log.toggle_tools()
+    assert log.render(50, 2).contains("2 inspections") && log.scrolled()
+    log.push_prompt("another")
+    assert log.render(40, 2).contains("2 inspections")
 }

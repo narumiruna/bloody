@@ -75,9 +75,19 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
         .Thinking => select_thinking(mut app, index)
         .Settings => {
             if index + 1 == app.menu.labels.len() { debug_menu(mut app) }
-            else if index + 2 == app.menu.labels.len() { approval_menu(mut app) }
+            else if index == (if app.binding.is_none() { 1 } else { 3 }) { approval_menu(mut app) }
+            else if index == 2 {
+                let labels: Vec<str> = ["Off"]
+                for n in 1..101 { labels.push("$n%") }
+                choose(mut app, .Threshold, "Auto compact", move labels, app.settings.compaction_threshold)
+            }
             else if app.binding.is_none() || index == 1 { login_menu(mut app) }
             else { model_menu(mut app) }
+        }
+        .Threshold => {
+            if (try save_preference(app.dir, .Threshold(index))) is .Err(e) {
+                line(mut app, "  ! ", "Cannot save auto compact threshold: $e.")
+            } else { app.settings.compaction_threshold = index }
         }
         .Approval => select_approval(mut app, if index == 0 { .Yolo } else { .Auto })
         .Debug => select_debug(mut app, index == 1)

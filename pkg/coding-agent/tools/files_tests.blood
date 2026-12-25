@@ -108,3 +108,52 @@ test "read identifies image signatures and rejects oversized images without trun
         }?
     }
 }
+
+test "read ranges preserve UTF-8, empty lines and original endings" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-lines") { root =>
+            let body = "one\r\n\r\n三\nlast"
+            std.sys.write_text("$root/f", body)?
+            assert run(root, "read", r#"{"path":"f","offset":null,"limit":null}"#) == body
+            assert run(root, "read", r#"{"path":"f","offset":2,"limit":2}"#) == "Lines 2–3 of 4\n\r\n三\n"
+            assert run(root, "read", r#"{"path":"f","limit":1}"#) == "Lines 1–1 of 4\none\r\n"
+            assert run(root, "read", r#"{"path":"f","offset":4}"#) == "Lines 4–4 of 4\nlast"
+            std.sys.write_text("$root/f", "x\n")?
+            assert run(root, "read", r#"{"path":"f","offset":1,"limit":20}"#) == "Lines 1–1 of 1\nx\n"
+            assert run(root, "read", r#"{"path":"f","offset":2}"#).starts_with("No lines")
+            std.sys.write_text("$root/f", "")?
+            assert run(root, "read", r#"{"path":"f","limit":2}"#).contains("0 lines total")
+            for bad in ["0", "-1", "1.5", "true", "\"2\"", "18446744073709551616"] {
+                assert run(root, "read", "{\"path\":\"f\",\"limit\":$bad}") == INVALID
+            }
+            assert run(root, "read", r#"{"path":"f","offset":null,"offset":1}"#) == INVALID
+            std.sys.write_text("$root/f", "GIF89a")?
+            assert run(root, "read", r#"{"path":"f","offset":1,"limit":2}"#) == "Read image file f [image/gif]"
+        }?
+    }
+}
+
+test "batch edits match the original in any order and never publish partial changes" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-batch") { root =>
+            let body = "abc 🌏 abc!"
+            std.sys.write_text("$root/f", body)?
+            for bad in [
+                r#"[]"#
+                r#"[{"old_text":"abc!","new_text":"ok"},{"old_text":"missing","new_text":""}]"#
+                r#"[{"old_text":"abc!","new_text":"ok"},{"old_text":"abc","new_text":""}]"#
+                r#"[{"old_text":"abc!","new_text":"ok"},{"old_text":"bc!","new_text":""}]"#
+                r#"[{"old_text":"abc!","new_text":"ok","extra":1}]"#
+                r#"[{"old_text":"abc!","new_text":"ok","new_text":""}]"#
+                r#"[{"old_text":"abc!"}]"#
+                r#"[{"old_text":"abc!","new_text":true}]"#
+            ] {
+                assert run(root, "edit", "{\"path\":\"f\",\"edits\":$bad}").starts_with("Error:")
+                assert std.sys.Fs.read_text("$root/f")? == body
+            }
+            let edits = r#"{"path":"f","edits":[{"old_text":"abc!","new_text":"🌏"},{"old_text":"🌏","new_text":""}]}"#
+            assert run(root, "edit", edits) == "Edited 2 matches."
+            assert std.sys.Fs.read_text("$root/f")? == "abc  🌏"
+        }?
+    }
+}

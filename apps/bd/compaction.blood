@@ -1,0 +1,158 @@
+namespace bd
+
+@derive(Copy, Eq)
+priv struct Ticket {
+    epoch: u64
+    generation: u64
+    id: u64
+    boundary: u64
+    binding: Option<[u8; 32]>
+}
+
+priv struct Snapshot {
+    ticket: Ticket
+    model: ai.Model
+    input: Vec<ai.Item>
+    effort: Option<ai.Effort>
+    approval: coding_agent.Approval
+}
+
+priv struct Summary {
+    ticket: Ticket
+    response: Option<ai.Completion>
+    failure: Outcome = .Provider(.InvalidResponse)
+}
+
+priv struct Compaction {
+    epoch: u64 = 0
+    serial: u64 = 0
+    active: Option<Ticket> = .None
+    queued: Option<Snapshot> = .None
+    waiting: bool = false
+    trace: Option<Trace> = .None
+    wait_trace: Option<Trace> = .None
+    failures: u64 = 0
+    retry_at: u64 = 0
+    now: u64 = 0
+    sent_generation: u64 = 0
+    measured_at: u64 = 0
+    measured: u64 = 0
+    percent: u64 = 0
+}
+
+priv fn invalidate_compaction(mut app: App) {
+    app.compact = Compaction { epoch: app.compact.epoch + 1 }
+}
+
+priv fn finish_compaction(mut app: App, move result: Summary) {
+    let t = result.ticket
+    if app.compact.active != .Some(t) { return }
+    app.compact.active = .None
+    if t.epoch != app.compact.epoch || t.binding != app.binding || t.generation != app.session.generation() { return }
+    if move result.response is .Some(reply) && app.session.commit(t.generation, t.boundary, move reply) {
+        app.compact.measured = 0
+        app.compact.failures = 0
+        app.compact.retry_at = 0
+        update_percent(mut app)
+    } else {
+        app.compact.failures += 1
+        app.compact.retry_at = app.compact.now + app.compact.failures * 30_000_000_000
+    }
+}
+
+priv fn input_tokens(app: App) -> u64 {
+    if app.compact.measured > 0 {
+        return app.compact.measured + agent.estimate(app.session.history[app.compact.measured_at..app.session.history.len()])
+    }
+    ai.tool_tokens(coding_agent.tools(app.settings.approval)) + app.session.estimate_context()
+}
+
+priv fn update_percent(mut app: App) {
+    let provider = active_provider(app) ?? return
+    let model = provider.model(app.settings.model) ?? return
+    app.compact.percent = input_tokens(app) * 100 / model.context_window
+}
+
+priv fn plan_request(mut app: App, model: ai.Model) {
+    let input = app.session.context()
+    let tokens = input_tokens(app)
+    let window = model.context_window
+    let effort = effective_thinking(app.settings)
+    let threshold = app.settings.compaction_threshold
+    app.compact.percent = tokens * 100 / window
+    // Keep more headroom for a normal turn than for a bounded handoff.
+    let safe = tokens + std.num.min(model.max_tokens, 16384) <= window &&
+        ai.fits(model, input, coding_agent.tools(app.settings.approval), effort)
+    let enabled = threshold > 0 && app.compact.failures < 3 && app.compact.now >= app.compact.retry_at
+    if enabled && !app.compact.waiting && app.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
+        let prompt = ai.Item.Message(ai.Message { role: .Developer, content: coding_agent.handoff_prompt() })
+        if tokens + agent.estimate([prompt.clone()]) + 8192 <= window {
+            let frozen = input.clone()
+            frozen.push(move prompt)
+            if ai.fits(model, frozen, coding_agent.tools(app.settings.approval), effort, true) {
+                app.compact.serial += 1
+                let ticket = Ticket { epoch: app.compact.epoch, generation: app.session.generation(),
+                    id: app.compact.serial, boundary: app.session.history.len(), binding: app.binding }
+                app.compact.active = .Some(ticket)
+                app.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, approval: app.settings.approval })
+            }
+        }
+    }
+    if !safe {
+        if app.compact.active.is_some() { app.compact.waiting = true; return }
+        let reason = if threshold == 0 { "automatic compaction is disabled" }
+            else if !enabled { "compaction failed or is in backoff" }
+            else if app.compact.waiting { "the remaining context is still too large after compaction" }
+            else { "the complete snapshot exceeds the token or 8 MiB request limit" }
+        stop(mut app, "Cannot send request: $reason. Use /new to start a fresh conversation.")
+        return
+    }
+    app.compact.waiting = false
+    app.compact.sent_generation = app.session.generation()
+    app.job = .Some(.Model { model: model.clone(), effort, input: move input, binding: app.binding, approval: app.settings.approval })
+}
+
+// Background work only borrows an existing login. Only foreground workers
+// may rotate single-use refresh tokens under the exclusive directory lock.
+priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let auth = read_auth(directory_path(lock))?
+    let saved = auth.remove(provider.id()) ?? fail .LoginRequired
+    if binding != .Some(identity(saved)) { fail .LoginChanged }
+    if saved.expired() { fail .LoginRequired }
+    saved
+}
+
+priv fn summarize(dir: str, snapshot: Snapshot) -> Summary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ticket = snapshot.ticket
+    let credential = borrowed_login(dir, snapshot.model.provider, ticket.binding) ?? return Summary { ticket, response: .None, failure: .StorageError }
+    let tools = coding_agent.tools(snapshot.approval)
+    let response = ai.respond(snapshot.model, credential, snapshot.input, tools, false, snapshot.effort, true) catch {
+        e => return Summary { ticket, response: .None, failure: .Provider(e) }
+    }
+    Summary { ticket, response: .Some(move response) }
+}
+
+priv fn poll_summary(mut app: App, results: std.sync.Channel<Summary>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    app.compact.now = std.sys.Clock.now()
+    let .Ok(result) = results.try_recv() else { return false }
+    if app.compact.active != .Some(result.ticket) { return false }
+    if (try check_config(app)).is_err() || (saved_identity(app.dir, app.settings.provider) ?? .None) != result.ticket.binding {
+        result.response = .None
+        result.failure = .StorageError
+    }
+    let failure = result.failure
+    let generation = app.session.generation()
+    let usage: Option<ai.Usage> = if result.response is .Some(reply) { reply.usage } else { .None }
+    finish_compaction(mut app, move result)
+    if app.compact.trace.take() is .Some(started) {
+        let trace = started
+        trace.usage = usage
+        let outcome: Outcome = if generation != app.session.generation() { .Ok } else { failure }
+        log_event(mut app, .Finish { trace, outcome })
+    }
+    true
+}

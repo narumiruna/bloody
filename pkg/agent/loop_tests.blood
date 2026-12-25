@@ -81,18 +81,22 @@ test "stop closes pending calls and never starts queued inputs after an error or
     assert s.stop() == ["change", "later"]
     assert s.history[3] is .Output { call_id, .. } && call_id == "cancelled"
     assert s.next() is .Idle && s.queued() == 0
-    assert s.submit("new task", false) == .Start
-    for _ in 0..64 {
+    assert s.submit("new task", false) == .Start && s.next() is .Model
+}
+
+test "long tasks continue past 64 model requests and accept corrections" {
+    let s = Session.new("instructions")
+    let _ = s.submit("start", false)
+    for _ in 0..65 {
         assert s.next() is .Model
         s.reply(calls([call("tool")]))
         assert s.next() is .Tool(_)
         s.result("output")
     }
     let before = s.history.len()
-    assert s.submit("undelivered correction", false) == .Steer
-    assert s.next() is .Limit
-    assert s.stop() == ["undelivered correction"]
-    assert s.history.len() == before + 1
-    assert s.history[before] is .Message(m) && m.role is .Developer
-    assert s.submit("unrelated task", false) == .Start && s.next() is .Model
+    assert s.submit("correction", false) == .Steer
+    assert s.next() is .Model
+    assert s.history[before] is .Message(m) && m.content == "correction"
+    s.reply(done())
+    assert s.next() is .Idle
 }

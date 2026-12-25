@@ -5,7 +5,7 @@ namespace bd
 priv enum ToolKind { Read, Write, Edit, Bash, Unknown }
 
 @derive(Copy)
-priv enum Operation { Login, Model, Tool(ToolKind) }
+priv enum Operation { Login, Model, Compact, Wait, Tool(ToolKind) }
 
 priv fn operation(job: Job) -> Operation {
     match job {
@@ -25,7 +25,7 @@ priv fn operation(job: Job) -> Operation {
 priv enum Outcome { Ok, Cancelled, Skipped, ToolError, StorageError, Provider(ai.Error) }
 
 @derive(Copy)
-priv struct Trace { operation: Operation, started: u64 }
+priv struct Trace { operation: Operation, started: u64, usage: Option<ai.Usage> = .None }
 
 @derive(Copy)
 priv enum DebugEvent { Startup, Enabled, Start(Operation), Finish { trace: Trace, outcome: Outcome } }
@@ -44,6 +44,8 @@ priv struct DebugLine {
     error: str = ""
     @std.Json(omit_empty)
     status: Option<u64> = .None
+    @std.Json(omit_empty)
+    usage: Option<ai.Usage> = .None
 }
 
 // Keep free-form text out of the log, including upstream errors and tool names.
@@ -58,6 +60,8 @@ priv fn debug_line(event: DebugEvent) -> DebugLine needs { std.sys.Clock } {
     entry.event = match op {
         .Login => "login"
         .Model => "model"
+        .Compact => "compact"
+        .Wait => "capacity"
         .Tool(tool) => { entry.tool = .Some(tool); "tool" }
     }
     let .Finish { trace, outcome } = event else {
@@ -65,6 +69,7 @@ priv fn debug_line(event: DebugEvent) -> DebugLine needs { std.sys.Clock } {
         return entry
     }
     entry.event.push(".finish")
+    entry.usage = trace.usage
     entry.duration_ms = .Some((std.sys.Clock.now() - trace.started) / 1_000_000)
     entry.result = "error"
     match outcome {

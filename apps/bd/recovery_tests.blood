@@ -26,7 +26,7 @@ test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
             assert app.job.take() is .Some(.Tool { .. })
             app.working = "Running read"
             if between {
-                receive(mut app, .Tool { display: Activity { tool: "Read", literal: "Read" }, output: "done" })
+                receive(mut app, .Tool { output: "done" })
                 on_key(mut app, .Eof)
             } else {
                 let keyboard = tui.Keyboard.new()

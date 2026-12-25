@@ -112,4 +112,4 @@ First-version choices:
 
 1. Allow regular project-file reads, writes and edits automatically. At startup, show the current Bash mode and warn that commands run without asking the user, without a sandbox, and with the user's permissions outside the project. [YOLO](../../README.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
 2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
-3. On cancellation, an unrecoverable model error, or the task limit, show undispatched inputs and clear the queues. Let the model handle individual tool failures.
+3. On cancellation or an unrecoverable model error, show undispatched inputs and clear the queues. Let the model handle individual tool failures.

@@ -109,7 +109,15 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
     let first = std.json.decode<SessionEntry>(lines[0]) ?? fail .StorageUnavailable
     if !(first is .Message { role: .Developer, .. }) { fail .StorageUnavailable }
     for i in 1..lines.len() {
-        let entry = std.json.decode<SessionEntry>(lines[i]) ?? fail .StorageUnavailable
+        let entry = std.json.decode<SessionEntry>(lines[i]) ?? {
+            // Unknown checkpoint formats are optional, unlike raw history.
+            let doc = std.json.Cursor.new(lines[i])
+            doc.skip_value() ?? fail .StorageUnavailable
+            if i <= 1 || !doc.at_end() { fail .StorageUnavailable }
+            let tag = std.json.Cursor.new(lines[i]).field("type") ?? fail .StorageUnavailable
+            if (tag.as_str() ?? fail .StorageUnavailable) == "checkpoint" { continue }
+            fail .StorageUnavailable
+        }
         if i == 1 && !(entry is .Message { role: .User, .. }) { fail .StorageUnavailable }
         restore_entry(mut session, mut pending, mut recovery, move entry)?
     }
@@ -127,6 +135,11 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
 
 priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
     match move entry {
+        .Checkpoint { version, generation, boundary, summary, usage } => {
+            if version == 1 {
+                let _ = session.restore_checkpoint(agent.Checkpoint { generation, boundary, summary, usage })
+            }
+        }
         .Queued { content, follow } => {
             let index = recovery.inputs.len()
             if follow { recovery.followups.push_back(index) }
@@ -193,7 +206,8 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
             }
             .Call(call) => {
                 // Approval may have changed since the journal was written.
-                let mode = if call.name == "bash" && (try ai.validate_call(coding_agent.tools(.Auto), call)) is .Ok(_) { coding_agent.Approval.Auto } else { coding_agent.Approval.Yolo }
+                let mode: coding_agent.Approval = if call.name == "bash" &&
+                    (try ai.validate_call(coding_agent.tools(.Auto), call)) is .Ok(_) { .Auto } else { .Yolo }
                 tools.push_back(activity(call, mode))
             }
             .Output { output, .. } | .ImageOutput { output, .. } => {
@@ -210,6 +224,8 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     reset_recall(mut app)
     app.sent = move sent
     app.transcript = move transcript
-    app.journal = Journal { name: chat.name.clone(), file: chat.stat.file_id(), saved, bytes: chat.stat.len }
+    invalidate_compaction(mut app)
+    app.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved, bytes: chat.stat.len }
     app.session = move session
+    update_percent(mut app)
 }

@@ -92,7 +92,7 @@ test "Working stays at the prompt across model and tool steps until idle" {
         app.working = "Running read"
         on_key(mut app, .Text("correction"))
         assert frame(mut app, 42, 6).contains("Working…")
-        receive(mut app, .Tool { display: Activity { tool: "read", literal: "read" }, output: "ok" })
+        receive(mut app, .Tool { output: "ok" })
         assert frame(mut app, 42, 6).contains("Working…")
         schedule(mut app)
         assert app.job.take() is .Some(.Model { .. })
@@ -190,19 +190,21 @@ test "Bash is scheduled without a prompt even before the first measured frame" {
     let widths: Vec<u64> = [0, 32, 80]
     for cols in widths {
         let view = frame(mut app, cols, 7)
-        assert view.contains("bash command=\"echo hello\"") && !view.contains("Deny")
+        assert view.contains("… Bash   echo hello") && !view.contains("Deny")
     }
 }
 
 test "a long Bash preview scrolls and reflows without gating or rescheduling the job" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
-        let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456789")
+        let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456END")
         let tail = frame(mut app, 32, 5)
-        assert tail.contains("789\"") && !tail.contains("Allow once")
+        assert tail.contains("… Bash   echo") && !tail.contains("END") && !tail.contains("Allow once")
+        on_key(mut app, .ToggleTools)
+        assert frame(mut app, 32, 5).contains("END")
         on_key(mut app, .PageUp)
-        assert frame(mut app, 32, 5).contains("bash command=\"echo")
+        assert frame(mut app, 32, 5).contains("… Bash   echo")
         on_key(mut app, .PageDown)
-        assert frame(mut app, 80, 12).contains("789\"")
+        assert frame(mut app, 80, 12).contains("END")
         assert app.screen is .Chat && app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == "test"
     }
 }
@@ -230,31 +232,34 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     let view = frame(mut app, 88, 48)
     assert view.contains("中文.md$RESET\r\n\x1b[38;2;142;148;165m  ✓ Bash")
     assert view.contains("git status$RESET\r\n\r\n\x1b[38;2;167;152;215m  bd$RESET\r\n1. \x1b[1m完成$RESET")
-    assert view.contains("\x1b[46;1H\x1b[38;2;54;57;70m─")
+    assert view.split("${DIVIDER}─").len() == 2 && view.contains("\x1b[2;1H${DIVIDER}─")
     assert view.contains("\x1b[47;1H\x1b[48;2;56;52;72m")
     app.editor.apply(.Text("/"))
     complete(mut app)
     let slash = frame(mut app, 40, 14)
-    assert slash.contains("\x1b[5;1H\x1b[38;2;54;57;70m─") && slash.contains("\x1b[6;1H")
+    assert slash.contains("\x1b[2;1H${DIVIDER}─") && slash.contains("\x1b[6;1H")
 }
 
-test "running preview is literal across pages and cancellation removes only that entry" {
+test "expanded preview is literal across pages and cancellation replaces it with an interruption" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let command = std.text.repeat(r#"echo \"**文字**\" `date` \u001b\n"#, 5)
         let app = shell_preview(command)
         let .Some(.Tool { call, .. }) = app.job.take() else { assert false; return }
-        let preview = coding_agent.preview(call)
+        let preview = activity(call, .Yolo).literal
+        assert app.transcript.render(32, 1).contains("… Bash")
+        on_key(mut app, .ToggleTools)
         app.transcript.show_latest(32)
         let pages = ""
         while true {
             let row = app.transcript.render(32, 1)
-            pages.push(row.replace("\x1b[38;2;167;152;215m  tool  $RESET", ""))
+            pages.push(row.replace("\x1b[38;2;207;213;231m", "").replace(RESET, ""))
             if !app.transcript.scrolled() { break }
             on_key(mut app, .PageDown)
         }
-        assert pages == preview
+        assert pages == "  … ${preview.replace("\r\n", "")}"
         on_key(mut app, .Interrupt)
-        assert !app.transcript.contains(preview) && app.transcript.contains("task")
+        assert app.transcript.contains("! Interrupted Bash") && app.transcript.contains("task")
+        assert !app.transcript.contains("… Bash")
         assert app.transcript.contains("Stopped") && !app.transcript.contains("✓")
     }
 }
@@ -271,18 +276,22 @@ test "transcript scrollbar tracks wrapped history and disappears when it fits" {
     assert first.contains("${std.text.repeat("界", 9)}\x1b[20G\x1b[38;2;167;152;215m┃")
     assert !first.contains("end\x1b[20G")
     let large = frame(mut app, 20, 7)
-    assert !large.contains("┃") && !large.contains("│") && !app.transcript.scrolled()
+    assert !large.contains("┃") && !large.contains("│") && app.transcript.scrolled()
+    assert frame(mut app, 20, 6) == first
+    app.transcript.page(false)
+    assert !app.transcript.scrolled()
 }
 
 test "Ctrl+O toggles tool results without editing the draft or model history" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = shell_preview("echo hello")
         let _ = app.job.take()
-        receive(mut app, .Tool { display: Activity { tool: "Bash", literal: "Bash   echo hello" }, output: "first\nsecond" })
+        receive(mut app, .Tool { output: "first\nsecond" })
         app.editor.apply(.Text("draft"))
         let folded = frame(mut app, 100, 24)
-        assert folded.contains("✓ Bash") && !folded.contains("second")
+        assert folded.contains("Ctrl+O details") && folded.contains("✓ Bash") && !folded.contains("second")
         on_key(mut app, .ToggleTools)
+        assert frame(mut app, 100, 24).contains("Ctrl+O collapse")
         assert frame(mut app, 100, 24).contains("first\r\nsecond")
         on_key(mut app, .ToggleTools)
         assert frame(mut app, 100, 24) == folded
@@ -374,5 +383,41 @@ test "/thinking saves the selected level and shows the effective effort while wo
         assert frame(mut app, 80, 24).contains("Thinking: low")
         schedule(mut app)
         assert app.job.take() is .Some(.Model { effort: .Some(.Low), .. })
+    }
+}
+
+test "turn clock survives job transitions, respects motion preference and leaves history alone" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let app = sample_app()
+        submit(mut app, "第一行 👩‍💻\nreview", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Thinking"
+        let first = frame(mut app, 60, 16)
+        assert first.contains("Thinking · 0s") && first.contains("\x1b[1;38;2;242;233;255m› $RESET")
+        assert first.contains("  review") && first.contains("Ctrl+O details")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000 })
+        assert !tick(mut app)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        assert tick(mut app) && header(app, 60).contains("Thinking · 1s")
+        let call = ai.Call { name: "read", call_id: "a", arguments: r#"{"path":"apps/bd/main.blood"}"# }
+        receive(mut app, .Model(ai.Completion { text: std.text.repeat("work\n", 20), usage: .None, calls: [call] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Running Read"
+        app.motion = false
+        assert frame(mut app, 40, 10).contains("… Reading apps/bd/main.blood")
+        on_key(mut app, .Text("draft"))
+        on_key(mut app, .PageUp)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 11_000_000_000 })
+        assert tick(mut app) && header(app, 80).contains("↑ History · PgDn  Running Read · 12s")
+        assert app.editor.text == "draft" && app.transcript.scrolled()
+        on_key(mut app, .Interrupt)
+        assert !tick(mut app) && header(app, 80).contains("Ready") && !header(app, 80).contains("12s")
+        submit(mut app, "next", false)
+        assert header(app, 80).contains("Busy · 0s")
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert !tick(mut app) && !header(app, 80).contains("0s")
     }
 }

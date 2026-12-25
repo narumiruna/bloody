@@ -1,6 +1,6 @@
 # bd 非同步對話壓縮（Async compaction）
 
-狀態：提案，尚未修改 runtime。搭配[互動模擬器](./async-compaction.html)在瀏覽器離線試跑。
+狀態：runtime 已實作，實際模型的接續品質與快取成本仍待驗證。搭配[互動模擬器](./async-compaction.html)在瀏覽器離線試跑。
 
 ## 使用者看到的行為
 
@@ -85,12 +85,12 @@ commit(valid reply) = cp ← (b, summary); generation += 1
 
 ## 實作順序
 
-1. [ ] **純資料層**：在 `pkg/agent` 實作 `context()`、快照與 checkpoint 提交。`apps/bd/worker.blood` 改用有效輸入，`sessions.blood` 仍依完整 history 追加。先測空增量、多輪摘要及多個工具的配對。
-2. [ ] **設定與容量**：在 `apps/bd/settings.blood`、設定 UI、`view.blood` 接入百分比。在同一 generation 下以最近前景 `usage.input_tokens` 加上該請求以後保留的回覆與新增項目估算，不累加歷次 usage。缺少 usage、恢復會話或剛提交時重新估算有效輸入（含工具、圖片）。同時檢查輸出預留與序列化 byte 上限。
-3. [ ] **背景通道**：在 `apps/bd/main.blood` 的 `run()` scope 建立獨立、有界的工作與結果 channel，跨越多次 `run_job()`。前景等待期間及每次排程前輪詢；閒置但有背景工作時支援喚醒。退出時取消並釋放。不要占用 `app.job`、執行工具、呼叫前景 `stop()` 或改變使用者的佇列。憑證刷新需協調既有非阻塞鎖，前景優先。
-4. [ ] **摘要請求**：在 `pkg/coding-agent` 定義交接提示。盡量沿用原模型、指令和相容的工具定義，將摘要要求附在最後；優先禁止工具選擇，必要時移除工具。拒絕含 calls、空白、超長或未節省容量的結果。失敗保留舊 context，有限退避，不逐次重試。
-5. [ ] **容量不足**：即使未達使用者門檻，下一個請求若已不安全也不直接送出。有進行中的摘要則等候並重算；否則在允許且快照大小可行時啟動。關閉壓縮、快照本身超限、重試耗盡或增量仍過大時，明示原因並安全停止，不默默丟訊息或無限等待。
-6. [ ] **恢復**：`apps/bd/sessions.blood` 與 `resumes.blood` 增加帶版本的 checkpoint 紀錄，先保存涵蓋的原文，再保存摘要；獨立追蹤已保存的 generation，不改變 `Journal.saved` 的原文計數。恢復時選最後一份合法 checkpoint，檢查邊界與工具配對；無有效摘要時從原文重建。保留原有損壞歷史檢查。
+1. [x] **純資料層**：在 `pkg/agent` 實作 `context()`、快照與 checkpoint 提交。`apps/bd/worker.blood` 改用有效輸入，`sessions.blood` 仍依完整 history 追加。先測空增量、多輪摘要及多個工具的配對。
+2. [x] **設定與容量**：在 `apps/bd/settings.blood`、設定 UI、`view.blood` 接入百分比。在同一 generation 下以最近前景 `usage.input_tokens` 加上該請求以後保留的回覆與新增項目估算，不累加歷次 usage。缺少 usage、恢復會話或剛提交時重新估算有效輸入（含工具、圖片）。同時檢查輸出預留與序列化 byte 上限。
+3. [x] **背景通道**：在 `apps/bd/main.blood` 的 `run()` scope 建立獨立、有界的工作與結果 channel，跨越多次 `run_job()`。前景等待期間及每次排程前輪詢；閒置但有背景工作時支援喚醒。退出時取消並釋放。不要占用 `app.job`、執行工具、呼叫前景 `stop()` 或改變使用者的佇列。憑證刷新需協調既有非阻塞鎖，前景優先。
+4. [x] **摘要請求**：在 `pkg/coding-agent` 定義交接提示。盡量沿用原模型、指令和相容的工具定義，將摘要要求附在最後；優先禁止工具選擇，必要時移除工具。拒絕含 calls、空白、超長或未節省容量的結果。失敗保留舊 context，有限退避，不逐次重試。
+5. [x] **容量不足**：即使未達使用者門檻，下一個請求若已不安全也不直接送出。有進行中的摘要則等候並重算；否則在允許且快照大小可行時啟動。關閉壓縮、快照本身超限、重試耗盡或增量仍過大時，明示原因並安全停止，不默默丟訊息或無限等待。
+6. [x] **恢復**：`apps/bd/sessions.blood` 與 `resumes.blood` 增加帶版本的 checkpoint 紀錄，先保存涵蓋的原文，再保存摘要；獨立追蹤已保存的 generation，不改變 `Journal.saved` 的原文計數。恢復時選最後一份合法 checkpoint，檢查邊界與工具配對；無有效摘要時從原文重建。保留原有損壞歷史檢查。
 
 ## Cache 與驗收
 

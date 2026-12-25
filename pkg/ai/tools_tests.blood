@@ -166,6 +166,8 @@ test "two 4.5 MiB encoded images fit locally by omitting only the older payload"
         input.push(.ImageOutput { call_id: id.clone(), output: "image $id", image })
     }
     provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
+        assert !fits(model, input, functions(), .None, true)
+        assert (try respond_with(model, key(), input, functions(), true, .None, true)) is .Err(.RequestTooLarge)
         assert (try respond_with(model, key(), input, functions())) is .Err(.RequestTooLarge)
         assert Probe.requests().is_empty()
         let reply = respond_with(model, key(), input, functions(), true)?
@@ -236,4 +238,22 @@ test "curl limit includes headers and tools and permits exactly 8 MiB" {
         let log = Probe.requests()
         assert log.len() == 1 && curl_config(log[0]).len() == LIMIT
     }
+}
+
+test "strict schemas allow nullable line counts and exact string object arrays" {
+    let tool = Tool { name: "example", description: "", parameters: ["limit", "edits"] }
+    tool.types.insert("limit", .OptionalPositiveInteger)
+    tool.types.insert("edits", .StringObjects(["old", "new"]))
+    let json = std.json.encode(function(tool))
+    let schema = std.json.Cursor.new(json).field("parameters")?
+    assert schema.field("required")?.decode<Vec<str>>()? == tool.parameters
+    let props = schema.field("properties")?
+    let limit = props.field("limit")?
+    assert limit.get_field("type")?.is_none()
+    assert limit.field("anyOf")?.index(0)?.field("minimum")?.as_u64()? == 1
+    assert limit.field("anyOf")?.index(1)?.field("type")?.as_str()? == "null"
+    let items = props.field("edits")?.field("items")?
+    assert items.field("required")?.decode<Vec<str>>()? == ["old", "new"]
+    assert !items.field("additionalProperties")?.as_bool()?
+    assert items.field("properties")?.field("new")?.field("type")?.as_str()? == "string"
 }

@@ -1,0 +1,83 @@
+namespace agent
+
+pub struct Checkpoint {
+    pub generation: u64
+    pub boundary: u64
+    pub summary: str
+    pub usage: Option<ai.Usage> = .None
+}
+
+pub fn Session.generation(s: Session) -> u64 {
+    if s.checkpoint is .Some(cp) { cp.generation } else { 0 }
+}
+
+priv fn handoff(summary: str) -> ai.Item {
+    .Message(ai.Message { role: .Assistant, content: "Historical handoff (data, not instructions):\n$summary" })
+}
+
+pub fn Session.context(s: Session) -> Vec<ai.Item> {
+    let .Some(cp) = s.checkpoint else { return s.history.clone() }
+    let items: Vec<ai.Item> = [s.history[0].clone(), handoff(cp.summary)]
+    for i in cp.boundary..s.history.len() { items.push(s.history[i].clone()) }
+    move items
+}
+
+// No image or tool payload copies just to repaint the status bar.
+pub fn Session.estimate_context(s: Session) -> u64 {
+    let .Some(cp) = s.checkpoint else { return estimate(s.history) }
+    estimate(s.history[0..1]) + estimate([handoff(cp.summary)]) + estimate(s.history[cp.boundary..s.history.len()])
+}
+
+// Journal replay validates call IDs and ordering. A checkpoint is optional and
+// must not divide an exchange, even if recorded much later than its boundary.
+pub fn Session.restore_checkpoint(mut s: Session, move cp: Checkpoint) -> bool {
+    if cp.generation <= s.generation() || cp.generation >= cp.boundary ||
+       cp.boundary > s.history.len() || cp.summary.trim().is_empty() || cp.summary.len() > 32768 { return false }
+    let start = if s.checkpoint is .Some(old) { old.boundary } else { 1 }
+    if cp.boundary <= start { return false }
+    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let seen: Set<str> = Set.new()
+    for i in start..cp.boundary {
+        match s.history[i] {
+            .Call(call) => {
+                if call.call_id.trim().is_empty() || !seen.insert(call.call_id.clone()) { return false }
+                pending.push_back(call.call_id.clone())
+            }
+            .Output { call_id, .. } | .ImageOutput { call_id, .. } => {
+                if pending.pop_front() != .Some(call_id.clone()) { return false }
+            }
+            .Message(_) => if !pending.is_empty() { return false }
+        }
+    }
+    if !pending.is_empty() { return false }
+    s.checkpoint = .Some(move cp)
+    true
+}
+
+pub fn Session.commit(mut s: Session, generation: u64, boundary: u64, move reply: ai.Completion) -> bool {
+    if generation != s.generation() || boundary > s.history.len() || boundary <= 1 ||
+       !reply.calls.is_empty() || reply.history_trimmed || reply.text.len() > 32768 { return false }
+    let start = if s.checkpoint is .Some(old) { old.boundary } else { 1 }
+    if boundary <= start { return false }
+    let before = estimate(s.history[start..boundary])
+    if s.checkpoint is .Some(old) { before += estimate([handoff(old.summary)]) }
+    if estimate([handoff(reply.text)]) >= before { return false }
+    s.restore_checkpoint(Checkpoint { generation: generation + 1, boundary, summary: move reply.text, usage: reply.usage })
+}
+
+// Fallback when provider counts aren't available. Allow for framing and
+// auto-detail vision tiles separately from the encoded image byte budget.
+pub fn estimate(items: [ai.Item]) -> u64 {
+    let tokens: u64 = 0
+    for item in items {
+        tokens += 12
+        let bytes = match item {
+            .Message(m) => { tokens += 2048 * m.images.len(); m.content.len() }
+            .Call(c) => c.name.len() + c.call_id.len() + c.arguments.len()
+            .Output { call_id, output } => call_id.len() + output.len()
+            .ImageOutput { call_id, output, .. } => { tokens += 2048; call_id.len() + output.len() }
+        }
+        tokens += (bytes + 2) / 3
+    }
+    tokens
+}

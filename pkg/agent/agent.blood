@@ -3,13 +3,13 @@ namespace agent
 /// Only the owner of the conversation advances the loop. Workers receive a
 /// snapshot of the history or a single call, never the mutable session.
 pub struct Session {
+    pub checkpoint: Option<Checkpoint> = .None
     pub history: Vec<ai.Item> = []
     priv pending: std.VecDeque<ai.Call> = std.VecDeque.new()
     priv steering: Vec<ai.Message> = []
     priv followups: std.VecDeque<ai.Message> = std.VecDeque.new()
     priv running: bool = false
     priv needs_reply: bool = false
-    priv steps: u64 = 0
 }
 
 pub fn Session.new(instructions: str) -> Session {

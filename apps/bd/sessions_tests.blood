@@ -118,7 +118,7 @@ test "/resumes keeps the current conversation if a journal changed or is incompl
     }
 }
 
-test "resumed oversized image history reaches transport without replaying tools or rewriting the journal" {
+test "resumed oversized image history stops before transport without replaying tools or rewriting the journal" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -126,8 +126,6 @@ test "resumed oversized image history reaches transport without replaying tools 
         app.dir = open_dir(home.path())?
         app.config_path = app.dir.clone()
         save_login(app.dir, app.settings, fake_key())?
-        let project = std.sys.Fs.open(home.path(), .Read)?
-        defer std.sys.Fs.close_quiet(move project)
         submit(mut app, "inspect", false)
         for id in ["a", "b"] {
             let call = ai.Call { name: "read", call_id: id.clone(), arguments: "{}" }
@@ -146,17 +144,43 @@ test "resumed oversized image history reaches transport without replaying tools 
         assert resumed.journal.name == name && resumed.session.next() is .Idle
         submit(mut resumed, "continue", false)
         schedule(mut resumed)
-        let .Some(job) = resumed.job.take() else { assert false; return }
-        assert job is .Model { .. }
-        // Process.Test rejects spawn: construction must have passed the real Curl size guard.
-        assert work(job, project, resumed.dir) is .Error(.TransportFailed)
-        receive(mut resumed, .Model(ai.Completion { text: "done", usage: .None, history_trimmed: true }))
-        schedule(mut resumed)
-        assert resumed.job.is_none() && !resumed.session.busy() && resumed.transcript.contains("omitted")
+        assert resumed.job.is_none() && resumed.compact.active.is_none() && !resumed.session.busy()
+        assert resumed.transcript.contains("8 MiB") && !resumed.transcript.contains("omitted")
         save_session(mut resumed)
         assert resumed.journal.saved == 9 && resumed.journal.bytes > bytes && resumed.journal.bytes < bytes + 1024
         for i in [3u64, 5] {
             assert resumed.session.history[i] is .ImageOutput { image, .. } && image.data.len() == 3456 * 1024
         }
+    }
+}
+
+test "resumed inspection ranges use the recorded schema and preserve failures and literal commands" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "review", false)
+        let calls: Vec<ai.Call> = [
+            ai.Call { name: "bash", call_id: "one", arguments: r#"{"command":"cat report"}"# }
+            ai.Call { name: "bash", call_id: "two", arguments: r#"{"command":"ls -a","reason":"List files","risk":"low","approved":true}"# }
+            ai.Call { name: "read", call_id: "three", arguments: r#"{"path":"missing"}"# }
+        ]
+        app.session.reply(ai.Completion { text: "", calls, usage: .None })
+        app.session.result("Exit status: 0\nreport body")
+        app.session.result("Exit status: 0\nlist body")
+        app.session.result("Error: not found")
+        app.session.reply(ai.Completion { text: "done", usage: .None })
+        assert app.session.next() is .Idle
+        save_session(mut app)
+        submit(mut app, "/new", false)
+        submit(mut app, "/resumes", false)
+        on_key(mut app, .Enter)
+        let folded = frame(mut app, 80, 24)
+        assert folded.contains("2 Bash calls · 1 read, 1 listing") && folded.contains("! Read missing: Error: not found")
+        on_key(mut app, .ToggleTools)
+        let details = frame(mut app, 80, 24)
+        assert details.contains("cat report") && details.contains("ls -a") && details.contains("report body")
     }
 }

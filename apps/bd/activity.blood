@@ -57,7 +57,7 @@ priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
         _ => "Unknown tool"
     }
     let a = Activity { tool: tool.clone(), literal: tool.clone() }
-    let args = ai.validate_call(coding_agent.tools(approval), call) ?? return a
+    let args = coding_agent.arguments(call, approval) ?? return a
     let value = args.get_view(if tool == "Bash" { "command" } else { "path" }) ?? return a
     if tool == "Bash" {
         if value.trim().is_empty() || value.contains("\u{0}") { return a }
@@ -73,7 +73,17 @@ priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
         a.target = tui.single_line(value)
     }
     let gap = if tool == "Write" { "  " } else { "   " }
-    a.literal = "$tool$gap${tui.plain(value)}"
+    let suffix = ""
+    if tool == "Read" && (args.contains("offset") || args.contains("limit")) {
+        let first = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return a
+        suffix = ":$first-"
+        if args.get_view("limit") is .Some(raw) {
+            let count = std.num.parse_u64(raw) ?? return a
+            if (try std.u64.checked_add(first, count - 1)) is .Ok(last) { suffix.push("$last") }
+        }
+        a.target.push(suffix)
+    }
+    a.literal = "$tool$gap${tui.plain(value)}$suffix"
     a
 }
 
@@ -103,8 +113,8 @@ priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
 priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> Outcome {
     let row = activity_row(a, false)
     let result: Outcome = .Ok
-    if output == agent.INTERRUPTED { row.status = .Interrupted }
-    else if output.starts_with("Skipped by model: ") || output.starts_with("Skipped: ") {
+    if output == agent.INTERRUPTED { row.status = .Interrupted; result = .Cancelled }
+    else if (row.bash && output.starts_with("Skipped by model: ")) || output == "Skipped: the user changed the task." {
         row.status = .Skipped
         result = .Skipped
     } else if output.starts_with("Error:") {
@@ -113,9 +123,29 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> O
     } else if output.starts_with("Warning:") || output.contains("\n[output truncated: middle omitted]\n") {
         row.status = .Warning
     }
-    if row.status != .Success {
-        row.note = tui.single_line(output[0..output.find("\n") ?? output.len()])
+    if row.status != .Success && row.status != .Interrupted {
+        let first = output[0..output.find("\n") ?? output.len()]
+        row.note = tui.label(first, 256)
     }
     transcript.push_activity(move row, a.literal, output)
     result
+}
+
+// Steering and cancellation close pending calls in Session itself. Only walk
+// the tail of this batch, where the remaining calls precede any earlier results.
+priv fn show_undispatched(mut app: App, before: u64) {
+    let history = app.session.history
+    let end = before
+    while end < history.len() && history[end] is .Output { .. } { end += 1 }
+    if end == before { return }
+    let at = before
+    while at > 0 && !(history[at - 1] is .Call(_)) { at -= 1 }
+    if at < end - before { return }
+    at -= end - before
+    for i in before..end {
+        if history[at] is .Call(call) && history[i] is .Output { output, .. } {
+            completed(mut app.transcript, activity(call, app.settings.approval), output)
+        }
+        at += 1
+    }
 }

@@ -16,12 +16,14 @@ priv struct Journal {
     name: str = ""
     file: Option<std.sys.FileId> = .None
     saved: u64 = 0
+    generation: u64 = 0
     bytes: u64 = 0
     failed: bool = false
     unsaved: Vec<QueueEvent> = []
 }
 
 priv fn reset_session(mut app: App) {
+    invalidate_compaction(mut app)
     app.session = agent.Session.new(coding_agent.prompt())
     app.journal = Journal {}
 }
@@ -29,6 +31,7 @@ priv fn reset_session(mut app: App) {
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum SessionEntry {
+    Checkpoint { version: u64, generation: u64, boundary: u64, summary: str, usage: Option<ai.Usage> }
     Queued { content: str, follow: bool }
     Discard {}
     Message { role: ai.Role, content: str, images: Vec<str> }
@@ -100,12 +103,21 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Random } fails 
         std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
         app.journal.bytes += record.len()
     }
+    if app.session.checkpoint is .Some(cp) && cp.generation > app.journal.generation {
+        let entry = SessionEntry.Checkpoint {
+            version: 1, generation: cp.generation, boundary: cp.boundary, summary: cp.summary.clone(), usage: cp.usage
+        }
+        let record = "${std.json.encode(entry)}\n"
+        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+        app.journal.bytes += record.len()
+        app.journal.generation = cp.generation
+    }
 }
 
 priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Random } {
     // Don't create a file for the initial developer prompt alone.
     if app.journal.failed || app.session.history.len() <= 1 { return }
-    if app.journal.saved == app.session.history.len() && app.journal.unsaved.is_empty() { return }
+    if app.journal.saved == app.session.history.len() && app.journal.unsaved.is_empty() && app.journal.generation == app.session.generation() { return }
     if (try append_session(mut app)).is_err() {
         // A write may have left a partial line. Never append after a failure.
         app.journal.failed = true

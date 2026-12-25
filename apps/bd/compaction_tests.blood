@@ -1,0 +1,177 @@
+namespace bd
+
+priv fn at_capacity(tokens: u64) -> App {
+    let app = sample_app()
+    let _ = app.session.submit(std.text.repeat("goal ", 100), false)
+    app.compact.measured = tokens
+    app.compact.measured_at = 2
+    app
+}
+
+priv fn handoff_result(ticket: Ticket) -> Summary {
+    Summary { ticket, response: .Some(ai.Completion { text: "summary only", usage: .None }) }
+}
+
+test "threshold freezes once, isolates prompt, ignores stale usage and invalidates old tickets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let below = at_capacity(163199)
+        schedule(mut below)
+        assert below.compact.active.is_none() && below.job.is_some()
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        assert app.working.is_empty() && header(app, 80).contains("Context 60% · Compacting")
+        assert snapshot.input.len() == 3 && snapshot.input[2] is .Message(m) && m.role == .Developer && m.content == coding_agent.handoff_prompt()
+        assert app.job.take() is .Some(.Model { input, .. }) && input.len() == 2
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.session.generation() == 1 && app.session.context().len() == 2
+        let usage = ai.Usage { input_tokens: 200000, output_tokens: 50, total_tokens: .None }
+        receive(mut app, .Model(ai.Completion { text: "reply", usage: .Some(usage) }))
+        assert input_tokens(app) < 10000 && app.session.context().len() == 3
+        assert !app.transcript.contains("summary only")
+        schedule(mut app)
+        submit(mut app, "/new", false)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.session.generation() == 0 && app.session.history.len() == 1
+    }
+}
+
+test "capacity wait retains the model step, handles input, and stops safely when disabled" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = at_capacity(260000)
+        app.settings.compaction_threshold = 100
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        assert app.compact.waiting && app.job.is_none()
+        submit(mut app, "steer", false)
+        for _ in 0..70 { schedule(mut app) }
+        assert app.session.queued() == 1 && app.session.history.len() == 2
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { input, .. }) && input.len() == 2
+        assert !app.compact.waiting && app.session.queued() == 1
+        let interrupted = at_capacity(260000)
+        schedule(mut interrupted)
+        on_key(mut interrupted, .Interrupt)
+        assert !interrupted.compact.waiting && !interrupted.session.busy()
+        let off = at_capacity(260000)
+        off.settings.compaction_threshold = 0
+        schedule(mut off)
+        assert off.job.is_none() && off.compact.active.is_none() && off.transcript.contains("disabled")
+    }
+}
+
+test "summary failure backs off without changing foreground state" {
+    let app = at_capacity(163200)
+    schedule(mut app)
+    let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+    finish_compaction(mut app, Summary { ticket: snapshot.ticket, response: .None })
+    assert app.job.is_some() && app.session.busy() && app.session.generation() == 0
+    let model = ai.Provider.OpenAI.model(app.settings.model)?
+    app.compact.now = 29999999999
+    plan_request(mut app, model)
+    assert app.compact.active.is_none()
+    app.compact.now += 1
+    plan_request(mut app, model)
+    assert app.compact.active.is_some() && app.compact.serial == 2
+    finish_compaction(mut app, handoff_result(snapshot.ticket))
+    assert app.compact.active.is_some() && app.session.generation() == 0
+}
+
+test "a late handoff preserves an executing tool, queued steering and its output exactly once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        let _ = app.job.take()
+        let call = ai.Call { name: "read", call_id: "id", arguments: r#"{"path":"file"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        assert app.job.take() is .Some(.Tool { .. })
+        submit(mut app, "new constraint", false)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.session.queued() == 1 && app.active.is_some()
+        receive(mut app, .Tool { output: "result" })
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        assert input.len() == 5 && input[1] is .Message(m) && m.content.contains("summary only")
+        assert input[2] is .Call(c) && c.call_id == "id"
+        assert input[3] is .Output { call_id: "id", output: "result" }
+        assert input[4] is .Message(m) && m.content == "new constraint" && app.session.queued() == 0
+    }
+}
+
+test "lock contention, rate limits and timeouts exhaust background retries without stopping a safe turn" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        defer std.sys.Fs.close_quiet(move lock)
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        let busy = summarize(app.dir, snapshot)
+        assert busy.failure is .StorageError && busy.response.is_none()
+        finish_compaction(mut app, move busy)
+        let model = ai.Provider.OpenAI.model(app.settings.model)?
+        for error in [ai.Error.Http { status: 429 }, .Timeout] {
+            app.compact.now = app.compact.retry_at
+            plan_request(mut app, model)
+            let .Some(next) = app.compact.queued.take() else { assert false; return }
+            finish_compaction(mut app, Summary { ticket: next.ticket, response: .None, failure: .Provider(error) })
+        }
+        app.compact.now = app.compact.retry_at
+        plan_request(mut app, model)
+        assert app.compact.active.is_none() && app.job.is_some() && app.session.busy()
+        app.compact.measured = 260000
+        plan_request(mut app, model)
+        assert app.job.is_none() && !app.session.busy() && app.transcript.contains("failed")
+    }
+}
+
+test "threshold preference validates integer range and defaults old files" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/settings.json"
+        write_private(path, r#"{"debug":false}"#)?
+        assert load_settings(dir)?.compaction_threshold == 60
+        for n in [0u64, 1, 100] {
+            save_preference(dir, .Threshold(n))?
+            assert load_settings(dir)?.compaction_threshold == n
+        }
+        for bad in ["101", "-1", "0.5", "null"] {
+            write_private(path, "{\"compaction_threshold\":$bad}")?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+        }
+    }
+}
+
+test "checkpoint journal cursor is independent of raw history and replay hides the handoff" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        schedule(mut app)
+        save_session(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        save_session(mut app)
+        let size = app.journal.bytes
+        save_session(mut app)
+        assert app.journal.saved == 2 && app.journal.generation == 1 && app.journal.bytes == size
+        let resumed = sample_app()
+        resumed.dir = app.dir.clone()
+        resumed.config_path = app.dir.clone()
+        resume_menu(mut resumed)
+        resume_chat(mut resumed, 0)
+        assert resumed.journal.saved == 2 && resumed.journal.generation == 1 && resumed.session.history.len() == 2
+        assert resumed.transcript.contains("goal") && !resumed.transcript.contains("summary only")
+        assert resumed.session.context()[1] is .Message(m) && m.content.contains("summary only")
+    }
+}

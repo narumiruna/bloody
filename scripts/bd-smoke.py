@@ -19,11 +19,13 @@ from urllib.parse import parse_qs, urlsplit
 # arrives when the driver below has inspected the request and advanced the UI.
 CURL = """#!/bin/bash
 set -eu
-/usr/bin/cat > /mock/incoming
-/usr/bin/mv /mock/incoming /mock/request
-until [ -e /mock/reply ]; do /usr/bin/sleep .02; done
-/usr/bin/cat /mock/reply
-/usr/bin/rm /mock/reply
+/usr/bin/cat > /mock/incoming-$$
+prefix=/mock/
+if /usr/bin/grep -q 'tool_choice' /mock/incoming-$$; then prefix=/mock/summary-; fi
+/usr/bin/mv /mock/incoming-$$ ${prefix}request
+until [ -e ${prefix}reply ]; do /usr/bin/sleep .02; done
+/usr/bin/cat ${prefix}reply
+/usr/bin/rm ${prefix}reply
 """
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
@@ -91,8 +93,8 @@ class Terminal:
         os.close(self.master)
         os.close(self.slave)
 
-    def request(self):
-        path = self.root / "request"
+    def request(self, prefix=""):
+        path = self.root / (prefix + "request")
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             if path.exists():
@@ -104,10 +106,10 @@ class Terminal:
             self.read(0.02)
         raise AssertionError("missing mock request")
 
-    def respond(self, data, status=200):
+    def respond(self, data, status=200, prefix=""):
         path = self.root / "outgoing"
         path.write_text(data + str(status))
-        path.rename(self.root / "reply")
+        path.rename(self.root / (prefix + "reply"))
 
 
 def message(text):
@@ -146,12 +148,15 @@ def check_debug_log(path):
         fields = {"ts_ms", "event"}
         if row["event"] not in ("startup", "debug.enabled"):
             kind, phase = row["event"].split(".")
-            assert kind in ("login", "model", "tool") and phase in ("start", "finish")
+            assert kind in ("login", "model", "tool", "compact", "capacity") and phase in ("start", "finish")
             if kind == "tool":
                 fields.add("tool")
                 assert row["tool"] in ("read", "write", "edit", "bash", "unknown")
             if phase == "finish":
                 fields.update(("result", "duration_ms"))
+                if "usage" in row:
+                    fields.add("usage")
+                    assert kind in ("model", "compact") and type(row["usage"]["input_tokens"]) is int
                 assert row["result"] in ("ok", "error", "cancelled", "skipped")
                 assert type(row["duration_ms"]) is int and row["duration_ms"] >= 0
                 if row["result"] == "error":
@@ -165,6 +170,41 @@ def check_debug_log(path):
                    "Codex ready", "not now", "grep after", "note.txt", "Not requested", "Exit status:", "/mock"):
         assert secret not in text
     return entries
+
+
+def compaction_round(t):
+    t.send("check the latest correction\r")
+    t.request()
+    usage = {"input_tokens": 163200, "output_tokens": 100, "input_tokens_details": {"cached_tokens": 500}}
+    t.respond(json.dumps({"status": "completed", "output": [message("evidence " * 100)], "usage": usage}))
+    t.expect("Context 60%")
+    t.send("continue\r")
+    first = json.loads(t.request()[1])
+    frozen = json.loads(t.request("summary-")[1])
+    assert frozen["input"][:-1] == first["input"] and frozen["input"][-1]["role"] == "developer"
+    assert frozen["tools"] == first["tools"] and frozen["tool_choice"] == "none"
+    assert "tool_choice" not in first
+    t.expect("Compacting")
+    t.respond(result(message("first foreground reply")))
+    t.expect("first foreground reply")
+    t.send("still working\r")
+    second = json.loads(t.request()[1])
+    assert second["input"][:len(first["input"])] == first["input"]
+    assert not (t.root / "summary-request").exists()
+    t.respond(result(message("hidden checkpoint")), prefix="summary-")
+    t.expect("Context 0%")
+    t.respond(result(message("second foreground reply")))
+    t.expect("second foreground reply")
+    t.send("resume now\r")
+    final = json.loads(t.request()[1])["input"]
+    assert final[0] == first["input"][0] and final[1]["role"] == "assistant"
+    assert "hidden checkpoint" in final[1]["content"][0]["text"]
+    assert [m["content"][0]["text"] for m in final[2:]] == [
+        "first foreground reply", "still working", "second foreground reply", "resume now",
+    ]
+    assert b"hidden checkpoint" not in t.transcript
+    t.respond(result(message("handoff verified")))
+    t.expect("handoff verified")
 
 
 def run(t):
@@ -274,7 +314,7 @@ def run(t):
     for file in ("settings.json", "auth.json"):
         assert (home / file).stat().st_mode & 0o777 == 0o600
     assert json.loads((home / "settings.json").read_text()) == {
-        "provider": "openai", "model": "gpt-5.4", "approval": "yolo", "debug": True,
+        "provider": "openai", "model": "gpt-5.4", "approval": "yolo", "debug": True, "compaction_threshold": 60,
     }
     assert not (t.root / "request").exists()
 
@@ -297,6 +337,7 @@ def run(t):
     settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
     t.start()
     t.expect("openai / gpt-5.4 ")
+    compaction_round(t)
     t.close()
     assert log.read_bytes() == before_restart
     del saved["approval"]  # Simulate an upgrade from a settings file without this field.
@@ -359,7 +400,9 @@ def run(t):
     assert yolo["input"][-1]["output"] == "after"
     assert yolo["tools"] == req["tools"]
     yolo = bash_round(t, yolo, call("bash", "test", command="grep after note.txt"), "Exit status: 0\nafter\n")
-    t.expect('bash command="grep after note.txt"')
+    t.send(b"\x0f")
+    t.expect("grep after note.txt")
+    t.send(b"\x0f")
     # A long command and a tiny window must not reintroduce the review screen.
     termios.tcsetwinsize(t.slave, (6, 40))
     t.expect("\x1b[5;1H", raw=True)
