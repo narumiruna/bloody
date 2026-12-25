@@ -44,6 +44,8 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
     let text: Vec<str> = []
     while parts.next_elem()? is .Some(part) { text.push(part_text(part)?) }
     if complete {
+        let extra = Position { output: index, content: text.len() }
+        if !stream.anonymous_deltas && stream.parts.contains(extra) { fail .InvalidResponse }
         if stream.message_sizes.lookup(index) is .Some(count) && count != text.len() { fail .InvalidResponse }
         stream.message_sizes.insert(index, text.len())
     }
@@ -182,7 +184,6 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
             snapshot_part(mut stream, Position { output, content: i }, parts[i], complete)?
         }
         if added { return }
-        if stream.parts.contains(Position { output, content: parts.len() }) { fail .InvalidResponse }
         stream.output = output + 1
         stream.content = 0
         stream.text_done = false

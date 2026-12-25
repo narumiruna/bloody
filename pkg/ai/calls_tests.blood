@@ -221,6 +221,25 @@ test "explicitly completed added items seal both message text and call arguments
     }
 }
 
+test "completed message snapshots must include all previously reported parts" {
+    let text = sse(r#"{"type":"response.output_text.done","output_index":0,"content_index":0,"text":"Inspecting"}"#)
+    let snapshot = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"status\":\"completed\"")
+    let empty = r#"{"type":"message","status":"completed","content":[]}"#
+    let call = item_done(1, CALL_ITEM)
+    let end = terminal(completed(""))
+    for kind in ["output_item.added", "output_item.done"] {
+        let missing = item_done(0, empty).replace("output_item.done", kind)
+        let matching = item_done(0, snapshot).replace("output_item.done", kind)
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$text$missing$call$end")) } {
+            assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+        }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok("$text$matching$call$end")) } {
+            let reply = tool_reply(.OpenAICodex, [])?
+            assert reply.text == "Inspecting" && reply.calls == [read_call()]
+        }
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
