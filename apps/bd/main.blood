@@ -36,7 +36,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     check_config(app)?
     app.working = match job {
         .Model { .. } => "Thinking"
-        .Tool { call, .. } => "Handling ${call.name}"
+        .Tool { call, .. } => "Running ${call.name}"
         .Login { .. } => "Signing in"
     }
     render(mut app, terminal)?

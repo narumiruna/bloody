@@ -4,7 +4,11 @@ namespace tui
 // styling. A resize rebuilds the index; normal appends index only the new text.
 pub struct Transcript {
     priv text: str = ""
-    priv tags: Map<u64, u64> = Map.new()
+    priv spans: Vec<Span> = []
+    priv compact: Map<u64, u64> = Map.new()
+    priv lists: Map<u64, u64> = Map.new()
+    priv indents: Map<u64, u64> = Map.new()
+    priv preview: Option<u64> = .None
     priv starts: Vec<u64> = []
     priv latest: u64 = 0
     priv cols: u64 = 0
@@ -20,32 +24,100 @@ pub fn Transcript.follow(mut t: Transcript) { t.top = .None }
 
 priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let at = start
+    let indent: u64 = 0
+    let url = false
     while at < t.text.len() {
         t.starts.push(at)
+        if t.compact.lookup(at) is .Some(stop) { at = stop; continue }
         let left = t.cols
+        if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
+            t.indents.insert(at, indent)
+            left -= indent
+        }
+        if t.lists.lookup(at) is .Some(width) { indent = width }
+        let row = at
         while at < t.text.len() {
             if t.text.byte(at) == 13 {
                 at += 2 // plain() always pairs CR with LF.
+                indent = 0
+                url = false
                 break
             }
             let glyph = std.text.cluster_in(t.text, at, t.text.len())
-            if glyph.width > left && left != t.cols { break }
+            if glyph.width > left && at != row { break }
+            if indent > 0 {
+                if t.text.byte(at) == 32 { url = false }
+                else if t.text.byte(at) == 104 && web(t.text[at..t.text.len()]) { url = true }
+            }
             left -= std.num.min(left, glyph.width)
             at = glyph.end
         }
     }
 }
 
-pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
-    let start = t.text.len()
+priv fn Transcript.finish(mut t: Transcript, start: u64) {
+    t.preview = .None
     t.latest = start
-    if !tag.is_empty() {
-        t.text.push(visible(tag, true))
-        t.tags.insert(start, t.text.len())
-    }
-    t.text.push(plain(text))
     t.text.push("\r\n")
     if t.cols > 0 { t.wrap(start) }
+}
+
+priv fn Transcript.tag(mut t: Transcript, tag: str) {
+    if tag.is_empty() { return }
+    let start = t.text.len()
+    t.text.push(visible(tag, true))
+    t.spans.push(Span { start, end: t.text.len(), style: .Tag })
+}
+
+pub fn Transcript.push(mut t: Transcript, tag: str, text: str) {
+    let start = t.text.len()
+    t.tag(tag)
+    t.text.push(plain(text))
+    t.finish(start)
+}
+
+pub fn Transcript.push_compact(mut t: Transcript, text: str) {
+    let start = t.text.len()
+    t.text.push(visible(text, true))
+    t.compact.insert(start, t.text.len() + 2)
+    t.finish(start)
+}
+
+pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
+    let start = t.text.len()
+    if start > 0 { t.text.push("\r\n") }
+    let label_start = t.text.len()
+    t.tag(tag)
+    if !tag.is_empty() { t.text.push("\r\n") }
+    let base = t.text.len()
+    let doc = markdown(text)
+    t.text.push(doc.text)
+    for span in doc.spans {
+        t.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
+    }
+    doc.lists.for_each { pos, width => t.lists.insert(base + pos, width) }
+    t.finish(start)
+    t.latest = label_start
+}
+
+pub fn Transcript.push_preview(mut t: Transcript, text: str) {
+    let previous = t.latest
+    t.push("  tool  ", text)
+    t.preview = .Some(previous)
+}
+
+pub fn Transcript.dismiss_preview(mut t: Transcript) {
+    let .Some(previous) = t.preview.take() else { return }
+    // The preview owns exactly one tag and no other styling or list metadata.
+    let span = t.spans.len() - 1
+    if t.spans[span].start != t.latest { return }
+    t.spans.truncate(span)
+    t.text = t.text[0..t.latest].clone()
+    while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= t.latest {
+        t.starts.truncate(t.starts.len() - 1)
+    }
+    if t.top is .Some(i) && i >= t.last_top() { t.follow() }
+    t.latest = previous
 }
 
 priv fn Transcript.last_top(t: Transcript) -> u64 {
@@ -66,6 +138,7 @@ priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
     let anchor = if t.top is .Some(i) { t.starts[i] } else { 0 }
     t.cols = cols
     t.starts.clear()
+    t.indents.clear()
     t.wrap(0)
     if t.scrolled() {
         let i: u64 = 0
@@ -83,6 +156,49 @@ pub fn Transcript.show_latest(mut t: Transcript, cols: u64) {
     t.top = .Some(i)
 }
 
+priv fn sgr(style: Style) -> str {
+    match style {
+        .Tag => LAVENDER
+        .Heading => "${LAVENDER}\x1b[1m"
+        .Bold => "\x1b[1m"
+        .Italic => "\x1b[3m"
+        .Code => "\x1b[38;2;197;175;253m"
+        .Muted => MUTED
+        .Link => "\x1b[4m"
+    }
+}
+
+priv fn Transcript.first_span(t: Transcript, start: u64) -> u64 {
+    let low: u64 = 0
+    let high = t.spans.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.spans[mid].end <= start { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+// Change style only between graphemes, even when removing markup joined two scalars.
+priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut index: u64) {
+    let at = start
+    let active = false
+    let run = start
+    while at < limit {
+        while index < t.spans.len() && t.spans[index].end <= at { index += 1 }
+        let styled = index < t.spans.len() && t.spans[index].start <= at
+        if active != styled || (styled && t.spans[index].start == at) {
+            out.push(t.text[run..at])
+            if active { out.push(RESET) }
+            if styled { out.push(sgr(t.spans[index].style)) }
+            active = styled
+            run = at
+        }
+        at = std.text.cluster_in(t.text, at, limit).end
+    }
+    out.push(t.text[run..limit])
+    if active { out.push(RESET) }
+}
+
 pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
     t.height = height
     if cols == 0 || height == 0 || t.is_empty() { return "" }
@@ -92,17 +208,20 @@ pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
     let first = t.top ?? last
     let end = std.num.min(first + height, t.starts.len())
     let out = ""
+    let index = t.first_span(t.starts[first])
     for i in first..end {
         let start = t.starts[i]
         let stop = t.starts.get_cloned(i + 1) ?? t.text.len()
         let hard = t.text.byte(stop - 1) == 10
         let limit = if hard { stop - 2 } else { stop }
-        let tag = std.num.min(t.tags.lookup(start) ?? start, limit)
-        if tag > start { out.push("$LAVENDER${t.text[start..tag]}$RESET") }
-        if cols == 1 && std.text.str_width_range(t.text, tag, limit) > 1 { out.push("…") }
-        else { out.push(t.text[tag..limit]) }
+        let indent = t.indents.lookup(start) ?? 0
+        if indent > 0 { out.push(std.text.repeat(" ", indent)) }
+        if t.compact.contains(start) {
+            out.push("$MUTED${label(t.text[start..limit], cols)}$RESET")
+        } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
+        else { t.draw(mut out, start, limit, mut index) }
         // Full rows soft-wrap naturally so a long sign-in URL stays copyable.
-        if i + 1 < end && (hard || std.text.str_width_range(t.text, start, limit) < cols) {
+        if i + 1 < end && (hard || indent + std.text.str_width_range(t.text, start, limit) < cols) {
             out.push("\r\n")
         }
     }

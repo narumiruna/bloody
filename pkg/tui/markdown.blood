@@ -1,0 +1,136 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv enum Style { Tag, Heading, Bold, Italic, Code, Muted, Link }
+
+@derive(Copy, Eq)
+priv struct Span { start: u64, end: u64, style: Style }
+
+priv struct Markdown {
+    text: str = ""
+    spans: Vec<Span> = []
+    lists: Map<u64, u64> = Map.new()
+}
+
+priv fn Markdown.styled(mut doc: Markdown, text: str, style: Style) {
+    if text.is_empty() { return }
+    let start = doc.text.len()
+    doc.text.push(text)
+    doc.spans.push(Span { start, end: doc.text.len(), style })
+}
+
+priv fn web(target: str) -> bool {
+    (target.starts_with("https://") && target.len() > 8) || (target.starts_with("http://") && target.len() > 7)
+}
+
+priv fn Markdown.link(mut doc: Markdown, name: str, target: str, literal: str) {
+    if !name.is_empty() && web(target) && !target.contains(" ") && !target.contains("(") {
+        doc.styled(name, .Link)
+        doc.text.push(" ($target)")
+    } else if !name.is_empty() && name == target && !name.starts_with("/") &&
+        !name.contains(":") && !name.contains("(") && !name.starts_with("#") {
+        doc.text.push(name)
+    } else { doc.text.push(literal) }
+}
+
+// Only ASCII delimiters are sliced. Consume runs and unmatched markers once;
+// never search beyond the current line or recurse into a styled range.
+priv fn Markdown.inline_text(mut doc: Markdown, line: str) {
+    let at: u64 = 0
+    let plain_start: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == 91 {
+            let close = line.find_from("]", at + 1) ?? break
+            if close + 1 >= line.len() || line.byte(close + 1) != 40 { at = close + 1; continue }
+            let end = line.find_from(")", close + 2) ?? break
+            if at == 0 || line.byte(at - 1) != 33 {
+                doc.text.push(line[plain_start..at])
+                doc.link(line[at + 1..close], line[close + 2..end], line[at..end + 1])
+                plain_start = end + 1
+            }
+            at = end + 1
+            continue
+        }
+        if c != 42 && c != 96 { at += 1; continue }
+        let start = at
+        while at < line.len() && line.byte(at) == c { at += 1 }
+        let n = at - start
+        if n > 2 || (c == 96 && n != 1) { continue }
+        let end = at
+        while end < line.len() && line.byte(end) != c && line.byte(end) != 96 { end += 1 }
+        if end == line.len() { break }
+        at = end
+        if line.byte(end) != c { continue }
+        while at < line.len() && line.byte(at) == c { at += 1 }
+        if at - end != n { continue }
+        let body = line[start + n..end]
+        if c == 42 && (body.starts_with(" ") || body.ends_with(" ")) { continue }
+        doc.text.push(line[plain_start..start])
+        doc.styled(body, if c == 96 { .Code } else if n == 2 { .Bold } else { .Italic })
+        plain_start = at
+    }
+    doc.text.push(line[plain_start..line.len()])
+}
+
+priv fn Markdown.block(mut doc: Markdown, line: str) {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == 35 { n += 1 }
+    if n > 0 && n <= 6 && n < line.len() && line.byte(n) == 32 {
+        doc.styled(line[n + 1..line.len()], .Heading)
+        return
+    }
+    let offset: u64 = 0
+    if line.starts_with("> ") {
+        doc.styled("│ ", .Muted)
+        offset = 2
+    } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        doc.lists.insert(doc.text.len(), 2)
+        doc.text.push("• ")
+        offset = 2
+    } else {
+        let digits: u64 = 0
+        while digits < line.len() && line.byte(digits) >= 48 && line.byte(digits) <= 57 { digits += 1 }
+        if digits > 0 && digits + 2 <= line.len() && line.byte(digits) == 46 && line.byte(digits + 1) == 32 {
+            doc.lists.insert(doc.text.len(), digits + 2)
+        }
+    }
+    doc.inline_text(line[offset..line.len()])
+}
+
+priv fn markdown(text: str) -> Markdown {
+    let doc = Markdown {}
+    let clean = plain(text)
+    let lines = clean.split_views("\r\n")
+    let i: u64 = 0
+    let emitted = false
+    while i < lines.len() {
+        let line = lines[i]
+        if line.starts_with("```") && !line[3..line.len()].contains("`") {
+            let end = i + 1
+            while end < lines.len() && lines[end] != "```" { end += 1 }
+            if end == lines.len() {
+                for j in i..end {
+                    if emitted { doc.text.push("\r\n") }
+                    doc.text.push(lines[j])
+                    emitted = true
+                }
+                break
+            }
+            for j in i..end {
+                if j == i && line.len() == 3 { continue }
+                if emitted { doc.text.push("\r\n") }
+                if j == i { doc.styled(line[3..line.len()], .Muted) }
+                else { doc.styled(lines[j], .Code) }
+                emitted = true
+            }
+            i = end + 1
+        } else {
+            if emitted { doc.text.push("\r\n") }
+            doc.block(line)
+            emitted = true
+            i += 1
+        }
+    }
+    doc
+}

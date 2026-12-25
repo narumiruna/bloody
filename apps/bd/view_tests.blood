@@ -177,3 +177,40 @@ test "tiny and narrow frames always leave a usable editor or selector" {
         }
     }
 }
+
+test "mixed history separates replies, resets styling and keeps chat controls pinned" {
+    let app = sample_app()
+    app.transcript.push_compact("  ✓ Write  中文.md")
+    app.transcript.push_compact("  ✓ Bash   git status")
+    app.transcript.push_markdown("  bd", "1. **完成**")
+    let view = frame(mut app, 88, 48)
+    assert view.contains("中文.md$RESET\r\n\x1b[38;2;142;148;165m  ✓ Bash")
+    assert view.contains("git status$RESET\r\n\r\n\x1b[38;2;167;152;215m  bd$RESET\r\n1. \x1b[1m完成$RESET")
+    assert view.contains("\x1b[46;1H\x1b[38;2;54;57;70m─")
+    assert view.contains("\x1b[47;1H\x1b[48;2;56;52;72m")
+    app.editor.apply(.Text("/"))
+    complete(mut app)
+    let slash = frame(mut app, 40, 12)
+    assert slash.contains("\x1b[7;1H\x1b[38;2;54;57;70m─") && slash.contains("\x1b[8;1H")
+}
+
+test "running preview is literal across pages and cancellation removes only that entry" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let command = std.text.repeat(r#"echo \"**文字**\" `date` \u001b\n"#, 5)
+        let app = shell_preview(command)
+        let .Some(.Tool { call, .. }) = app.job.take() else { assert false; return }
+        let preview = coding_agent.preview(call)
+        app.transcript.show_latest(32)
+        let pages = ""
+        while true {
+            let row = app.transcript.render(32, 1)
+            pages.push(row.replace("\x1b[38;2;167;152;215m  tool  $RESET", ""))
+            if !app.transcript.scrolled() { break }
+            on_key(mut app, .PageDown)
+        }
+        assert pages == preview
+        on_key(mut app, .Interrupt)
+        assert !app.transcript.contains(preview) && app.transcript.contains("task")
+        assert app.transcript.contains("Stopped") && !app.transcript.contains("✓")
+    }
+}
