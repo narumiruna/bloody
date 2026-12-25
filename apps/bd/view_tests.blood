@@ -1,0 +1,106 @@
+namespace bd
+
+test "full screen keeps the header and prompt pinned, reflows on resize and hides credentials" {
+    let app = sample_app()
+    app.cwd = "/tmp/demo\x1b[99J\nunsafe"
+    let start = frame(mut app, 90, 24)
+    assert start.contains("bd  /tmp/demo␛[99J↵unsafe") && start.contains("● Ready")
+    assert start.contains("███████") && start.contains("Project files can be changed automatically")
+    assert start.contains("\x1b[23;1H") && start.contains("\x1b[24;1H")
+    assert start.contains("openai / gpt-5.4") && start.ends_with("\x1b[3G\x1b[?25h")
+    line(mut app, "  bd  ", "first\nsecond\nthird\nfourth\nlast")
+    app.working = "Running \x1b[99J"
+    assert !frame(mut app, 90, 24).contains("\x1b[99J")
+    app.working = "Thinking"
+    let small = frame(mut app, 42, 6)
+    assert small.contains("Thinking") && !small.contains("first") && small.contains("last")
+    assert !small.contains("███████") && small.contains("\x1b[5;1H")
+    app.working = ""
+    app.screen = .ApiKey
+    app.editor.apply(.Text("sk-not-a-real-key"))
+    let hidden = frame(mut app, 90, 20)
+    assert hidden.contains("••••••") && !hidden.contains("sk-not-a-real-key")
+    assert hidden.contains("API key (hidden)") && hidden.contains("first")
+}
+
+test "slash suggestions filter immediately, Tab completes and Enter opens a local picker" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = sample_app()
+        on_key(mut app, .Text("/"))
+        assert app.suggestions.labels == ["/model", "/settings", "/login"]
+        on_key(mut app, .Up)
+        assert frame(mut app, 50, 4).contains("→ /login")
+        on_key(mut app, .Down)
+        on_key(mut app, .Down)
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/settings" && app.screen is .Chat
+        on_key(mut app, .Escape)
+        assert app.editor.text == "/settings" && app.suggestions.labels.is_empty()
+        on_key(mut app, .Clear)
+        on_key(mut app, .Text("/mod"))
+        let filtered = frame(mut app, 70, 18)
+        assert filtered.contains("→ /model") && !filtered.contains("→ /settings")
+        assert filtered.contains("Tab complete")
+        on_key(mut app, .Enter)
+        assert app.screen is .Models && app.editor.text.is_empty()
+        assert app.session.history.len() == 1 && app.job.is_none()
+        on_key(mut app, .Escape)
+        on_key(mut app, .Text("/missing"))
+        assert app.suggestions.labels.is_empty()
+        on_key(mut app, .Enter)
+        assert app.transcript.contains("Commands:") && !app.session.busy()
+    }
+}
+
+test "no command suggestions while busy or in a secret field" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = sample_app()
+        app.screen = .Callback
+        on_key(mut app, .Text("/mod"))
+        on_key(mut app, .Tab)
+        assert app.suggestions.labels.is_empty() && app.editor.text == "/mod"
+        on_key(mut app, .Escape)
+        submit(mut app, "task", false)
+        on_key(mut app, .Text("/mod"))
+        assert app.suggestions.labels.is_empty()
+        on_key(mut app, .Enter)
+        assert app.screen is .Chat && app.session.queued() == 0
+    }
+}
+
+test "scrolling and shrinking never let an off-screen shell approval run" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let app = sample_app()
+        line(mut app, "  tool  ", "old command\nprevious result\nother output")
+        line(mut app, "  tool  ", "bash command=pending")
+        app.pending = .Some(ai.Call { name: "bash", call_id: "cmd", arguments: "{}" })
+        choose(mut app, .Allow, "Run unsandboxed shell command?", ["Deny", "Allow once"], 0)
+        assert frame(mut app, 40, 7).contains("pending")
+        on_key(mut app, .Down)
+        on_key(mut app, .PageUp)
+        assert frame(mut app, 40, 7).contains("PgDn to review")
+        on_key(mut app, .Enter)
+        assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
+        on_key(mut app, .PageDown)
+        assert frame(mut app, 40, 6).contains("Resize")
+        on_key(mut app, .Enter)
+        assert app.screen is .Allow && app.job.is_none()
+        on_key(mut app, .Escape)
+        assert app.job.take() is .Some(.Tool { approved, .. }) && !approved
+    }
+}
+
+test "tiny and narrow frames always leave a usable editor or selector" {
+    let app = sample_app()
+    let widths: Vec<u64> = [1, 2, 8, 19, 65, 70]
+    for rows in 1..18 {
+        for cols in widths {
+            let editor = frame(mut app, cols, rows)
+            assert editor.ends_with("\x1b[?25h")
+            login_menu(mut app)
+            let picker = frame(mut app, cols, rows)
+            assert picker.contains("\x1b[?25l")
+            app.screen = .Chat
+        }
+    }
+}

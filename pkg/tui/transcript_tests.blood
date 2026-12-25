@@ -1,0 +1,42 @@
+namespace tui
+
+test "transcript follows output until paged, anchors on append and resumes at the end" {
+    let log = Transcript.new()
+    log.push("", "one\ntwo\nthree\nfour")
+    assert log.render(20, 2) == "three\r\nfour"
+    log.page(true)
+    assert log.scrolled() && log.render(20, 2) == "two\r\nthree"
+    log.push("", "five")
+    assert log.render(20, 2) == "two\r\nthree"
+    log.page(true)
+    log.page(true)
+    assert log.render(20, 2) == "one\r\ntwo"
+    for _ in 0..3 { log.page(false) }
+    assert !log.scrolled() && log.render(20, 2) == "four\r\nfive"
+    log.push("", "six")
+    assert log.render(20, 2) == "five\r\nsix"
+}
+
+test "wrapping keeps a page anchor through resize and preserves copyable URLs and empty lines" {
+    let log = Transcript.new()
+    log.push("", "1234567890\n\nnext")
+    assert log.render(4, 2) == "\r\nnext"
+    log.page(true)
+    assert log.render(4, 2) == "90\r\n"
+    assert log.render(5, 2) == "67890\r\n"
+    assert log.render(40, 8) == "1234567890\r\n\r\nnext"
+    assert !log.scrolled()
+    log.push("", "https://example.org/authorize?test=12345")
+    assert log.render(10, 4) == "https://example.org/authorize?test=12345"
+}
+
+test "transcript measures graphemes rather than ANSI and keeps control bytes inert" {
+    let log = Transcript.new()
+    log.push("bd ", "界e\u{301}👩‍💻")
+    assert log.render(4, 3) == "${LAVENDER}bd $RESET\r\n界e\u{301}\r\n👩‍💻"
+    assert log.render(4, 1) == "👩‍💻"
+    assert log.render(1, 1) == "…"
+    log.push("", "\x1b[2J\u{202e}text")
+    assert log.render(40, 1) == "␛[2J�text"
+    assert log.render(0, 0).is_empty()
+}

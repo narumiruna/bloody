@@ -12,8 +12,16 @@ priv fn check_config(app: App) needs { std.sys.Fs } fails { StorageError } {
 
 priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, StorageError } {
-    let keys = terminal.read(busy)?
-    if keys.is_empty() { return }
+    let keys = loop {
+        let events = terminal.read(busy)?
+        let (cols, rows) = terminal.size()
+        if cols != app.cols || rows != app.rows {
+            if app.screen is .Allow { app.menu.index = 0 }
+            render(mut app, terminal)?
+        }
+        if !events.is_empty() { break move events }
+        if busy { return }
+    }
     check_config(app)?
     for key in keys {
         let hidden = app.screen is .ApiKey || app.screen is .Callback
@@ -66,8 +74,7 @@ priv fn run(mut app: App) needs {
     defer std.sys.Fs.close_quiet(move project)
     let terminal = tui.Terminal.open()?
     defer terminal.close()
-    line(mut app, "bd  ", std.sys.Fs.resolve(".")?)
-    line(mut app, "  ! ", "Project files can be changed automatically. Bash requires approval.")
+    app.cwd = std.sys.Fs.resolve(".")?
     while !app.quit {
         schedule(mut app)
         if app.job.take() is .Some(job) {

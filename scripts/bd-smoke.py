@@ -60,19 +60,26 @@ class Terminal:
     def send(self, keys):
         os.write(self.master, keys if isinstance(keys, bytes) else keys.encode())
 
-    def expect(self, text):
+    def read(self, timeout):
+        if select.select([self.master], [], [], timeout)[0]:
+            data = os.read(self.master, 65536)
+            self.pending += data
+            self.transcript += data
+
+    def expect(self, text, *, raw=False):
+        def output():
+            return self.pending if raw else ANSI.sub(b"", self.pending)
+
         deadline = time.monotonic() + 6
-        while text.encode() not in ANSI.sub(b"", self.pending):
+        while text.encode() not in output():
             if time.monotonic() >= deadline:
                 raise AssertionError(f"missing terminal output: {text}, exit: {self.proc.poll()}")
-            if select.select([self.master], [], [], 0.1)[0]:
-                data = os.read(self.master, 65536)
-                self.pending += data
-                self.transcript += data
-        self.pending = ANSI.sub(b"", self.pending).split(text.encode(), 1)[1]
+            self.read(0.1)
+        self.pending = output().split(text.encode(), 1)[1]
 
     def close(self):
         self.send(b"\x04")
+        self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
         assert termios.tcgetattr(self.slave) == self.before
 
@@ -85,13 +92,15 @@ class Terminal:
 
     def request(self):
         path = self.root / "request"
-        for _ in range(300):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
             if path.exists():
                 raw = path.read_text()
                 path.unlink()
                 data = next(s for s in raw.splitlines() if s.startswith("data-raw = "))
                 return raw, json.loads(data.split(" = ", 1)[1])
-            time.sleep(0.02)
+            # Full frames can fill a PTY before the worker sends its next request.
+            self.read(0.02)
         raise AssertionError("missing mock request")
 
     def respond(self, data, status=200):
@@ -115,7 +124,16 @@ def result(*items):
 
 def run(t):
     t.start()
+    t.expect("\x1b[?1049h", raw=True)
+    t.expect("bd  /mock/project")
+    t.expect("What would you like to build?")
+    t.expect("Project files can be changed automatically")
     t.expect("/login to sign in")
+    termios.tcsetwinsize(t.slave, (15, 70))
+    t.expect("\x1b[14;1H", raw=True)
+    t.expect("Ask bd to work on this project")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.expect("\x1b[23;1H", raw=True)
     t.send("/settings\r")
     t.expect("No account connected")
     t.send(ESC)
@@ -149,7 +167,12 @@ def run(t):
     lock = os.open(t.root / "home/.bd", os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        t.send("/model\r")
+        t.send("/mod")
+        t.expect("→ /model")
+        t.expect("Choose model")
+        t.send(b"\t")
+        t.expect("→ /model")
+        t.send(ENTER)
         t.expect("Select model")
         t.send(UP + ENTER)
         t.expect("Another bd is using ~/.bd")
@@ -189,6 +212,11 @@ def run(t):
     assert req["model"] == "gpt-5.4" and "sk-dummy-private" not in data
     assert req["input"][-1]["content"][0]["text"] == "你好"
     assert {f["name"] for f in req["tools"]} == {"read", "edit", "bash", "write"}
+    termios.tcsetwinsize(t.slave, (18, 82))
+    t.expect("\x1b[17;1H", raw=True)
+    t.expect("Enter steer")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.expect("\x1b[23;1H", raw=True)
     t.send("next\x1b\r")
     t.expect("queued  next")
     t.send("change\r")
@@ -202,22 +230,29 @@ def run(t):
         _, data = t.request()
         assert "sk-dummy-private" not in data
         assert json.loads(data)["input"][-1]["output"].startswith("Error:")
-    # A replacement ancestor must not redirect automatic reads, approved writes or Bash.
+    # A replacement ancestor must not redirect automatic file operations or approved Bash.
     (t.root / "parent").rename(t.root / "original")
     (t.root / "parent").symlink_to(".")
     (t.root / "project" / "note.txt").write_text("outside")
     t.respond(result(call("write", "write", path="note.txt", content="before")))
-    t.expect("→ Deny")
-    t.send(DOWN + ENTER)
     assert "Wrote" in json.loads(t.request()[1])["input"][-1]["output"]
     t.respond(result(call("edit", "edit", path="note.txt", old_text="before", new_text="after")))
-    t.expect("→ Deny")
-    t.send(DOWN + ENTER)
     assert "Edited" in json.loads(t.request()[1])["input"][-1]["output"]
     t.respond(result(call("read", "read", path="note.txt")))
     assert json.loads(t.request()[1])["input"][-1]["output"] == "after"
     t.respond(result(call("bash", "test", command="grep after note.txt")))
+    t.expect('bash command="grep after note.txt"')
     t.expect("Run unsandboxed shell command?")
+    t.expect("→ Deny")
+    t.send(DOWN)
+    t.expect("→ Allow once")
+    termios.tcsetwinsize(t.slave, (6, 40))
+    t.expect("Resize to 32×7")
+    t.send(ENTER)
+    t.expect("Resize to 32×7")
+    assert not (t.root / "request").exists()
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.expect("→ Deny")
     t.send(DOWN + ENTER)
     assert json.loads(t.request()[1])["input"][-1]["output"] == "Exit status: 0\nafter\n"
     t.respond(result(call("bash", "deny", command="touch denied")))
@@ -273,7 +308,13 @@ def run(t):
     raw, data = t.request()
     assert "ChatGPT-Account-Id: dummy" in raw and "sk-dummy-private" not in raw
     assert len(json.loads(data)["input"]) == 2
-    t.respond('data: {"type":"response.completed","response":' + result(message("Codex ready")) + '}\n\n')
+    lines = "\n".join(f"line {i}" for i in range(30)) + "\nCodex ready"
+    t.respond('data: {"type":"response.completed","response":' + result(message(lines)) + '}\n\n')
+    t.expect("Codex ready")
+    t.send(b"\x1b[5~")
+    t.expect("↑ History")
+    t.expect("line 0")
+    t.send(b"\x1b[6~")
     t.expect("Codex ready")
     t.send("cancel this request\r")
     t.request()
@@ -344,6 +385,7 @@ def run(t):
     replacement.touch(mode=0o600)
     replacement.write_text(json.dumps({"openai": {"type": "api_key", "key": "sk-replaced-private"}}))
     t.respond(result(call("read", "config", path=".bd/auth.json")))
+    t.expect("\x1b[?1049l", raw=True)
     t.expect("Restart bd")
     assert t.proc.wait(timeout=4) == 1
     assert termios.tcgetattr(t.slave) == t.before

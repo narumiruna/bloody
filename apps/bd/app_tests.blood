@@ -58,6 +58,7 @@ test "project changes run automatically but each shell command needs approval" {
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [cmd, file, change, next] }))
         schedule(mut app)
         assert app.screen is .Allow && app.job.is_none() && app.menu.index == 0
+        assert frame(mut app, 80, 24).contains("→ Deny")
         on_key(mut app, .Down)
         on_key(mut app, .Enter)
         assert app.job.take() is .Some(.Tool { call, approved }) && call.call_id == "cmd" && approved

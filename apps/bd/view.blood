@@ -1,0 +1,152 @@
+namespace bd
+
+priv const ACCENT: str = "\x1b[38;2;197;175;253m"
+priv const DIM: str = "\x1b[38;2;160;165;182m"
+priv const RESET: str = "\x1b[0m"
+
+priv fn status(app: App) -> str {
+    if app.screen is .ApiKey { return "OpenAI API key (hidden)  ·  Enter save  ·  Esc cancel" }
+    if app.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
+    if app.binding.is_none() { return "/login to sign in  ·  /settings" }
+    "${app.settings.provider} / ${app.settings.model}"
+}
+
+priv fn bar(left: str, right: str, cells: u64) -> str {
+    let width = std.text.str_width(right)
+    if right.is_empty() || cells < width + 12 { return tui.label(left, cells) }
+    let text = tui.label(left, cells - width - 2)
+    let gap = std.text.repeat(" ", cells - std.text.str_width(text) - width)
+    "$text$gap$right"
+}
+
+priv fn header(app: App, cells: u64) -> str {
+    let state = if !app.working.is_empty() { tui.label(app.working, cells) }
+        else if app.screen is .Allow { "Approval · PgUp to review" }
+        else { "Ready" }
+    let right = if app.transcript.scrolled() {
+        if cells >= 30 + std.text.str_width(state) { "↑ History · PgDn  $state" } else { "↑ PgDn" }
+    } else { "● $state" }
+    let title = bar("bd  ${app.cwd}", right, cells)
+    "\x1b[H$ACCENT$title$RESET"
+}
+
+priv fn footer(app: App, cells: u64) -> str {
+    let info = status(app)
+    if app.screen != .Chat { return tui.label(info, cells) }
+    if !app.working.is_empty() {
+        if !app.session.busy() { return tui.label("Signing in  ·  Ctrl+C cancel", cells) }
+        let hints = "${app.session.queued()} queued  ·  Enter steer  ·  Alt+Enter follow-up  ·  Ctrl+C stop"
+        if cells >= std.text.str_width(info) + std.text.str_width(hints) + 2 { return bar(info, hints, cells) }
+        let compact = "${app.session.queued()} queued  ·  Ctrl+C stop"
+        if cells >= std.text.str_width(info) + std.text.str_width(compact) + 2 { return bar(info, compact, cells) }
+        return tui.label(hints, cells)
+    }
+    let keys = if !app.suggestions.labels.is_empty() { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
+        else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
+        else { "PgUp/PgDn scroll  ·  / commands  ·  Ctrl+D exit" }
+    if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 { return tui.label(info, cells) }
+    bar(info, keys, cells)
+}
+
+priv fn welcome(top: u64, height: u64, cells: u64) -> str {
+    let lines: Vec<str> = []
+    if height >= 12 && cells >= 18 {
+        lines.push("██              ██")
+        lines.push("██              ██")
+        lines.push("███████    ███████")
+        lines.push("██    ██  ██    ██")
+        lines.push("██    ██  ██    ██")
+        lines.push("███████    ███████")
+        lines.push("")
+    } else if height >= 5 { lines.push("bd") }
+    if height >= 5 { lines.push("What would you like to build?") }
+    if height >= 4 { lines.push("/model    /settings    /login") }
+    if height >= 12 && cells >= 18 { lines.push("") }
+    let warning = "Project files can be changed automatically. Bash requires approval."
+    if cells >= warning.len() { lines.push(warning) }
+    else {
+        lines.push("Auto-edit: on")
+        if height >= 2 { lines.push("Bash requires approval.") }
+    }
+    let row = top + (height - lines.len()) / 2
+    let out = ""
+    for text in lines {
+        let clipped = tui.label(text, cells)
+        let col = 1 + (cells - std.text.str_width(clipped)) / 2
+        let color = if text.starts_with("█") || text == "bd" || text.starts_with("/") { ACCENT } else { DIM }
+        out.push("\x1b[${row};${col}H$color$clipped$RESET")
+        row += 1
+    }
+    out
+}
+
+priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
+    let menu = app.suggestions
+    let start = if menu.index >= count { menu.index + 1 - count } else { 0 }
+    let out = ""
+    for i in start..start + count {
+        let name = menu.labels[i]
+        let description = match name {
+            "/model" => "Choose model"
+            "/settings" => "View settings"
+            _ => "Sign in"
+        }
+        let gap = std.text.repeat(" ", 12 - name.len())
+        let active = i == menu.index
+        let marker = if active { "→ " } else { "  " }
+        let line = tui.label("$marker$name$gap$description", cells)
+        let style = if active { "\x1b[48;2;56;52;72m$ACCENT" } else { DIM }
+        out.push("\x1b[${row + i - start};1H$style\x1b[K$line$RESET")
+    }
+    out
+}
+
+// Paint one bounded frame. Drop decoration, then chrome, before the active field.
+priv fn frame(mut app: App, cols: u64, rows: u64) -> str {
+    app.cols = cols
+    app.rows = rows
+    let out = "\x1b[?25l\x1b[0m\x1b[2J"
+    if rows == 0 || cols == 0 { return out }
+    let cells = cols - 1
+    let top: u64 = if rows >= 10 { 3 } else if rows >= 3 { 2 } else { 1 }
+    let available = rows + 1 - top
+    let editing = app.screen is .Chat || app.screen is .ApiKey || app.screen is .Callback
+    if app.screen is .Allow && !approval_fits(app) {
+        out.push("\x1b[H")
+        out.push(tui.label("Resize to 32×7 · Esc denies", cells))
+        return out
+    }
+    let controls = if editing { std.num.min(2, available) }
+        else { std.num.min(available, app.menu.labels.len() + 3) }
+    let count = if app.screen is .Chat { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
+    let height = available - controls - count
+    let content = app.transcript.render(cols, height)
+    if top > 1 { out.push(header(app, cells)) }
+    if top > 2 { out.push("\x1b[2;1H\x1b[38;2;54;57;70m${std.text.repeat("─", cells)}$RESET") }
+    if height > 0 && app.transcript.is_empty() { out.push(welcome(top, height, cells)) }
+    else { out.push("\x1b[${top};1H$content") }
+    let row = rows + 1 - controls
+    if !editing {
+        if app.screen is .Allow && app.transcript.scrolled() {
+            out.push("\x1b[${row};1H")
+            out.push(tui.label("PgDn to review latest · Esc deny", cells))
+        } else {
+            out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")
+        }
+        return out
+    }
+    if count > 0 { out.push(suggestions(app, row - count, count, cells)) }
+    if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
+    let hidden = app.screen != .Chat
+    let hint = if hidden { "Esc cancel" } else if count > 0 { "Tab complete" }
+        else if app.session.busy() { "Enter steer" } else { "Enter send" }
+    let placeholder = if hidden { "" } else if app.session.busy() { "Steer the current task…" }
+        else { "Ask bd to work on this project…" }
+    out.push("\x1b[${row};1H${app.editor.field(hidden, cols, placeholder, hint)}")
+    out
+}
+
+priv fn render(mut app: App, terminal: tui.Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let (cols, rows) = terminal.size()
+    std.sys.Stdio.write_out(frame(mut app, cols, rows))?
+}

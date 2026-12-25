@@ -49,7 +49,8 @@ priv fn prefix(text: str, cells: u64) -> str {
     text[0..at].clone()
 }
 
-priv fn label(text: str, cells: u64) -> str {
+/// Sanitize a single row and clip it at a grapheme boundary.
+pub fn label(text: str, cells: u64) -> str {
     if cells == 0 { return "" }
     let line = visible(text, true)
     if std.text.str_width(line) <= cells { return line }
@@ -88,6 +89,26 @@ priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64) {
     let width = std.text.str_width(line)
     line.push(prefix(right, cells - width))
     (move line, width)
+}
+
+/// Draw the active field last so the cursor stays on the input row.
+pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str) -> str {
+    let cells = room(cols)
+    let prompt = prefix("→ ", cells)
+    let indent = std.text.str_width(prompt)
+    let (line, caret) = editor_line(e, hidden, cells - indent)
+    let shown = if e.text.is_empty() { label(placeholder, cells - indent) } else { move line }
+    let used = indent + std.text.str_width(shown)
+    let out = "\x1b[48;2;30;32;43m\x1b[K$LAVENDER$prompt"
+    out.push(if e.text.is_empty() { MUTED } else { "\x1b[38;2;226;228;236m" })
+    out.push(shown)
+    let right = label(hint, cells)
+    let width = std.text.str_width(right)
+    if width > 0 && used + 3 + width <= cells {
+        out.push("\x1b[${1 + cells - width}G$MUTED$right")
+    }
+    out.push("$RESET\x1b[${1 + indent + caret}G\x1b[?25h")
+    out
 }
 
 pub fn Editor.render(e: Editor, status: str, hidden: bool, cols: u64) -> str {

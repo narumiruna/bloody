@@ -15,7 +15,11 @@ priv struct App {
     login: Option<ai.Login> = .None
     pending: Option<ai.Call> = .None
     job: Option<Job> = .None
-    transcript: str = ""
+    transcript: tui.Transcript = tui.Transcript.new()
+    cwd: str = ""
+    cols: u64 = 0
+    rows: u64 = 0
+    suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
     working: str = ""
     quit: bool = false
 }
@@ -26,43 +30,21 @@ priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {
 }
 
 priv fn line(mut app: App, label: str, text: str) {
-    app.transcript.push("\x1b[38;5;147m$label\x1b[0m${tui.plain(text)}\r\n")
+    app.transcript.push(label, text)
 }
 
 priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, index: u64) {
+    app.transcript.follow()
     app.screen = screen
     app.menu = tui.Menu { title: title.clone(), labels, index }
 }
 
 priv fn stop(mut app: App, reason: str) {
+    app.transcript.follow()
     line(mut app, "  ! ", reason)
     for msg in app.session.stop() { line(mut app, "  not sent  ", msg) }
     app.pending = .None
     app.job = .None
     app.screen = .Chat
     app.working = ""
-}
-
-priv fn status(app: App) -> str {
-    if app.screen is .ApiKey { return "OpenAI API key (hidden)  ·  Enter save  ·  Esc cancel" }
-    if app.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
-    if !app.working.is_empty() {
-        if !app.session.busy() { return "${app.working}  ·  Ctrl+C cancel" }
-        return "${app.working}  ·  ${app.session.queued()} queued  ·  Enter steer  ·  Alt+Enter follow-up  ·  Ctrl+C stop"
-    }
-    if app.binding.is_none() { return "/login to sign in  ·  /settings  ·  Ctrl+D exit" }
-    "${app.settings.provider} / ${app.settings.model}  ·  /model  ·  /settings  ·  /login"
-}
-
-priv fn render(mut app: App, terminal: tui.Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
-    let (cols, rows) = terminal.size()
-    let out = "\r\x1b[J"
-    out.push(app.transcript)
-    app.transcript = ""
-    if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
-        out.push(app.editor.render(status(app), app.screen != .Chat, cols))
-    } else {
-        out.push(app.menu.render(cols, rows))
-    }
-    std.sys.Stdio.write_out(out)?
 }
