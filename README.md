@@ -205,7 +205,7 @@ Run `./host snapshots` for the median of 11 warm-worker trials per mode. Save in
 
 ### What the host must protect
 
-- **Snapshot integrity.** Restore only trusted snapshots from the same runtime build. The checksum in `B1` (synchronous), `P1` (Promise), `J1` (extended), `S1` (idle session), or `T1` (session turn) detects corruption, not forgery. Keep credentials and resource handles out of script data. There is no snapshot migration or replay fallback. The field-access parser fix changes instruction positions. This build rejects earlier Promise, extended and session checkpoints with `snapshot`. Finish or cancel those runs on the original worker build.
+- **Snapshot integrity.** Restore only trusted snapshots from the same runtime build. The checksum in `B1` (synchronous), `P1` (Promise), `J1` (extended), `S1` (idle session), or `T1` (session turn) detects corruption, not forgery. Keep credentials and resource handles out of script data. There is no snapshot migration or replay fallback. The field-access parser fix changes instruction positions. This build rejects earlier Promise, extended and session checkpoints. If the source still compiles, a mismatched compiler identity returns `snapshot`. Otherwise, restore can report the preflight error first. Finish or cancel those runs on the original worker build.
 - **Call identity.** Store the run ID, pending call IDs, source, signatures, deadline, and snapshot together. Keep the original until the next transition succeeds. Reject stale snapshots and recheck permissions before restore, dispatch, and resume.
 - **External effects.** Keep a call log. If a tool might already have completed, check its outcome before retrying. Bloody does not retry calls or guarantee exactly-once tool execution.
 

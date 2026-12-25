@@ -27,6 +27,16 @@ test "preflight rejects resolver fields before any earlier tool can run" {
     assert result_of(awaited)? == Event.Done(.Int(3))
 }
 
+test "pass-through chains retain resolver hints but real handlers can replace the value" {
+    for chain in ["then()", "catch()", "finally()", "then(null)", "then(undefined).catch(1)", "finally(() => 1)"] {
+        let source = "await Tools.lookup(1); let {resolve}=await Promise.resolve(Promise.withResolvers()).$chain; Tools.lookup(resolve)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let changed = "let n=await Promise.resolve(Promise.withResolvers()).then(() => 2); Tools.lookup(n)"
+    let (_, call) = start(compile(changed, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)
