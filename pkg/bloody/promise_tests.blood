@@ -222,6 +222,79 @@ test "rejected awaits cannot add arbitrary normal values to an outer throw" {
     assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
 }
 
+test "only reachable throws contribute values to a catch" {
+    for body in ["let xs=[]; for x in xs {throw x}; throw kit",
+                 "try {throw kit} catch(k) {throw k}; throw {resolve:3}",
+                 "false && await Promise.reject({resolve:3}); throw kit",
+                 "true || await Promise.reject({resolve:3}); throw kit",
+                 "if false {throw {resolve:3}}; throw kit",
+                 "if true {throw kit}; throw {resolve:3}"] {
+        let src = "try {$body} catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1"
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $src"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (_, call) = start(compile("let kit={resolve:2}; $src", lookup_tools())?)
+        assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    }
+    let skipped = "let xs=[]; for x in xs {Tools.missing(x)}; 1"
+    assert codec_error(try compile(skipped, [])) == "unknown_tool"
+}
+
+test "nonthrowing intrinsics do not invent TypeErrors in a catch" {
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    let handler = "catch(e) {let {resolve}={resolve:e}; return Tools.read(resolve)}"
+    for expression in ["await Promise.reject(kit.resolve)", "Promise.withResolvers().resolve",
+                        "await Promise.resolve(kit.resolve).then()", "(await Promise.all([kit.resolve]))[0]"] {
+        let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); try {throw $expression} $handler"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    let (_, request) = start(compile("try {throw \"a\".split(1)} $handler", tools)?)
+    assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+}
+
+test "empty reductions throw only the built-in error unless seeded" {
+    let handler = "catch(k) {let {resolve}=k; return Tools.lookup(resolve)}; 1"
+    for reducer in ["kit.resolve", "x=>x"] {
+        let src = "let kit=Promise.withResolvers(); try {throw [].reduce($reducer)} $handler"
+        assert codec_error(try compile("await Tools.lookup(1); $src", lookup_tools())) == "argument_type"
+    }
+    let (_, call) = start(compile("try {throw [].reduce(x=>x,{resolve:2})} $handler", lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
+test "string names and nonempty settlement records cannot provide tool data" {
+    let tools = lookup_tools()
+    tools.push(Tool { name: "send", input: .Json, output: .Json })
+    let prefix = "await Tools.lookup(1); let kit=Promise.withResolvers(); "
+    for key in [r#""TypeError".name"#, r#""other".name"#, r#""other".trim().name"#] {
+        let src = "${prefix}let {resolve}=await Promise.any([kit,$key]); Tools.lookup(resolve)"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    for input in [r#""a""#, r#""中""#, r#""a".split(",")"#] {
+        let src = "${prefix}let {resolve}={resolve:await Promise.allSettled($input)}; Tools.send(resolve)"
+        assert codec_error(try compile(src, tools)) == "argument_type"
+    }
+    for valid in [r#"await Promise.allSettled("")"#, r#"[(await Promise.allSettled("a"))[0].value]"#] {
+        let (_, request) = start(compile("Tools.send($valid)", tools)?)
+        assert request is .Waiting
+    }
+    assert result_of(r#"(await Promise.allSettled("中")).length"#)? == Event.Done(.Int(1))
+}
+
+test "throwing length access preserves TypeError recovery" {
+    let tools = files()
+    tools.push(Tool { name: "lookup", input: .I32, output: .I32 })
+    for access in ["null.length", r#"null["length"]"#, "undefined.length", "Promise.withResolvers().length"] {
+        for expr in ["$access+1", "Tools.lookup($access)"] {
+            let src = "try {return $expr} catch(e) {return Tools.read(e)}"
+            let (run, request) = start(compile(src, tools)?)
+            assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+            assert run.resume(1, .Ok(.Text("ok")))? == Event.Done(.Text("ok"))
+        }
+    }
+    assert result_of("{}.length == undefined")? == Event.Done(.Json("true"))
+}
+
 test "subscripts distinguish alternative keys, missing values and throwing receivers" {
     for expr in ["(await Promise.race([[kit],null]))[0]", r#"[kit][await Promise.race([0,"missing"])]"#,
                  r#"[kit,{resolve:3}][await Promise.race([0,"missing"])]"#,
