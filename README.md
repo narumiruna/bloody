@@ -349,6 +349,11 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 | Enter | Send a new task. While busy, steer the current task: let the current operation finish, skip pending calls, and send the correction before another tool runs. |
 | Shift+Enter | Insert a line break without sending (requires a terminal that distinguishes Shift+Enter from Enter). |
 | Alt+Enter | While busy, queue a follow-up. Follow-ups start in order after the previous task finishes. |
+| ← / → or Ctrl+B / Ctrl+F | Move one character, keeping combined characters and emoji together. |
+| ↑ / ↓ | Move between draft lines. At the first or last line, browse sent messages or restore the draft. When suggestions are visible, change the selection instead. |
+| Home / End or Ctrl+A / Ctrl+E | Go to the start or end of the draft, or the first or last picker item. |
+| Ctrl+U | Clear the input. |
+| PgUp / PgDn or mouse wheel | Navigate the open picker or command suggestions; otherwise scroll the conversation. |
 | Ctrl+C | Stop work, cancel a selection, or clear the input. At an empty idle prompt, exit. |
 | Ctrl+O | Expand or fold all tool results in chat. Folded results show one summary line; expanding shows the text returned to the model. |
 | Ctrl+D | Exit. |

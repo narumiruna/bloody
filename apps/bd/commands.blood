@@ -112,12 +112,16 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         if app.screen is .Chat { app.transcript.toggle_tools() }
         return
     }
-    if key is .WheelUp || key is .WheelDown {
-        app.transcript.scroll(key is .WheelUp, 3)
-        return
-    }
-    if key is .PageUp || key is .PageDown {
-        app.transcript.page(key is .PageUp)
+    let wheel = key is .WheelUp || key is .WheelDown
+    if wheel || key is .PageUp || key is .PageDown {
+        let up = key is .WheelUp || key is .PageUp
+        if suggesting(app) {
+            app.suggestions.scroll(up, if wheel { 1 } else { app.suggestions.labels.len() })
+        } else if !editing(app) {
+            let rows = if app.rows == 0 { 24 } else { app.rows }
+            app.menu.scroll(up, if wheel { 1 } else { app.menu.page_size(available_rows(rows)) })
+        } else if wheel { app.transcript.scroll(up, 3) }
+        else { app.transcript.page(up) }
         return
     }
     if key is .Interrupt {
@@ -141,7 +145,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         app.login = .None
         return
     }
-    if app.screen is .Chat || app.screen is .Callback || app.screen is .ApiKey {
+    if editing(app) {
         if suggesting(app) {
             if key is .Up || key is .Down {
                 app.suggestions.apply(key)
@@ -156,6 +160,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             }
         }
         if app.screen is .Chat && (key is .Up || key is .Down) {
+            if app.editor.move_line(key is .Up) { return }
             recall(mut app, key is .Up)
             return
         }
@@ -170,7 +175,9 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
                 if app.screen != .Chat { return }
                 app.editor.apply(.Text("\n"))
             } else { app.editor.apply(key) }
-            complete(mut app)
+            if key is .Text(_) || key is .Backspace || key is .Delete || key is .Clear || key is .ShiftEnter {
+                complete(mut app)
+            }
         }
     } else if key is .Enter {
         select(mut app)

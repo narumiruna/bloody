@@ -88,3 +88,17 @@ test "Ctrl+C accepts modifyOtherKeys and Kitty lock flags but ignores releases" 
     assert k.feed("\x1b[99;5:3u\x1b[99;6u\x1b[27;6;99~").is_empty()
     assert k.feed("\x1b[200~\x1b[27;5;99~\x1b[201~") == [Key.Text("\x1b[27;5;99~")]
 }
+
+test "extended arrows move the editor on press and repeat but not release" {
+    let k = Keyboard.new()
+    let e = Editor { text: "a界b" }
+    assert k.feed("\x1b[1;12").is_empty()
+    for key in k.feed("9:1D\x1b[1;129:2D\x1b[1;129:3D\x1b[1;65CX") { e.apply(key) }
+    assert e.text == "a界Xb"
+    assert k.feed("\x1b[57350u\x1b[57351;193:1u") == [Key.Left, .Right]
+    assert k.feed("\x1b[1;1A\x1b[1;1B") == [Key.Up, .Down]
+    assert k.feed("\x1b[1;5D\x1b[1;2C\x1b[57351;1:3u").is_empty()
+    assert k.feed("\x02\x06\x1b[98;5u\x1b[102;5u") == [Key.Left, .Right, .Left, .Right]
+    assert k.feed("\x1b[13;129u\x1b[13;1:2u\x1b[27;65u\x1b[9;193u") == [Key.Enter, .Escape, .Tab]
+    assert k.feed("\x1b[13;130u\x1b[13;67u") == [Key.ShiftEnter, .AltEnter]
+}

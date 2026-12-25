@@ -307,3 +307,45 @@ test "Shift Enter adds a visible line in the same unsent chat message" {
         assert app.editor.text.is_empty() && app.session.busy()
     }
 }
+
+test "multiline arrows edit the draft before history and restore its caret" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        app.sent.push("older")
+        on_key(mut app, .Text("界ab\nxyz"))
+        on_key(mut app, .Up)
+        assert app.history_offset == 0 && frame(mut app, 80, 12).ends_with("\x1b[6G\x1b[?25h")
+        on_key(mut app, .Up)
+        assert app.editor.text == "older"
+        on_key(mut app, .Down)
+        on_key(mut app, .Text("!"))
+        assert app.editor.text == "界a!b\nxyz"
+    }
+}
+
+test "movement keeps slash selection and picker navigation stays in the picker" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        on_key(mut app, .Text("/"))
+        on_key(mut app, .PageDown)
+        assert app.suggestions.index == 5
+        on_key(mut app, .PageUp)
+        on_key(mut app, .WheelDown)
+        on_key(mut app, .Left)
+        on_key(mut app, .Right)
+        on_key(mut app, .Enter)
+        assert app.screen is .Settings
+        let _ = frame(mut app, 80, 24)
+        on_key(mut app, .PageDown)
+        assert app.menu.index == app.menu.labels.len() - 1
+        on_key(mut app, .WheelUp)
+        assert app.menu.index == app.menu.labels.len() - 2
+        on_key(mut app, .Home)
+        assert app.menu.index == 0
+        on_key(mut app, .WheelDown)
+        assert app.menu.index == 1
+        on_key(mut app, .End)
+        on_key(mut app, .PageUp)
+        assert app.menu.index == 0
+    }
+}

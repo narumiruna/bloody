@@ -48,3 +48,15 @@ test "empty and stale menu selections are safe" {
     stale.apply(.Down)
     assert stale.index == 0
 }
+
+test "paging uses visible item count and clamps at both ends" {
+    let m = Menu { title: "Items", labels: ["a", "b", "c", "d", "e"] }
+    assert m.page_size(1) == 1 && m.page_size(3) == 1
+    assert m.page_size(4) == 2 && m.page_size(5) == 2
+    m.scroll(false, m.page_size(6))
+    assert m.index == 3 && m.render(40, 6).contains("→ d")
+    m.scroll(false, m.page_size(6))
+    assert m.index == 4
+    m.scroll(true, 20)
+    assert m.index == 0
+}

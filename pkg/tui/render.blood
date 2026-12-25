@@ -116,12 +116,8 @@ pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: 
 /// Show a window of logical lines, drawing the caret line last.
 pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str) -> str {
     let lines = e.text.split("\n")
-    let at = cursor(e)
-    let active: u64 = 0
-    while active + 1 < lines.len() && at > lines[active].len() {
-        at -= lines[active].len() + 1
-        active += 1
-    }
+    let (active, offset) = line_at_cursor(e, lines)
+    let at = cursor(e) - offset
     let end = std.num.min(lines.len(), std.num.max(rows, active + 1))
     let start = end - std.num.min(end, rows)
     let out = ""

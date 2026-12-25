@@ -4,6 +4,7 @@ pub struct Editor {
     pub text: str = ""
     // Count bytes from the end so a prefilled editor starts at the end.
     priv trailing: u64 = 0
+    priv column: Option<u64> = .None
 }
 
 pub fn Editor.new() -> Editor { Editor {} }
@@ -31,10 +32,55 @@ priv fn Editor.splice(mut e: Editor, start: u64, end: u64, insert: str) {
     e.trailing = e.text.len() - pos
 }
 
+priv fn line_at_cursor(e: Editor, lines: [str]) -> (u64, u64) {
+    let at = cursor(e)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < lines.len() && at > start + lines[i].len() {
+        start += lines[i].len() + 1
+        i += 1
+    }
+    (i, start)
+}
+
+// Preserve the desired display column across short lines. At the outer
+// edges let the caller decide whether to navigate message history.
+pub fn Editor.move_line(mut e: Editor, up: bool) -> bool {
+    if !e.text.contains("\n") { return false }
+    let lines = e.text.split("\n")
+    let (i, start) = line_at_cursor(e, lines)
+    if (up && i == 0) || (!up && i + 1 == lines.len()) { return false }
+    let column = e.column ?? std.text.str_width(single_line(e.text[start..cursor(e)]))
+    if up {
+        i -= 1
+        start -= lines[i].len() + 1
+    } else {
+        start += lines[i].len() + 1
+        i += 1
+    }
+    let line = lines[i]
+    let pos: u64 = 0
+    let left = column
+    while pos < line.len() {
+        let cluster = std.text.cluster_in(line, pos, line.len())
+        let width = std.text.str_width(single_line(line[pos..cluster.end]))
+        if width > left { break }
+        left -= width
+        pos = cluster.end
+    }
+    e.trailing = e.text.len() - (start + pos)
+    e.column = .Some(column)
+    true
+}
+
 pub fn Editor.apply(mut e: Editor, key: Key) {
     let at = cursor(e)
+    e.column = .None
     match key {
-        .Text(s) => e.splice(at, at, s)
+        .Text(s) => {
+            if s.contains("\r") { e.splice(at, at, s.replace("\r\n", "\n").replace("\r", "\n")) }
+            else { e.splice(at, at, s) }
+        }
         .Backspace if at > 0 => e.splice(std.text.prev_grapheme(e.text, at), at, "")
         .Delete if at < e.text.len() => e.splice(at, std.text.next_grapheme(e.text, at), "")
         .Left if at > 0 => e.trailing = e.text.len() - std.text.prev_grapheme(e.text, at)
@@ -48,5 +94,6 @@ pub fn Editor.apply(mut e: Editor, key: Key) {
 
 pub fn Editor.take(mut e: Editor) -> str {
     e.trailing = 0
+    e.column = .None
     std.mem.take(mut e.text)
 }

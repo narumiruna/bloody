@@ -36,3 +36,19 @@ test "editor keeps insertion on a cluster boundary and clears cursor state on ta
     e.apply(.Clear)
     assert e.text.is_empty()
 }
+
+test "vertical movement preserves display column through short lines and normalizes pasted breaks" {
+    let e = Editor.new()
+    e.apply(.Text("界e\u{301}x\r\n\rabc"))
+    assert e.text == "界e\u{301}x\n\nabc"
+    assert e.move_line(true) && e.move_line(true)
+    assert !e.move_line(true)
+    e.apply(.Text("!"))
+    assert e.text == "界e\u{301}!x\n\nabc"
+    e.apply(.Left)
+    e.apply(.Left)
+    assert e.move_line(false) && e.move_line(false)
+    assert !e.move_line(false)
+    e.apply(.Text("?"))
+    assert e.text == "界e\u{301}!x\n\nab?c"
+}

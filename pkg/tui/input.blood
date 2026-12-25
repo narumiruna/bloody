@@ -39,27 +39,73 @@ priv fn sequence(code: str) -> Option<Key> {
         "\x1b[6~" => .Some(.PageDown)
         "\x1b[27;5;99~" => .Some(.Interrupt)
         "\x1b[27u" => .Some(.Escape)
-        "\x1b[13;2u" | "\x1b[27;2;13~" => .Some(.ShiftEnter)
-        "\x1b[13;3u" | "\x1b[27;3;13~" => .Some(.AltEnter)
-        _ => ctrl_shortcut(code)
+        "\x1b[27;2;13~" => .Some(.ShiftEnter)
+        "\x1b[27;3;13~" => .Some(.AltEnter)
+        _ => extended_key(code)
     }
 }
 
-priv fn ctrl_shortcut(code: str) -> Option<Key> {
-    if !code.starts_with("\x1b[") || !code.ends_with("u") { return .None }
-    let fields = std.text.split_once(code[2..code.len()-1], ";") ?? return .None
-    if fields.before.is_empty() || fields.after.is_empty() { return .None }
-    let modifiers = fields.after.split(":")
-    // Kitty encodes modifiers as 1 + flags. Ignore Caps Lock and Num Lock.
+// Kitty encodes modifiers as 1 + flags, optionally followed by an event type.
+priv fn extended_key(code: str) -> Option<Key> {
+    if !code.starts_with("\x1b[") || code.len() < 4 { return .None }
+    let final = code[code.len()-1..code.len()]
+    let fields = code[2..code.len()-1].clone().split(";")
+    if fields.len() > 2 || fields[0].is_empty() { return .None }
+    let params = if fields.len() == 2 { fields[1].clone() } else { "1" }
+    let modifiers = params.split(":")
+    if modifiers.len() > 2 { return .None }
+    let event = if modifiers.len() == 2 { modifiers[1] } else { "1" }
+    if event != "1" && event != "2" { return .None }
+    // Ignore Caps Lock and Num Lock, but not other modifiers.
     let flags = std.num.parse_u64(modifiers[0]) ?? return .None
-    if flags != 5 && flags != 69 && flags != 133 && flags != 197 { return .None }
-    // Only key presses, not repeats or releases: a second interrupt can exit bd.
-    if modifiers.len() > 1 && (modifiers.len() != 2 || modifiers[1] != "1") { return .None }
-    match fields.before.split(":")[0] {
+    if flags == 0 || flags > 256 { return .None }
+    let mod_key = (flags - 1) % 64
+    let key = fields[0]
+    if mod_key == 0 {
+        if key == "1" {
+            return match final {
+                "A" => .Some(.Up)
+                "B" => .Some(.Down)
+                "C" => .Some(.Right)
+                "D" => .Some(.Left)
+                "H" => .Some(.Home)
+                "F" => .Some(.End)
+                _ => .None
+            }
+        }
+        if final == "~" {
+            return match key {
+                "3" => .Some(.Delete)
+                "5" => .Some(.PageUp)
+                "6" => .Some(.PageDown)
+                _ => .None
+            }
+        }
+        if final != "u" { return .None }
+        if event == "1" && key == "27" { return .Some(.Escape) }
+        if event == "1" && key == "13" { return .Some(.Enter) }
+        if event == "1" && key == "9" { return .Some(.Tab) }
+        return match key {
+            "57350" => .Some(.Left)
+            "57351" => .Some(.Right)
+            "57352" => .Some(.Up)
+            "57353" => .Some(.Down)
+            "127" => .Some(.Backspace)
+            _ => .None
+        }
+    }
+    // Never repeat commands: a second interrupt can exit bd.
+    if final != "u" || event != "1" { return .None }
+    if key == "13" && mod_key == 1 { return .Some(.ShiftEnter) }
+    if key == "13" && mod_key == 2 { return .Some(.AltEnter) }
+    if mod_key != 4 { return .None }
+    match key.split(":")[0] {
         "97" => .Some(.Home)
+        "98" => .Some(.Left)
         "99" => .Some(.Interrupt)
         "100" => .Some(.Eof)
         "101" => .Some(.End)
+        "102" => .Some(.Right)
         "111" => .Some(.ToggleTools)
         "117" => .Some(.Clear)
         _ => .None
@@ -156,9 +202,11 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
         k.after_cr = b == 13
         match b {
             1 => keys.push(.Home)
+            2 => keys.push(.Left)
             3 => keys.push(.Interrupt)
             4 => keys.push(.Eof)
             5 => keys.push(.End)
+            6 => keys.push(.Right)
             8 | 127 => keys.push(.Backspace)
             9 => keys.push(.Tab)
             10 | 13 => keys.push(.Enter)

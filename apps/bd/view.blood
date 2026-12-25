@@ -136,6 +136,14 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
     out
 }
 
+priv fn editing(app: App) -> bool {
+    app.screen is .Chat || app.screen is .ApiKey || app.screen is .Callback
+}
+
+priv fn available_rows(rows: u64) -> u64 {
+    if rows >= 10 { rows - 2 } else if rows >= 3 { rows - 1 } else { rows }
+}
+
 // Paint one bounded frame. Drop decoration, then chrome, before the active field.
 priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
     app.cols = width
@@ -144,9 +152,9 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
     let rows: u64 = if height_hint == 0 { 24 } else { height_hint }
     let out = "\x1b[?25l\x1b[0m\x1b[2J"
     let cells = cols - 1
-    let top: u64 = if rows >= 10 { 3 } else if rows >= 3 { 2 } else { 1 }
-    let available = rows + 1 - top
-    let editing = app.screen is .Chat || app.screen is .ApiKey || app.screen is .Callback
+    let available = available_rows(rows)
+    let top = rows + 1 - available
+    let editing = editing(app)
     let controls = if suggesting(app) && available == 2 { 1 }
         else if editing { std.num.min(2, available) }
         else { std.num.min(available, app.menu.labels.len() + 3) }

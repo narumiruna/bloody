@@ -6,10 +6,26 @@ pub struct Menu {
     pub index: u64 = 0
 }
 
+// Title, footer and spacer appear at two, three and five rows respectively.
+pub fn Menu.page_size(m: Menu, rows: u64) -> u64 {
+    let chrome: u64 = if rows >= 5 { 3 } else if rows >= 3 { 2 } else if rows >= 2 { 1 } else { 0 }
+    std.num.min(m.labels.len(), rows - chrome)
+}
+
+pub fn Menu.scroll(mut m: Menu, up: bool, step: u64) {
+    if m.labels.is_empty() { return }
+    let last = m.labels.len() - 1
+    m.index = std.num.min(m.index, last)
+    if up { m.index -= std.num.min(step, m.index) }
+    else { m.index += std.num.min(step, last - m.index) }
+}
+
 pub fn Menu.apply(mut m: Menu, key: Key) {
     if m.labels.is_empty() { return }
     let last = m.labels.len() - 1
     match key {
+        .Home => m.index = 0
+        .End => m.index = last
         .Up => m.index = if m.index == 0 || m.index > last { last } else { m.index - 1 }
         .Down => m.index = if m.index >= last { 0 } else { m.index + 1 }
         _ => {}
@@ -35,7 +51,7 @@ pub fn Menu.render(m: Menu, cols: u64, rows: u64) -> str {
 
     // Keep the selection in view; sacrifice spacing and hints before the current item.
     let footer: u64 = if rows >= 3 { 1 } else { 0 }
-    let count = std.num.min(m.labels.len(), rows - below - footer)
+    let count = m.page_size(rows)
     let selected = std.num.min(m.index, m.labels.len() - 1)
     let center = if selected > count / 2 { selected - count / 2 } else { 0 }
     let start = std.num.min(center, m.labels.len() - count)
