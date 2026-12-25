@@ -7,6 +7,8 @@ priv struct Settings {
     model: str = ""
     approval: coding_agent.Approval = .Yolo
     debug: bool = false
+    @std.Json(omit_empty)
+    thinking: Option<ai.Effort> = .None
 }
 
 @derive(Copy, Show)
@@ -107,7 +109,7 @@ priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Storag
     // Preferences are available before sign-in, but an empty object is invalid.
     if settings.provider.is_empty() && settings.model.is_empty() {
         let fields = std.json.Cursor.new(json)
-        if (try fields.field("approval")).is_err() && (try fields.field("debug")).is_err() { fail .InvalidSettings }
+        if (try fields.field("approval")).is_err() && (try fields.field("debug")).is_err() && settings.thinking.is_none() { fail .InvalidSettings }
     } else {
         let _ = settings_provider(settings)?
     }
@@ -130,11 +132,12 @@ priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails {
     if old.approval != settings.approval { fail .ApprovalChanged }
     let next = settings.clone()
     next.debug = old.debug
+    next.thinking = old.thinking
     write_private("$root/settings.json", std.json.encode(next), .SettingsNotSynced)?
 }
 
 @derive(Copy)
-priv enum Preference { Approval(coding_agent.Approval), Debug(bool) }
+priv enum Preference { Approval(coding_agent.Approval), Debug(bool), Thinking(Option<ai.Effort>) }
 
 priv fn save_preference(dir: str, preference: Preference) needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
@@ -145,6 +148,7 @@ priv fn save_preference(dir: str, preference: Preference) needs { std.sys.Fs } f
     match preference {
         .Approval(value) => next.approval = value
         .Debug(value) => next.debug = value
+        .Thinking(value) => next.thinking = value
     }
     let path = "$root/settings.json"
     if (try write_private(path, std.json.encode(next), .SettingsNotSynced)) is .Err(e) {
@@ -210,6 +214,7 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
     // A different session may have changed logging since this one started.
     let next = settings.clone()
     next.debug = old.debug
+    next.thinking = old.thinking
     let auth = read_auth(root)?
     let previous = auth.remove(settings.provider)
     auth.insert(settings.provider.clone(), credential.clone())

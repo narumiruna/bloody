@@ -33,8 +33,17 @@ pub struct Usage {
     pub total_tokens: Option<u64>
 }
 
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Effort { Low, Medium, High, Xhigh }
+
+@derive(std.Json)
+priv struct Reasoning { effort: Effort }
+
 @derive(std.Json)
 priv struct Body {
+    @std.Json(omit_empty)
+    reasoning: Option<Reasoning> = .None
     model: str
     input: Vec<Input>
     stream: bool
@@ -150,7 +159,7 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
     trimmed
 }
 
-priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false) -> (Request, Set<str>, bool)
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
@@ -175,6 +184,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
         }
     }
     let body = Body { model: model.id.clone(), input: [], stream: model.provider is .OpenAICodex }
+    if effort is .Some(level) { body.reasoning = .Some(Reasoning { effort: level }) }
     if model.provider is .OpenAICodex {
         // Keep developer messages in their original positions in the conversation.
         body.instructions = "Follow the instructions in the conversation."
@@ -250,9 +260,9 @@ priv fn reserve_inputs(mut body: Body, mut req: Request, input: [Item], start: u
     curl_config(req).len()
 }
 
-priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false) -> Completion
+priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None) -> Completion
     needs { Transport, std.sys.Clock } fails { Error } {
-    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history)?
+    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort)?
     let raw = Transport.post(req)?
     let result = try {
         match model.provider {
@@ -274,9 +284,9 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
 }
 
 /// Set fit_history for agent sessions with an initial developer prompt.
-pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false) -> Completion
+pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    provide { Curl } { respond_with(model, credential, input, tools, fit_history)? }
+    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort)? }
 }
 
 priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion

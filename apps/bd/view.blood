@@ -8,7 +8,7 @@ priv fn status(app: App) -> str {
     if app.screen is .ApiKey { return "OpenAI API key (hidden)  ·  Enter save  ·  Esc cancel" }
     if app.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
     if app.binding.is_none() { return "/login to sign in  ·  /settings" }
-    "${app.settings.provider} / ${app.settings.model}"
+    "${app.settings.provider} / ${app.settings.model}  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
 }
 
 priv fn bar(left: str, right: str, cells: u64) -> str {
@@ -34,14 +34,19 @@ priv fn header(app: App, cells: u64) -> str {
 priv fn footer(app: App, cells: u64) -> str {
     let info = status(app)
     if app.screen != .Chat { return tui.label(info, cells) }
+    let thinking = "Thinking: ${thinking_name(effective_thinking(app.settings))}"
     if app.session.busy() {
         let progress = "Working…  ·  $info"
         let hints = "${app.session.queued()} queued  ·  Enter steer  ·  Alt+Enter follow-up  ·  Ctrl+C stop"
         if cells >= std.text.str_width(progress) + std.text.str_width(hints) + 2 { return bar(progress, hints, cells) }
         let compact = "${app.session.queued()} queued  ·  Ctrl+C stop"
         if cells >= std.text.str_width(progress) + std.text.str_width(compact) + 2 { return bar(progress, compact, cells) }
+        let short = "Working…  ·  $thinking"
+        if cells >= std.text.str_width(short) + std.text.str_width(compact) + 2 { return bar(short, compact, cells) }
+        if cells >= std.text.str_width(short) + 13 && app.session.queued() == 0 { return bar(short, "Ctrl+C stop", cells) }
         return tui.label("Working…  ·  $compact", cells)
     }
+    if app.binding.is_some() && cells < std.text.str_width(info) { return bar(app.settings.model, thinking, cells) }
     let keys = if suggesting(app) { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
         else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
         else { "PgUp/PgDn scroll  ·  Ctrl+O tools  ·  / commands" }
@@ -96,7 +101,7 @@ priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
         lines.push("")
     } else if room >= 3 { lines.push("bd") }
     if room >= 2 { lines.push("What would you like to build?") }
-    if room >= 1 { lines.push("/model    /settings    /login    /reload    /resumes    /new") }
+    if room >= 1 { lines.push("/model    /settings    /thinking    /login    /reload    /resumes    /new") }
     if logo { lines.push("") }
     if show_files { lines.push(if cells >= 43 { "Project files can be changed automatically." } else { "Auto-edit: on" }) }
     for i in 0..count { lines.push(warning[i].clone()) }
@@ -120,6 +125,7 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
         let name = menu.labels[i]
         let description = match name {
             "/model" => "Choose model"
+            "/thinking" => "Choose thinking level"
             "/settings" => "View settings"
             "/reload" => "Reload settings"
             "/resumes" => "Resume a saved conversation"

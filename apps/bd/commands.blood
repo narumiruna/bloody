@@ -10,7 +10,7 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
-    for name in ["/model", "/settings", "/login", "/reload", "/resumes", "/new"] {
+    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
 }
@@ -33,8 +33,9 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/reload" => reload_settings(mut app)
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
+            "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /settings  /reload  /resumes  /new")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resumes  /new")
         }
         return
     }
@@ -71,6 +72,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
             let id = app.menu.labels[index].clone()
             select_model(mut app, id)
         }
+        .Thinking => select_thinking(mut app, index)
         .Settings => {
             if index + 1 == app.menu.labels.len() { debug_menu(mut app) }
             else if index + 2 == app.menu.labels.len() { approval_menu(mut app) }

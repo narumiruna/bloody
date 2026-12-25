@@ -341,7 +341,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
    - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
-2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. `/settings` shows the sign-in method, model, Bash approval mode and debug mode. It opens the same model picker.
+2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. Use `/thinking` to choose a reasoning effort. The footer shows the active level. `default` leaves effort up to the provider. bd remembers your choice and uses the default when a model lacks that level. `/settings` shows the sign-in method, model, Bash approval mode and debug mode. It opens the same model picker.
 3. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
 
 | Key | Behavior |

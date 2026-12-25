@@ -149,7 +149,7 @@ Example:
                 1
             }
             StorageError.InvalidSettings => {
-                std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false.")
+                std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. Optional thinking levels: low, medium, high, xhigh.")
                 1
             }
             StorageError.UnsafePermissions => {

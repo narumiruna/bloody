@@ -172,3 +172,16 @@ test "empty images and images outside user messages are rejected before transpor
         assert Probe.requests().is_empty()
     }
 }
+
+test "reasoning effort is opt-in on both Responses endpoints" {
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            let model = p.model("gpt-6.1-sol")?
+            let credential = if p == .OpenAICodex { oauth() } else { key() }
+            let (plain, _, _) = request(model, credential, [], [])?
+            assert !plain.body.contains("reasoning")
+            let (custom, _, _) = request(model, credential, [], [], true, .Some(.Xhigh))?
+            assert custom.body.contains(r#""reasoning":{"effort":"xhigh"}"#)
+        }
+    }
+}

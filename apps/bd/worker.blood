@@ -1,7 +1,7 @@
 namespace bd
 
 priv enum Job {
-    Model { model: ai.Model, input: Vec<ai.Item>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
+    Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
     Tool { call: ai.Call, approval: coding_agent.Approval }
     Login { login: ai.Login, callback: str }
 }
@@ -50,11 +50,11 @@ priv fn explain(e: ai.Error) -> str {
 
 priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
-        .Model { model, input, binding, approval } => {
+        .Model { model, effort, input, binding, approval } => {
             let credential = current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            match try ai.respond(model, credential, input, coding_agent.tools(approval), true) {
+            match try ai.respond(model, credential, input, coding_agent.tools(approval), true, effort) {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(e)
             }
@@ -134,7 +134,7 @@ priv fn schedule(mut app: App) {
                 return
             }
             app.job = .Some(.Model {
-                model, input: app.session.history.clone(), binding: app.binding, approval: app.settings.approval
+                model, effort: effective_thinking(app.settings), input: app.session.history.clone(), binding: app.binding, approval: app.settings.approval
             })
         }
         .Tool(call) => {

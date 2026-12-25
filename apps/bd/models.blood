@@ -66,6 +66,7 @@ priv fn reload_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
     }
     app.settings.model = next.model.clone()
     app.settings.approval = next.approval
+    app.settings.thinking = next.thinking
     line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(next.approval)} · Debug: ${debug_name(next.debug)}")
     apply_debug(mut app, next.debug)
 }
@@ -102,4 +103,48 @@ priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
     }
     app.settings = move next
     line(mut app, "  model  ", id)
+}
+
+priv fn thinking_levels(model: str) -> Vec<Option<ai.Effort>> {
+    let levels: Vec<Option<ai.Effort>> = [.None]
+    if model.starts_with("gpt-4") || model == "chat-latest" { return levels }
+    if !model.ends_with("-pro") { levels.push(.Some(.Low)) }
+    levels.push(.Some(.Medium))
+    levels.push(.Some(.High))
+    if model != "gpt-5.1" { levels.push(.Some(.Xhigh)) }
+    levels
+}
+
+priv fn effective_thinking(settings: Settings) -> Option<ai.Effort> {
+    if thinking_levels(settings.model).contains(settings.thinking) { settings.thinking } else { .None }
+}
+
+priv fn thinking_name(level: Option<ai.Effort>) -> str {
+    match level {
+        .None => "default"
+        .Some(.Low) => "low"
+        .Some(.Medium) => "medium"
+        .Some(.High) => "high"
+        .Some(.Xhigh) => "xhigh"
+    }
+}
+
+priv fn thinking_menu(mut app: App) {
+    let labels: Vec<str> = []
+    let index: u64 = 0
+    for level in thinking_levels(app.settings.model) {
+        if level == app.settings.thinking { index = labels.len() }
+        labels.push(thinking_name(level))
+    }
+    choose(mut app, .Thinking, "Thinking level", move labels, index)
+}
+
+priv fn select_thinking(mut app: App, index: u64) needs { std.sys.Fs } {
+    let level = thinking_levels(app.settings.model)[index]
+    if (try save_preference(app.dir, .Thinking(level))) is .Err(e) {
+        line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save thinking level: $e. Check ~/.bd/settings.json." })
+        return
+    }
+    app.settings.thinking = level
+    line(mut app, "  thinking  ", thinking_name(level))
 }

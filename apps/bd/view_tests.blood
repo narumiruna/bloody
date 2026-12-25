@@ -29,7 +29,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels == ["/model", "/settings", "/login", "/reload", "/resumes", "/new"]
+        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/new"]
         on_key(mut app, .Up)
         assert frame(mut app, 50, 4).contains("→ /new")
         on_key(mut app, .Down)
@@ -234,7 +234,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     assert view.contains("\x1b[47;1H\x1b[48;2;56;52;72m")
     app.editor.apply(.Text("/"))
     complete(mut app)
-    let slash = frame(mut app, 40, 13)
+    let slash = frame(mut app, 40, 14)
     assert slash.contains("\x1b[5;1H\x1b[38;2;54;57;70m─") && slash.contains("\x1b[6;1H")
 }
 
@@ -328,7 +328,7 @@ test "movement keeps slash selection and picker navigation stays in the picker" 
         let app = sample_app()
         on_key(mut app, .Text("/"))
         on_key(mut app, .PageDown)
-        assert app.suggestions.index == 5
+        assert app.suggestions.index == app.suggestions.labels.len() - 1
         on_key(mut app, .PageUp)
         on_key(mut app, .WheelDown)
         on_key(mut app, .Left)
@@ -347,5 +347,31 @@ test "movement keeps slash selection and picker navigation stays in the picker" 
         on_key(mut app, .End)
         on_key(mut app, .PageUp)
         assert app.menu.index == 0
+    }
+}
+test "/thinking saves the selected level and shows the effective effort while working" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_settings(app.dir, app.settings)?
+        assert frame(mut app, 80, 24).contains("Thinking: default")
+        on_key(mut app, .Text("/thi"))
+        on_key(mut app, .Enter)
+        assert app.screen is .Thinking && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert load_settings(app.dir)?.thinking == .Some(.Low)
+        submit(mut app, "/thinking", false)
+        assert app.menu.index == 1
+        on_key(mut app, .Escape)
+        select_model(mut app, "gpt-4o")
+        assert frame(mut app, 80, 24).contains("Thinking: default")
+        select_model(mut app, "gpt-5.4")
+        submit(mut app, "task", false)
+        assert frame(mut app, 80, 24).contains("Thinking: low")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { effort: .Some(.Low), .. })
     }
 }

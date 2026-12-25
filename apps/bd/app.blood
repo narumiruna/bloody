@@ -1,7 +1,7 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Login, ApiKey, Callback, Models, Settings, Approval, Debug, Resumes }
+priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Approval, Debug, Resumes }
 
 priv struct App {
     dir: str
