@@ -319,6 +319,8 @@ CI runs the same transcripts on native and WASI workers, including restoring pla
 
 ## Development
 
+To run `blood check` and `blood lint` on the whole workspace before each commit, run `prek install` once from the repository root. Run `prek run --all-files` to check the workspace manually.
+
 Rebuild both executables as in [Quick start](#quick-start) before running the integration tests. They inspect Linux `/proc`. Like [CI](.github/workflows/ci.yml), disable cached test results so changes to the binaries and example scripts take effect.
 
 ```sh

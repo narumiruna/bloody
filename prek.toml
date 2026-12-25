@@ -1,0 +1,18 @@
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "blood-check"
+name = "blood check"
+entry = "blood check"
+language = "system"
+pass_filenames = false
+always_run = true
+
+[[repos.hooks]]
+id = "blood-lint"
+name = "blood lint"
+entry = "blood lint"
+language = "system"
+pass_filenames = false
+always_run = true
