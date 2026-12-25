@@ -10,6 +10,7 @@ priv struct App {
     settings: Settings
     debug_warned: bool = false
     session: agent.Session = agent.Session.new(coding_agent.prompt())
+    journal: Journal = Journal {}
     screen: Screen = .Chat
     editor: tui.Editor = tui.Editor.new()
     sent: Vec<str> = []

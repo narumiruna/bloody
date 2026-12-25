@@ -49,7 +49,7 @@ test "/new clears the conversation and recall history but keeps the account and 
 }
 
 test "busy commands do not alter model, steers and follow-ups are cancelled on failure" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let app = sample_app()
         submit(mut app, "read first", false)
         schedule(mut app)
@@ -67,7 +67,7 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
 }
 
 test "YOLO and project files run without a menu and return one result per call" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let app = sample_app()
         submit(mut app, "change", false)
         schedule(mut app)
@@ -146,7 +146,7 @@ test "summaries validate the active schema and never print file bodies or invali
 }
 
 test "only replies render Markdown; queued input survives the running Bash preview" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let app = sample_app()
         submit(mut app, "**文字**", false)
         schedule(mut app)
@@ -224,5 +224,39 @@ test "read passes original image bytes through the worker to the next model requ
             assert input[3] is .ImageOutput { call_id: "pic", output, image } &&
                 output == "Read image file screenshot [image/png]" && image.format == .Png && image.data == bytes
         }?
+    }
+}
+
+test "/reload applies saved settings only while idle and preserves the conversation" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let path = "${app.dir}/settings.json"
+        let next = key_settings()
+        next.approval = .Auto
+        next.debug = true
+        write_private(path, std.json.encode(next))?
+        submit(mut app, "first", false)
+        submit(mut app, "/reload", false)
+        assert app.settings.approval is .Yolo
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
+        schedule(mut app)
+        let count = app.session.history.len()
+        on_key(mut app, .Text("/rel"))
+        on_key(mut app, .Enter)
+        assert app.settings == next && app.binding.is_some()
+        assert app.session.history.len() == count && !app.session.busy()
+        assert app.sent == ["first"] && app.transcript.contains("Settings reloaded")
+        write_private(path, "{}")?
+        submit(mut app, "/reload", false)
+        assert app.settings == next && app.transcript.contains("InvalidSettings")
+        write_private(path, std.json.encode(account_settings()))?
+        submit(mut app, "/reload", false)
+        assert app.settings == next && app.transcript.contains("Provider changed")
     }
 }

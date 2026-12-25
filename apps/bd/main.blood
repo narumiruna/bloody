@@ -25,6 +25,7 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
     for key in keys {
         let hidden = app.screen is .ApiKey || app.screen is .Callback
         on_key(mut app, key)
+        save_session(mut app)
         if app.quit || app.job.is_some() || (busy && app.working.is_empty()) || (hidden && app.screen is .Chat) { return }
     }
     if busy { render(mut app, terminal)? }
@@ -80,6 +81,7 @@ priv fn run(mut app: App) needs {
     log_event(mut app, .Startup)
     while !app.quit {
         schedule(mut app)
+        save_session(mut app)
         if app.job.take() is .Some(job) {
             run_job(mut app, mut terminal, project, job)?
         } else {

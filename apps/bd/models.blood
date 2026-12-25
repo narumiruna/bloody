@@ -42,13 +42,32 @@ priv fn select_debug(mut app: App, enabled: bool) needs { std.sys.Fs, std.sys.Cl
         line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save debug mode: $e. Check ~/.bd/settings.json." })
         return
     }
-    let changed = app.settings.debug != enabled
-    app.settings.debug = enabled
     line(mut app, "  debug  ", debug_name(enabled))
-    if changed && enabled {
+    apply_debug(mut app, enabled)
+}
+
+priv fn apply_debug(mut app: App, enabled: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if app.settings.debug == enabled { return }
+    app.settings.debug = enabled
+    if enabled {
         app.debug_warned = false
         log_event(mut app, .Enabled)
     }
+}
+
+priv fn reload_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    let next = load_settings(app.dir) catch {
+        StorageError.StorageBusy => return line(mut app, "  ! ", BUSY_MESSAGE)
+        e => return line(mut app, "  ! ", "Cannot reload ~/.bd/settings.json: $e. Settings unchanged.")
+    }
+    if next.provider != app.settings.provider {
+        line(mut app, "  ! ", "Provider changed. Settings unchanged. Restart bd to use the new provider.")
+        return
+    }
+    app.settings.model = next.model.clone()
+    app.settings.approval = next.approval
+    line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(next.approval)} · Debug: ${debug_name(next.debug)}")
+    apply_debug(mut app, next.debug)
 }
 
 priv fn approval_menu(mut app: App) {
@@ -74,7 +93,7 @@ priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
         if e is .SettingsNotSynced {
             line(mut app, "  ! ", "Model changed, but bd could not sync ~/.bd. A crash may lose this change.")
         } else if e is .ApprovalChanged {
-            line(mut app, "  ! ", "Bash approval changed in another session. Restart bd.")
+            line(mut app, "  ! ", "Bash approval changed in another session. Use /reload.")
             return
         } else {
             line(mut app, "  ! ", if e is .StorageBusy { BUSY_MESSAGE } else { "Cannot save settings: $e" })

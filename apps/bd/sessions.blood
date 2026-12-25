@@ -1,0 +1,83 @@
+namespace bd
+
+priv struct Journal {
+    name: str = ""
+    file: Option<std.sys.FileId> = .None
+    saved: u64 = 0
+    failed: bool = false
+}
+
+priv fn reset_session(mut app: App) {
+    app.session = agent.Session.new(coding_agent.prompt())
+    app.journal = Journal {}
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum SessionEntry {
+    Message { role: ai.Role, content: str, images: Vec<str> }
+    Call { call_id: str, name: str, arguments: str }
+    Output { call_id: str, output: str }
+    ImageOutput { call_id: str, output: str, image: str }
+}
+
+priv fn image_url(image: ai.Image) -> str {
+    "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
+}
+
+priv fn session_entry(item: ai.Item) -> SessionEntry {
+    match item {
+        .Message(msg) => {
+            let images: Vec<str> = []
+            for image in msg.images { images.push(image_url(image)) }
+            .Message { role: msg.role, content: msg.content.clone(), images }
+        }
+        .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
+        .Output { call_id, output } => .Output { call_id: call_id.clone(), output: output.clone() }
+        .ImageOutput { call_id, output, image } => .ImageOutput {
+            call_id: call_id.clone(), output: output.clone(), image: image_url(image)
+        }
+    }
+}
+
+priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Random } fails { StorageError } {
+    check_config(app)?
+    let root = "${app.dir}/sessions"
+    if app.journal.file.is_none() {
+        if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
+        let id = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail .StorageUnavailable, .UrlNoPad)
+        app.journal.name = "$id.jsonl"
+    }
+    let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move dir)
+    check_dir(std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable)?
+    let path = "${directory_path(dir)}/${app.journal.name}"
+    let pin = if app.journal.file.is_none() {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? fail .StorageUnavailable
+    } else {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move pin)
+    let fd = private_append_fd(path, pin)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let id = (std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+    if app.journal.file is .Some(previous) {
+        if previous != id { fail .UnsafePermissions }
+    }
+    app.journal.file = .Some(id)
+    while app.journal.saved < app.session.history.len() {
+        let entry = session_entry(app.session.history[app.journal.saved])
+        std.sys.Fs.write_all(fd, "${std.json.encode(entry)}\n") ?? fail .StorageUnavailable
+        app.journal.saved += 1
+    }
+}
+
+priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Random } {
+    // Don't create a file for the initial developer prompt alone.
+    if app.journal.failed || app.session.history.len() <= 1 || app.journal.saved == app.session.history.len() { return }
+    if (try append_session(mut app)).is_err() {
+        // A write may have left a partial line. Never append after a failure.
+        app.journal.failed = true
+        line(mut app, "  ! ", "Cannot save this conversation to ~/.bd/sessions/. Continuing without saving.")
+    }
+}

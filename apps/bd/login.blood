@@ -34,16 +34,16 @@ priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { st
         if e is .LoginUncertain {
             app.binding = .None
             app.settings = Settings { approval: app.settings.approval, debug: app.settings.debug }
-            app.session = agent.Session.new(coding_agent.prompt())
+            reset_session(mut app)
         }
         if e is .StorageBusy { line(mut app, "  ! ", BUSY_MESSAGE) }
-        else if e is .ApprovalChanged { line(mut app, "  ! ", "Bash approval changed in another session. Restart bd.") }
+        else if e is .ApprovalChanged { line(mut app, "  ! ", "Bash approval changed in another session. Use /reload.") }
         else { line(mut app, "  ! ", "Could not save login: $e. Check ~/.bd and use /login again.") }
         return .StorageError
     }
     app.binding = .Some(identity(credential))
     app.settings = move next
-    app.session = agent.Session.new(coding_agent.prompt())
+    reset_session(mut app)
     if provider is .OpenAI { line(mut app, "  login  ", "Key saved. The first request will check access.") }
     else { line(mut app, "  login  ", "Signed in with OpenAI.") }
     .Ok

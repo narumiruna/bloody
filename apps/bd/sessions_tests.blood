@@ -1,0 +1,57 @@
+namespace bd
+
+test "session journal appends model history once and rotates on /new" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let root = "${app.dir}/sessions"
+        save_session(mut app)
+        assert !std.sys.Fs.exists(root)?
+        submit(mut app, "第一行\nsecond", false)
+        save_session(mut app)
+        let path = "$root/${app.journal.name}"
+        assert app.journal.name.ends_with(".jsonl")
+        assert (std.sys.Fs.lstat(root)?.mode & 0o7777) == 0o700
+        assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
+        let first = std.sys.Fs.read_text(path)?
+        assert first.lines().len() == 2
+        let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
+        app.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
+        app.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
+        submit(mut app, "not sent", true)
+        stop(mut app, "Stopped")
+        save_session(mut app)
+        save_session(mut app)
+        let text = std.sys.Fs.read_text(path)?
+        assert text.starts_with(first) && text.ends_with("\n") && !text.contains("not sent")
+        let lines = text.lines()
+        assert lines.len() == 6
+        assert std.json.decode<SessionEntry>(lines[1])? is .Message { role: .User, content, .. } && content == "第一行\nsecond"
+        assert std.json.decode<SessionEntry>(lines[2])? is .Message { role: .Assistant, .. }
+        assert std.json.decode<SessionEntry>(lines[3])? is .Call { call_id, .. } && call_id == "a"
+        assert std.json.decode<SessionEntry>(lines[4])? is .ImageOutput { image, .. } && image == "data:image/png;base64,AQID"
+        submit(mut app, "/new", false)
+        submit(mut app, "next", false)
+        save_session(mut app)
+        assert std.sys.Fs.read_text(path)? == text
+        assert std.sys.Fs.read_text("$root/${app.journal.name}")?.lines().len() == 2
+    }
+}
+
+test "session journal rejects symlink directories without stopping chat" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        std.sys.Fs.symlink(app.dir, "${app.dir}/sessions")?
+        submit(mut app, "hello", false)
+        save_session(mut app)
+        assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
+        assert !std.sys.Fs.exists("${app.dir}/${app.journal.name}")?
+    }
+}

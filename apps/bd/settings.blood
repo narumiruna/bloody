@@ -269,3 +269,18 @@ priv fn current_credential(dir: str, provider: ai.Provider, binding: Option<[u8;
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StorageError } {
     current_credential_with(dir, provider, binding) { old => try ai.refresh(old) }?
 }
+
+priv fn private_append_fd(path: str, pin: std.os.Fd) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    let st = std.sys.Fs.stat_fd(pin) ?? fail .StorageUnavailable
+    check_private(st)?
+    let id = st.file_id() ?? fail .UnsafePermissions
+    // Append follows links. Reopen only the pinned regular file, never the original name.
+    let fd = std.sys.Fs.open(directory_path(pin), .Append) ?? fail .StorageUnavailable
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let target = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(target)?
+    let current = std.sys.Fs.lstat(path) ?? fail .StorageUnavailable
+    check_private(current)?
+    if target.file_id() != .Some(id) || current.file_id() != .Some(id) { fail .UnsafePermissions }
+    move fd
+}

@@ -102,17 +102,8 @@ priv fn append_debug(app: App, entry: DebugLine) needs { std.sys.Fs } fails { St
     let path = "${app.dir}/debug.log"
     let pin = pin_log(path)?
     defer std.sys.Fs.close_quiet(move pin)
-    let st = std.sys.Fs.stat_fd(pin) ?? fail .StorageUnavailable
-    check_private(st)?
-    let id = st.file_id() ?? fail .UnsafePermissions
-    // Append follows links. Reopen only the pinned regular file, never the original name.
-    let fd = std.sys.Fs.open(directory_path(pin), .Append) ?? fail .StorageUnavailable
+    let fd = private_append_fd(path, pin)?
     defer std.sys.Fs.close_quiet(move fd)
-    let target = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
-    check_private(target)?
-    let current = std.sys.Fs.lstat(path) ?? fail .StorageUnavailable
-    check_private(current)?
-    if target.file_id() != .Some(id) || current.file_id() != .Some(id) { fail .UnsafePermissions }
     std.sys.Fs.write_all(fd, "${std.json.encode(entry)}\n") ?? fail .StorageUnavailable
 }
 

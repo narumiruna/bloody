@@ -10,12 +10,12 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
-    for name in ["/model", "/settings", "/login", "/new"] {
+    for name in ["/model", "/settings", "/login", "/reload", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
 }
 
-priv fn submit(mut app: App, text: str, follow: bool) {
+priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock } {
     if text.is_empty() { return }
     app.transcript.follow()
     if text.starts_with("/") {
@@ -25,14 +25,15 @@ priv fn submit(mut app: App, text: str, follow: bool) {
         }
         match text {
             "/new" => {
-                app.session = agent.Session.new(coding_agent.prompt())
+                reset_session(mut app)
                 app.transcript = tui.Transcript.new()
                 app.sent.clear()
             }
+            "/reload" => reload_settings(mut app)
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /settings  /new")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /settings  /reload  /new")
         }
         return
     }
