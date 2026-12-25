@@ -1,0 +1,288 @@
+namespace bloody
+
+// Compiler-only hints share child indices. A use of a literal checks only
+// its immediate children; shared values never expand into a tree here.
+priv struct Shape {
+    keys: Vec<str> = []
+    items: Vec<Hint>
+    json: bool = true
+    strings: bool = true
+}
+
+@derive(Copy)
+priv struct Outcomes { value: Hint, reason: Hint }
+
+priv fn literal_hint(mut p: Parser, kind: Kind, move items: Vec<Hint>, keys: Vec<str> = []) -> Hint {
+    let json = true
+    let strings = true
+    for item in items {
+        json = json && accepts_argument(p, item, .Json)
+        strings = strings && accepts_argument(p, item, .Str)
+    }
+    let index = p.shapes.len()
+    p.shapes.push(Shape { keys: keys.clone(), items: move items, json, strings })
+    .Literal { kind, index }
+}
+
+priv fn list_hint(mut p: Parser, item: Hint) -> Hint {
+    let index = p.results.len()
+    p.results.push(item)
+    .List(index)
+}
+
+// Alternatives are flat. Project fields only when read. Never denotes an
+// impossible outcome; Dynamic denotes an outcome only known at runtime.
+priv fn alternatives(mut p: Parser, items: Vec<Hint>) -> Hint {
+    let choices: Vec<Hint> = []
+    let data = false
+    for item in items {
+        if item == .Never { continue }
+        if item == .Dynamic { return .Dynamic }
+        // A container of handles is iterable even when it is not serializable.
+        data = data || item is .Literal | .List | .Choice { data: true, .. } || accepts_argument(p, item, .Json)
+        if item is .Choice { index, .. } {
+            for value in p.shapes[index].items {
+                if !choices.contains(value) { choices.push(value) }
+            }
+        } else if !choices.contains(item) { choices.push(item) }
+        if choices.len() > MAX_ITEMS + 1 { return .Dynamic }
+    }
+    if choices.is_empty() { return .Never }
+    if choices.len() == 1 { return choices[0] }
+    let index = p.shapes.len()
+    p.shapes.push(Shape { items: move choices })
+    .Choice { index, data }
+}
+
+priv fn future_hint(mut p: Parser, value: Hint, reason: Hint = .Dynamic) -> Hint {
+    let index = p.outcomes.len()
+    p.outcomes.push(Outcomes { value, reason })
+    .Future(index)
+}
+
+priv fn combine_outcomes(mut p: Parser, paths: Vec<Outcomes>) -> Outcomes {
+    let value = alternatives(mut p, [path.value for path in paths])
+    let reason = alternatives(mut p, [path.reason for path in paths])
+    Outcomes { value, reason }
+}
+
+priv fn outcomes(mut p: Parser, item: Hint) -> Outcomes {
+    if item is .Future(i) { return p.outcomes[i] }
+    if item is .Dynamic | .KitField { return Outcomes { value: .Dynamic, reason: .Dynamic } }
+    if item is .Choice { index, .. } {
+        let paths: Vec<Outcomes> = []
+        for option in p.shapes[index].items.clone() { paths.push(outcomes(mut p, option)) }
+        return combine_outcomes(mut p, paths)
+    }
+    Outcomes { value: item, reason: .Never }
+}
+
+priv fn field_hint(mut p: Parser, receiver: Hint, key: str) -> Hint {
+    if receiver == .Kit {
+        if key == "promise" { return future_hint(mut p, .Dynamic) }
+        return if key == "resolve" || key == "reject" { .Resolver } else { .Undefined }
+    }
+    if receiver is .Choice { index, .. } {
+        let fields: Vec<Hint> = []
+        for item in p.shapes[index].items.clone() { fields.push(field_hint(mut p, item, key)) }
+        return alternatives(mut p, fields)
+    }
+    if receiver is .Literal { kind: .Object, index } {
+        for i in 0..p.shapes[index].keys.len() {
+            if p.shapes[index].keys[i] == key { return p.shapes[index].items[i] }
+        }
+        return .Undefined
+    }
+    if receiver is .Settled(index) {
+        let result = p.outcomes[index]
+        if key == "status" { return .Plain(.Str) }
+        if key == "value" && result.value != .Never {
+            if result.reason == .Never { return result.value }
+            return alternatives(mut p, [result.value, .Undefined])
+        }
+        if key == "reason" && result.reason != .Never {
+            if result.value == .Never { return result.reason }
+            return alternatives(mut p, [result.reason, .Undefined])
+        }
+        return .Undefined
+    }
+    if receiver is .Aggregate(i) {
+        if key == "errors" { return p.results[i] }
+        if key == "name" || key == "message" { return .Plain(.Str) }
+    }
+    if receiver is .Plain(.Json) | .Plain(.Object) { return .Plain(.Json) }
+    if key == "length" && receiver is .List | .Literal { kind: .Array, .. } | .Plain(.Array) | .Plain(.Strings) | .Plain(.Str) | .Text(_) {
+        return .Plain(.I32)
+    }
+    if receiver == .Dynamic { return .Dynamic }
+    if key == "name" && receiver is .Plain(.Str) | .Text(_) { return .Plain(.Json) }
+    .Undefined
+}
+
+priv fn item_hint(mut p: Parser, source: Hint) -> Hint {
+    if source is .Choice { index, .. } {
+        let items: Vec<Hint> = []
+        for option in p.shapes[index].items.clone() { items.push(item_hint(mut p, option)) }
+        return alternatives(mut p, items)
+    }
+    match source {
+        .Literal { kind: .Array, index } => alternatives(mut p, p.shapes[index].items.clone())
+        .List(index) => p.results[index]
+        .Plain(.Strings) | .Plain(.Str) | .Text(_) => .Plain(.Str)
+        .Plain(.Json) | .Plain(.Array) => .Plain(.Json)
+        _ => .Dynamic
+    }
+}
+
+priv fn index_hint(mut p: Parser, receiver: Hint, key: Hint, start: u64) -> Hint {
+    if key is .Text(pc) && p.program.code[pc] is .Push(.Text(text)) {
+        let name = text.clone()
+        return field_hint(mut p, receiver, name)
+    }
+    if receiver is .Choice { index, .. } {
+        let fields: Vec<Hint> = []
+        for item in p.shapes[index].items.clone() { fields.push(index_hint(mut p, item, key, start)) }
+        return alternatives(mut p, fields)
+    }
+    if receiver is .Plain(.Json) | .Plain(.Object) | .Plain(.Array) { return .Plain(.Json) }
+    if receiver == .Kit { return .KitField }
+    if receiver is .Literal { kind: .Object, index } {
+        let possible = p.shapes[index].items.clone()
+        possible.push(.Undefined)
+        return alternatives(mut p, possible)
+    }
+    if key is .Plain(.I32) | .Plain(.U64) | .Integer {
+        if receiver is .Literal { kind: .Array, index } && p.program.code.len() == start + 1 {
+            let constant: Option<u64> = match p.program.code[start] {
+                .Async(.Data(.Scalar(.Int(n)))) => if n < 0 { return .Undefined } else { .Some(n.to_u64()) }
+                .Async(.Data(.Scalar(.Count(n)))) => .Some(n)
+                _ => .None
+            }
+            if constant is .Some(i) {
+                if i < p.shapes[index].items.len() { return p.shapes[index].items[i] }
+                return .Undefined
+            }
+        }
+        // A mutable index or filtered list can miss, even in a homogeneous array.
+        let item = item_hint(mut p, receiver)
+        return alternatives(mut p, [item, .Undefined])
+    }
+    if receiver is .Plain(.Strings) | .Plain(.Str) | .Text(_) { return .Plain(.Json) }
+    if key == .Plain(.Str) && receiver is .Literal { kind: .Array, .. } | .List {
+        return alternatives(mut p, [.Plain(.I32), .Undefined])
+    }
+    .Dynamic
+}
+
+priv fn reaction_hint(mut p: Parser, handler: Hint, input: Outcomes, cleanup: bool) -> Outcomes {
+    if handler is .Choice { index, .. } {
+        let paths: Vec<Outcomes> = []
+        for option in p.shapes[index].items.clone() { paths.push(reaction_hint(mut p, option, input, cleanup)) }
+        return combine_outcomes(mut p, paths)
+    }
+    if handler == .Resolver && !cleanup { return Outcomes { value: .Undefined, reason: .Never } }
+    if handler is .Callable | .KitField | .Dynamic {
+        return Outcomes { value: if cleanup { input.value } else { .Dynamic }, reason: .Dynamic }
+    }
+    input
+}
+
+priv fn chain_hint(mut p: Parser, receiver: Hint, method: Method, args: Vec<Hint>) -> Hint {
+    let source = outcomes(mut p, receiver)
+    let first = if args.is_empty() { Hint.Undefined } else { args[0] }
+    let good = if method is .Catch { Hint.Undefined } else { first }
+    let bad = if !(method is .Then) { first } else if args.len() == 2 { args[1] } else { Hint.Undefined }
+    let paths: Vec<Outcomes> = []
+    if source.value != .Never {
+        paths.push(reaction_hint(mut p, good, Outcomes { value: source.value, reason: .Never }, method is .Finally))
+    }
+    if source.reason != .Never {
+        paths.push(reaction_hint(mut p, bad, Outcomes { value: .Never, reason: source.reason }, method is .Finally))
+    }
+    let result = combine_outcomes(mut p, paths)
+    future_hint(mut p, result.value, result.reason)
+}
+
+priv fn settlement_hint(mut p: Parser, result: Outcomes) -> Hint {
+    let index = p.outcomes.len()
+    p.outcomes.push(result)
+    .Settled(index)
+}
+
+priv fn aggregate_hint(mut p: Parser, errors: Hint) -> Hint {
+    let index = p.results.len()
+    p.results.push(errors)
+    .Aggregate(index)
+}
+
+// Preserve positions for all/allSettled and AggregateError.errors. A race
+// or any can only fulfill with one of the possible successful inputs.
+priv fn group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
+    if source is .Choice { index, .. } {
+        let choices: Vec<Hint> = []
+        for option in p.shapes[index].items.clone() { choices.push(group_hint(mut p, kind, option)) }
+        return alternatives(mut p, choices)
+    }
+    let .Literal { kind: .Array, index } = source else {
+        if !(source is .List | .Plain(.Array) | .Plain(.Strings) | .Plain(.Str) | .Text(_) | .Plain(.Json) | .Dynamic) {
+            return future_hint(mut p, .Never, .Plain(.Str))
+        }
+        let item = item_hint(mut p, source)
+        let result = outcomes(mut p, item)
+        if kind == .Race { return future_hint(mut p, result.value, result.reason) }
+        if kind == .Any {
+            let errors = list_hint(mut p, result.reason)
+            let reason = aggregate_hint(mut p, errors)
+            return future_hint(mut p, result.value, reason)
+        }
+        let entry = if kind == .Settled { settlement_hint(mut p, result) } else { result.value }
+        let list = list_hint(mut p, entry)
+        return future_hint(mut p, list, if kind == .Settled { .Never } else { result.reason })
+    }
+    let values: Vec<Hint> = []
+    let reasons: Vec<Hint> = []
+    let all_fulfill = true
+    let all_reject = true
+    for item in p.shapes[index].items.clone() {
+        let result = outcomes(mut p, item)
+        all_fulfill = all_fulfill && result.value != .Never
+        all_reject = all_reject && result.reason != .Never
+        values.push(if kind == .Settled { settlement_hint(mut p, result) } else { result.value })
+        reasons.push(result.reason)
+    }
+    let value = if kind == .All && !all_fulfill { Hint.Never }
+        else if kind == .All || kind == .Settled { literal_hint(mut p, .Array, move values) }
+        else { alternatives(mut p, values) }
+    let reason = if kind == .Settled || (kind == .Any && !all_reject) { Hint.Never }
+        else if kind == .Any {
+            let errors = literal_hint(mut p, .Array, move reasons)
+            aggregate_hint(mut p, errors)
+        } else { alternatives(mut p, reasons) }
+    future_hint(mut p, value, reason)
+}
+
+priv fn array_hint(mut p: Parser, receiver: Hint, method: Method, args: Vec<Hint>) -> Hint {
+    if receiver is .Choice { index, .. } {
+        let choices: Vec<Hint> = []
+        for option in p.shapes[index].items.clone() { choices.push(array_hint(mut p, option, method, args)) }
+        return alternatives(mut p, choices)
+    }
+    let callback = if args[0] == .Resolver { Hint.Undefined } else { Hint.Dynamic }
+    if receiver is .Literal { kind: .Array, index } {
+        let count = p.shapes[index].items.len()
+        if method is .Map { return literal_hint(mut p, .Array, [callback for _ in 0..count]) }
+        if method is .Reduce {
+            if count == 0 { return if args.len() == 2 { args[1] } else { .Dynamic } }
+            if count == 1 && args.len() == 1 { return p.shapes[index].items[0] }
+            return callback
+        }
+    }
+    if method is .Map { return list_hint(mut p, callback) }
+    let item = item_hint(mut p, receiver)
+    if method is .Find { return alternatives(mut p, [item, .Undefined]) }
+    if method is .Reduce {
+        let seed = if args.len() == 2 { args[1] } else { item }
+        return alternatives(mut p, [seed, callback])
+    }
+    list_hint(mut p, item)
+}

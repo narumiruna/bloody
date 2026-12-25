@@ -117,6 +117,50 @@ test "equivalent literal fields survive iteration, selection and races" {
     assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
 }
 
+test "non-callable text and reduction results preserve Promise fulfillment" {
+    for handler in [r#""a".split(",")[0]"#, r#"await Promise.race("a")"#, "[1].reduce(kit.resolve,0)"] {
+        let src = "await Tools.lookup(1); let kit=Promise.withResolvers(); let {resolve}=await Promise.resolve(kit).then($handler); Tools.lookup(resolve)"
+        assert codec_error(try compile(src, lookup_tools())) == "argument_type"
+    }
+}
+
+test "missing array entries are not definite resolver handlers" {
+    for entry in ["fs[i]", "fs.filter(x=>false)[0]"] {
+        let src = "let i=await Tools.lookup(1); let fs=[Promise.withResolvers().resolve]; Tools.lookup(await Promise.resolve(2).then($entry))"
+        let (run, _) = start(compile(src, lookup_tools())?)
+        let saved = run.dump()?
+        let other = restore(compile(src, lookup_tools())?, saved)?
+        assert run.resume(1, .Ok(.Int(1)))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(2) }])
+        if entry == "fs[i]" {
+            assert other.resume(1, .Ok(.Int(0)))? == Event.Failed("argument_type")
+            assert other.call_id() == 1
+        }
+    }
+}
+
+test "nested alternatives, aggregate errors and throws preserve known fields" {
+    let empty = "let xs=[]; for x in xs { await Tools.lookup(x) }; 1"
+    let (_, done) = start(compile(empty, lookup_tools())?)
+    assert done == Event.Done(.Int(1))
+    for tail in ["let batches=[[kit],[kit]]; for xs in batches { for k in xs { let {resolve}=k; await Tools.lookup(resolve) } }; 1",
+                 "let {resolve}=(await Promise.all(await Promise.race([[kit],[kit]])))[0]; Tools.lookup(resolve)",
+                 "let {resolve}=(await Promise.allSettled([Promise.any([Promise.reject(kit)])]))[0].reason.errors[0]; Tools.lookup(resolve)",
+                 "let {resolve}=(await Promise.allSettled([Promise.race([Promise.reject(kit),1])]))[0].reason; Tools.lookup(resolve)",
+                 "try {throw kit} catch(k) {let {resolve}=k; await Tools.lookup(resolve)}; 1",
+                 "try {await Promise.reject(kit)} catch(k) {let {resolve}=k; await Tools.lookup(resolve)}; 1"] {
+        let bad = "await Tools.lookup(1); let kit=Promise.withResolvers(); $tail"
+        assert codec_error(try compile(bad, lookup_tools())) == "argument_type"
+        let (run, _) = start(compile("await Tools.lookup(1); let kit={resolve:2}; $tail", lookup_tools())?)
+        assert run.resume(1, .Ok(.Int(2)))? == Event.Waiting([Call { id: 2, name: "lookup", arg: .Int(2) }])
+    }
+    let fault = r#"try {"x".split(1); throw Promise.withResolvers()} catch(k) {return Tools.read(k)}"#
+    let (_, request) = start(compile(fault, files())?)
+    assert request == Event.Waiting([Call { id: 1, name: "read", arg: .Text("TypeError") }])
+    let dynamic = "let f=()=>{throw {resolve:2}}; try {f(); throw Promise.withResolvers()} catch(k) {return Tools.lookup(k.resolve)}"
+    let (_, call) = start(compile(dynamic, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)

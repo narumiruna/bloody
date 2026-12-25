@@ -144,11 +144,22 @@ function smoke(workers) {
     'await Promise.resolve(Promise.withResolvers()).then(Promise.withResolvers().resolve(1))',
     '(await Promise.allSettled([Promise.reject(Promise.withResolvers())]))[0].reason',
     'await Promise.any([Promise.reject(0),Promise.withResolvers()])',
+    'await Promise.resolve(Promise.withResolvers()).then("a".split(",")[0])',
+    '(await Promise.allSettled([Promise.any([Promise.reject(Promise.withResolvers())])]))[0].reason.errors[0]',
     'await Promise.race([{resolve:Promise.withResolvers().resolve},{resolve:Promise.withResolvers().resolve}])',
   ]) {
     const program = start(`await Tools.lookup(1); let {resolve}=${expr}; Tools.lookup(resolve)`);
     both([{ ...program, op: 'check' }, failed('argument_type')], [program, failed('argument_type')]);
   }
+  both([{
+    op: 'start', source: 'await Tools.lookup(1); let {resolve}={resolve:{v:Promise.withResolvers().resolve}}; Tools.send(resolve)',
+    tools: [{ name: 'lookup', input: 'i32', output: 'i32' }, { name: 'send', input: 'json', output: 'json' }],
+  }, failed('argument_type')]);
+  replace(
+    [start('let i=await Tools.lookup(1); let fs=[Promise.withResolvers().resolve]; Tools.lookup(await Promise.resolve(2).then(fs[i]))'), waiting([lookup(1, 1)])],
+    [reply(1, 1), waiting([lookup(2, 2)])],
+    [reply(2, 4), done(4)],
+  );
   replace(
     [start('let {resolve}={resolve:2}; Tools.lookup(resolve)'), waiting([lookup(1, 2)])],
     [reply(1, 4), done(4)],
