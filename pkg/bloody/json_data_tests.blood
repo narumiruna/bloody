@@ -127,7 +127,7 @@ test "collection and container depth limits include objects and empty innermost 
     assert codec_error(try encode_data(m, m.values.len() - 1)) == "collection_limit"
 }
 
-test "the node cap counts every expanded value, including repeated legacy string lists" {
+test "only tool documents cap expanded nodes, including repeated legacy string lists" {
     let m = codec_machine()
     // Root + 15 rows of 64 nodes + one row of 63 nodes = 1024.
     let row = "[${std.text.repeat("0,", 62)}0]"
@@ -141,7 +141,11 @@ test "the node cap counts every expanded value, including repeated legacy string
     let list = put(mut m, .Scalar(.Strings(["" for _ in 0..63])))?
     let over = put(mut m, .Array([list for _ in 0..16]))?
     assert codec_error(try encode_data(m, over)) == "node_limit"
-    assert codec_error(try finish(m, Outcome { value: over })) == "node_limit"
+    let expected = std.json.encode([["" for _ in 0..63] for _ in 0..16])
+    m.state.limits.output = expected.len()
+    assert finish(m, Outcome { value: over })? == Event.Done(.Json(expected.clone()))
+    m.state.limits.output = expected.len() - 1
+    assert codec_error(try finish(m, Outcome { value: over })) == "output_limit"
 }
 
 test "tool byte limits apply to the original input and each emitted reference" {

@@ -132,6 +132,27 @@ function smoke(workers) {
   const done = value => ({ status: 'done', value });
   const failed = code => ({ status: 'failed', code });
 
+  both([start('let i32Count=1; {count:i32Count}'), done({ count: 1 })]);
+  both([start('let x={v:1}.v\n(x+1)'), done(2)]);
+  both([start('await Tools.lookup(1); Tools.lookup(Promise.withResolvers().promise)'), failed('argument_type')]);
+  replace(
+    [{ op: 'start', source: 'let n=(await Tools.list()).length; n=n+1; n', allow: ['list'] },
+      waiting([{ id: 1, name: 'list', arg: null }])],
+    [reply(1, ['a', 'b']), done(3)],
+  );
+
+  const list = Array(63).fill('');
+  both(
+    [{ op: 'start', source: `let a=await Tools.list(); [${'a,'.repeat(16)}]`, allow: ['list'] },
+      waiting([{ id: 1, name: 'list', arg: null }])],
+    [reply(1, list), done(Array(16).fill(list))],
+  );
+  both(
+    [{ op: 'start', source: 'let n=await Tools.get(); [n+1,1+n]', tools: [{ name: 'get', input: 'none', output: 'json' }] },
+      waiting([{ id: 1, name: 'get', arg: null }])],
+    [reply(1, 2), done([3, 3])],
+  );
+
   const scalar = example('lookup');
   const first = { status: 'call', ...lookup(1, 7) };
   replace([start(scalar), first], [reply(1, 20), { status: 'call', ...lookup(2, 21) }], [reply(2, 24), done(44)]);
@@ -179,6 +200,8 @@ function smoke(workers) {
   const session = 7;
   const open = { op: 'open', session, allow };
   const idle = { status: 'idle' };
+  const retry = { op: 'eval', session, turn: 1, source: '1' };
+  both([open, idle], [{ ...retry, limits: { bytes: 8 } }, failed('memory_limit')], [retry, done(1)]);
   const source = 'x = x + await Tools.lookup(x); x';
   const turn = { session, turn: 2 };
   const sessions = both(

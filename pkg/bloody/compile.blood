@@ -1,8 +1,19 @@
 namespace bloody
 
+// Newline-sensitive calls can move saved frame PCs and session closure addresses.
+priv const EXTENDED_COMPILER: str = "extended-v2"
+
 // Dynamic values (for example a callback parameter) are checked when consumed.
 @derive(Copy, Eq)
-priv enum Hint { Plain { kind: Kind }, Future { kind: Kind }, FutureObject, Dynamic, Object }
+priv enum Hint { Plain { kind: Kind }, Future { kind: Kind }, FutureObject, FutureKit, Dynamic, Object, Kit }
+
+priv fn Hint.field_hint(receiver: Hint, key: str) -> Hint {
+    if receiver == .Kit {
+        return if key == "promise" { .Future(.None) } else { .Object }
+    }
+    if key == "length" && receiver is .Plain(.Array) | .Plain(.Strings) | .Plain(.Str) { return .Plain(.I32) }
+    .Dynamic
+}
 
 priv fn Hint.accepts(h: Hint, kind: Kind) -> bool {
     if h == .Dynamic || h == .Plain(kind) { return true }
@@ -43,6 +54,15 @@ priv fn Parser.eat(mut p: Parser, token: str) -> bool {
     if !p.src[p.at..].starts_with(token) { p.at = start; return false }
     p.at = p.at + token.len()
     true
+}
+
+// On a new line '(' and '[' start expressions, not calls or subscripts.
+priv fn Parser.suffix(mut p: Parser, token: str) -> bool {
+    let start = p.at
+    if !p.eat(token) { return false }
+    if !p.src[start..p.at].contains("\n") { return true }
+    p.at = start
+    false
 }
 
 priv fn Parser.expect(mut p: Parser, token: str) fails { Fault } {
@@ -201,12 +221,14 @@ priv fn Parser.comparison(mut p: Parser, expected: Kind, ordered: bool) -> Hint 
 priv fn Parser.sum(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
     let hint = p.operand(expected)?
     while p.eat("+") {
-        let kind = match hint {
-            .Plain(k) => k
-            .Dynamic => if expected == .U64 { Kind.U64 } else { Kind.I32 }
-            _ => fail Fault { code: "type", at: p.at }
-        }
-        if !numeric(kind) || !p.operand(kind)?.accepts(kind) { fail Fault { code: "type", at: p.at } }
+        let inferred = hint == .Dynamic || hint == .Plain(.Json)
+        let kind = if inferred {
+            if expected == .U64 { Kind.U64 } else { Kind.I32 }
+        } else if hint is .Plain(k) && numeric(k) { k }
+        else { fail Fault { code: "type", at: p.at } }
+        let right = p.operand(kind)?
+        if inferred && right == .Plain(.U64) { kind = .U64 }
+        if !right.accepts(kind) { fail Fault { code: "type", at: p.at } }
         p.program.code.push(.Add)
         hint = .Plain(kind)
     }
@@ -322,7 +344,12 @@ priv fn extended_syntax(src: str) -> bool {
         if c == '[' || c == '!' || c == '>' || c == '<' || c == '&' || c == '|' || c == '-' { return true }
         if c == '=' && i < src.len() && (src.byte(i) == '>' || src.byte(i) == '=') { return true }
         if c == '{' && src[i..].trim().starts_with("}") { return true }
-        if c == ':' && !src[i..].trim().starts_with("i32") && !src[i..].trim().starts_with("u64") { return true }
+        if c == ':' {
+            let tail = src[i..].trim()
+            if !tail.starts_with("i32") && !tail.starts_with("u64") { return true }
+            let rest = tail[3..].trim()
+            if !rest.starts_with("=") || rest.starts_with("==") || rest.starts_with("=>") { return true }
+        }
         if digit(c) && i < src.len() && (src.byte(i) == '.' || src.byte(i) == 'e' || src.byte(i) == 'E') { return true }
         if !letter(c) { continue }
         let start = i - 1
@@ -381,9 +408,9 @@ priv fn Parser.resolvers(mut p: Parser) fails { Fault } {
         p.expect(",")?
     }
     p.expect("=")?
-    let _ = p.expr(.None)?
+    let receiver = p.expr(.None)?
     for name in names {
-        let slot = p.declare(name, if name == "promise" { .Future(.None) } else { .Object })?
+        let slot = p.declare(name, receiver.field_hint(name))?
         p.emit(.Reserve(slot))
         p.emit(.Dup)
         p.emit(.Field(name.clone()))
@@ -396,7 +423,7 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
     p.expect(".")?
     let at = p.at
     let name = p.name()?
-    if name == "withResolvers" { p.invoke(.WithResolvers, 0, 0)?; return .Object }
+    if name == "withResolvers" { p.invoke(.WithResolvers, 0, 0)?; return .Kit }
     if name == "resolve" {
         p.expect("(")?
         if p.eat(")") { p.emit(.Invoke { method: .Resolve, count: 0 }); return .FutureObject }
@@ -407,6 +434,7 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
         return match hint {
             .Plain(k) | .Future(k) => .Future(k)
             .Object | .FutureObject => .FutureObject
+            .Kit | .FutureKit => .FutureKit
             .Dynamic => .Future(.None)
         }
     }
@@ -422,11 +450,15 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
     .Future(.None)
 }
 
-priv fn Parser.member(mut p: Parser) -> Hint fails { Fault } {
+priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
     let at = p.at
     let name = p.name()?
     let after = p.at
-    if !p.eat("(") { p.emit(.Field(move name)); return .Dynamic }
+    if !p.suffix("(") {
+        let hint = receiver.field_hint(name)
+        p.emit(.Field(move name))
+        return hint
+    }
     p.at = after
     if name == "then" { p.invoke(.Then, 0, 2)? }
     else if name == "catch" { p.invoke(.Catch, 0, 1)? }
@@ -572,23 +604,24 @@ priv fn Parser.promise_operand(mut p: Parser, expected: Kind) -> Hint fails { Fa
         p.depth = p.depth - 1
         if hint is .Future(k) { return if k == .None { .Dynamic } else { .Plain(k) } }
         if hint is .FutureObject { return .Object }
+        if hint is .FutureKit { return .Kit }
         return hint
     }
     let hint = p.primary(expected)?
     loop {
-        // A new line can start a list literal or a grouped expression.
-        let before = p.at
-        p.space()
-        let separated = p.src[before..p.at].contains("\n") && (p.peek() == '[' || p.peek() == '(')
-        p.at = before
-        if separated { break }
-        if p.eat("[") {
+        if p.suffix("[") {
+            let start = p.program.code.len()
             let _ = p.expr(.I32)?
             p.expect("]")?
+            hint = if p.program.code.len() == start + 1 && p.program.code[start] is .Push(.Text(key)) {
+                hint.field_hint(key)
+            } else if hint == .Kit {
+                // No kit field is data. Only awaiting its promise can produce data.
+                .Future(.None)
+            } else { .Dynamic }
             p.emit(.Index)
-            hint = .Dynamic
-        } else if p.eat(".") { hint = p.member()? }
-        else if p.eat("(") {
+        } else if p.eat(".") { hint = p.member(hint)? }
+        else if p.suffix("(") {
             let n = p.arguments(")")?
             p.emit(.Invoke { method: .Apply, count: n })
             hint = .Dynamic
@@ -760,18 +793,20 @@ pub fn compile(src: str, tools: Vec<Tool>) -> Program fails { Fault } {
     let extended = validate_tools(tools)?
     let key = digest("${digest(src)}${std.json.encode(tools)}")
     let p = Parser { src: src.clone(), program: Program { key, tools: tools.clone(), code: [], slots: 0 } }
-    if extended { p.program.promises = true; p.parse()?; return move p.program }
-    try { p.parse()? } catch {
-        Fault { code, at } => {
-            if !extended_syntax(src) { fail Fault { code: code.clone(), at } }
-            p.at = 0
-            p.locals.clear()
-            p.program.code.clear()
-            p.program.slots = 0
-            p.program.promises = true
-            p.parse()?
+    if !extended {
+        try { p.parse()?; return move p.program } catch {
+            Fault { code, at } => {
+                if !extended_syntax(src) { fail Fault { code: code.clone(), at } }
+                p.at = 0
+                p.locals.clear()
+                p.program.code.clear()
+                p.program.slots = 0
+            }
         }
     }
+    p.program.promises = true
+    p.program.key = digest("$EXTENDED_COMPILER:${p.program.key}")
+    p.parse()?
     move p.program
 }
 

@@ -13,6 +13,20 @@ test "self references and known Promise shapes cannot escape validation" {
     }
 }
 
+test "preflight rejects resolver fields before any earlier tool can run" {
+    for value in ["Promise.withResolvers().promise", "Promise.withResolvers().resolve", "Promise.withResolvers().reject",
+                  r#"Promise.withResolvers()["promise"]"#, "(await Promise.resolve(Promise.withResolvers())).promise"] {
+        let source = "await Tools.lookup(1); Tools.lookup($value)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    for field in ["kit.promise", "kit[key]"] {
+        let source = "let kit=Promise.withResolvers(); let key=\"promise\"; await Tools.lookup(1); Tools.lookup($field)"
+        assert codec_error(try compile(source, lookup_tools())) == "argument_type"
+    }
+    let awaited = r#"let kit=Promise.withResolvers(); let key="promise"; kit.resolve(2); (await kit[key])+1"#
+    assert result_of(awaited)? == Event.Done(.Int(3))
+}
+
 test "draining a turn rejects unobserved failures but accepts same-turn handlers" {
     let src = "Tools.lookup(1); await Tools.lookup(2)"
     let (run, _) = start(compile(src, lookup_tools())?)

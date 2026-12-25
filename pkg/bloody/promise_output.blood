@@ -36,7 +36,6 @@ priv fn JsonOutput.quoted(mut out: JsonOutput, text: str, key: bool = false) fai
 // Final results can contain Promise metadata. These are not tool records.
 priv fn JsonOutput.begin_record(mut out: JsonOutput, key: str, text: str, next: str) fails { Fault } {
     out.container(2)?
-    count_data_node(mut out.nodes)?
     out.writer.begin_object()
     out.quoted(key, true)?
     out.quoted(text)?
@@ -46,7 +45,7 @@ priv fn JsonOutput.begin_record(mut out: JsonOutput, key: str, text: str, next: 
 priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
     if id >= m.values.len() { fail Fault { code: "reference" } }
     if out.path.contains(id) { fail Fault { code: "cycle" } }
-    count_data_node(mut out.nodes)?
+    if out.tool { count_data_node(mut out.nodes)? }
     let parents = out.path.len()
     out.path.push(id)
     match m.values[id] {
@@ -74,7 +73,7 @@ priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
             out.container(items.len())?
             out.writer.begin_array()
             for s in items {
-                count_data_node(mut out.nodes)?
+                if out.tool { count_data_node(mut out.nodes)? }
                 out.quoted(s)?
             }
             out.writer.end_array()

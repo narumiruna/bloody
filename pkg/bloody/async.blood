@@ -1,9 +1,24 @@
 namespace bloody
 
-priv fn async_turn(mut r: Run, id: u64, move reply: Option<Reply>) -> Event {
+priv enum TurnInput { Start { frame: Frame }, Resume { id: u64, reply: Reply } }
+
+// Setup faults are retryable in a session. Once the frame starts, even a
+// failed event consumes the turn.
+priv fn async_start(mut r: Run) -> Event fails { Fault } {
+    if r.machine.values.is_empty() { let _ = put(mut r.machine, .Scalar(.None))? }
+    let root = new_promise(mut r.machine)?
+    spend(mut r.machine, r.program.slots * 8)?
+    let frame = Frame { pc: r.program.entry, locals: [0u64 for _ in 0..r.program.slots], target: root }
+    if r.program.session {
+        for slot in r.program.globals { frame.locals[slot] = slot }
+    }
+    async_turn(mut r, .Start(move frame))
+}
+
+priv fn async_turn(mut r: Run, move input: TurnInput) -> Event {
     let t = Turn { ready: std.VecDeque.new<Job>(), unhandled: Set.new<u64>() }
     r.first = r.machine.state.pc
-    let event = try { pump(r.program, mut r.machine, mut t, id, move reply)? } catch {
+    let event = try { pump(r.program, mut r.machine, mut t, move input)? } catch {
         Fault { code, .. } => Event.Failed(code.clone())
     }
     if t.first is .Some(first) { r.first = first }
@@ -12,19 +27,10 @@ priv fn async_turn(mut r: Run, id: u64, move reply: Option<Reply>) -> Event {
     event
 }
 
-priv fn pump(p: Program, mut m: Machine, mut t: Turn, id: u64, move reply: Option<Reply>) -> Event fails { Fault } {
-    match move reply {
-        .None => {
-            if m.values.is_empty() { let _ = put(mut m, .Scalar(.None))? }
-            let root = new_promise(mut m)?
-            spend(mut m, p.slots * 8)?
-            let frame = Frame { pc: p.entry, locals: [0u64 for _ in 0..p.slots], target: root }
-            if p.session {
-                for slot in p.globals { frame.locals[slot] = slot }
-            }
-            run_frame(p, mut m, mut t, move frame, 0)?
-        }
-        .Some(answer) => deliver(p, mut m, mut t, id, move answer)?
+priv fn pump(p: Program, mut m: Machine, mut t: Turn, move input: TurnInput) -> Event fails { Fault } {
+    match move input {
+        .Start(frame) => run_frame(p, mut m, mut t, move frame, 0)?
+        .Resume { id, reply } => deliver(p, mut m, mut t, id, move reply)?
     }
     while t.ready.pop_front() is .Some(job) {
         tick(mut m)?

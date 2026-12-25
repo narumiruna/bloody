@@ -45,6 +45,26 @@ test "interrupted session bound to the exact prior checkpoint resumes only the a
     assert fresh.save()? == s.save()? && fresh.eval(3, "[x,a]")? == Event.Done(.Json("[12,[4,6]]"))
 }
 
+test "session setup faults leave the same turn available until the root frame starts" {
+    let s = open_session(7, [])?
+    let idle = s.save()?
+    assert codec_error(try s.eval(1, "1", Limits { bytes: 8 })) == "memory_limit"
+    assert s.turn() == 0 && !s.busy() && s.save()? == idle
+    assert s.eval(1, "1")? == Event.Done(.Int(1))
+
+    // One cell, undefined and the root promise fit in 48 bytes, but the frame does not.
+    let source = "let x=1; x"
+    let before = s.save()?
+    assert codec_error(try s.eval(2, source, Limits { bytes: 48 })) == "memory_limit"
+    assert s.turn() == 1 && s.save()? == before
+    assert s.eval(2, source)? == Event.Done(.Int(1))
+
+    // The frame fits now. Allocating the new value during execution fails.
+    assert s.eval(3, "x=2; x", Limits { bytes: 64 })? == Event.Failed("memory_limit")
+    assert s.turn() == 3 && codec_error(try s.eval(3, "x")) == "stale_reply"
+    assert s.eval(4, "x")? == Event.Done(.Int(1))
+}
+
 test "runtime errors, nonpersistable handles and cancellation roll back mutations" {
     let s = open_session(1, lookup_tools())?
     assert s.eval(1, "let x=5; x")? == Event.Done(.Int(5))
