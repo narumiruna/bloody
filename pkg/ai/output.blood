@@ -23,21 +23,34 @@ priv fn message_parts(item: std.json.Cursor) -> Vec<str> fails { Error, std.json
     text
 }
 
-priv fn final_response(doc: std.json.Cursor, streamed: str) -> Completion fails { Error, std.json.Bad } {
+priv fn final_response(doc: std.json.Cursor, stream: Stream) -> Completion fails { Error, std.json.Bad } {
     if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
     let status = doc.field("status")?.as_str()?
     if status == "failed" { fail .ResponseFailed }
     if status != "completed" || doc.opt_field("incomplete_details")?.is_some() { fail .Incomplete }
     let text = ""
+    let matched: u64 = 0
     if doc.opt_field("output")? is .Some(output) {
         let items = output
+        let index: u64 = 0
         while items.next_elem()? is .Some(item) {
-            for part in message_parts(item)? { text.push(part) }
+            let parts = message_parts(item)?
+            for i in 0..parts.len() {
+                let pos = Position { output: index, content: i }
+                if stream.indexed && stream.parts.get_view(pos) is .Some(seen) {
+                    check_snapshot(seen, parts[i])?
+                    matched += 1
+                }
+                text.push(parts[i])
+            }
+            index += 1
         }
     }
-    // The final response can repeat all streamed text. Prefer it, never append both.
-    if text.is_empty() { text.push(streamed) }
-    else if !text.starts_with(streamed) { fail .InvalidResponse }
+    // Without indexes, deltas may span several terminal parts.
+    if text.is_empty() { text = streamed_text(stream)? }
+    else if stream.indexed {
+        if matched != stream.parts.len() { fail .InvalidResponse }
+    } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
     if text.is_empty() { fail .InvalidResponse }
     let usage: Option<Usage> = match doc.opt_field("usage")? {
         .Some(value) => .Some(value.decode<Usage>()?)
@@ -55,20 +68,27 @@ priv struct Stream {
     parts: Map<Position, Part> = Map.new()
     output: u64 = 0
     content: u64 = 0
+    indexed: bool = false
     text_done: bool = false
     result: Option<Completion> = .None
     done: bool = false
 }
 
 // Text, content-part and item events can each report the same completed part.
-priv fn finish_part(mut stream: Stream, pos: Position, text: str) fails { Error } {
-    let part = stream.parts.take_or(pos, Part {})
+priv fn check_snapshot(part: Part, text: str) fails { Error } {
     if part.complete && part.text != text { fail .InvalidResponse }
     if !text.starts_with(part.text) { fail .InvalidResponse }
+}
+
+priv fn finish_part(mut stream: Stream, pos: Position, text: str) fails { Error } {
+    if stream.parts.get_view(pos) is .Some(part) { check_snapshot(part, text)? }
     stream.parts.insert(pos, Part { text: text.clone(), complete: true })
 }
 
 priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    if doc.opt_field("output_index")?.is_some() || doc.opt_field("content_index")?.is_some() {
+        stream.indexed = true
+    }
     let output = doc.u64_or("output_index", stream.output)?
     if output == std.u64.MAX { fail .InvalidResponse }
     if kind == "response.output_item.done" {
@@ -143,7 +163,7 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
         update_text(mut stream, doc, kind)?
     }
     if kind == "response.completed" || kind == "response.done" {
-        stream.result = .Some(final_response(doc.field("response")?, streamed_text(stream)?)?)
+        stream.result = .Some(final_response(doc.field("response")?, stream)?)
     }
 }
 

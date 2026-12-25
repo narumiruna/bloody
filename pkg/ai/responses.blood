@@ -105,7 +105,7 @@ priv fn complete_with(model: Model, credential: Credential, messages: [Message])
     let raw = Transport.post(request(model, credential, messages)?)?
     try {
         match model.provider {
-            .OpenAI => final_response(document(raw)?, "")?
+            .OpenAI => final_response(document(raw)?, Stream {})?
             .OpenAICodex => parse_stream(raw)?
         }
     } catch {
