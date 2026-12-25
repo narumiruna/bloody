@@ -51,12 +51,11 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
         let items = output
         let call_count: u64 = 0
         while items.next_elem()? is .Some(item) {
-            let check_parts = stream.indexed || stream.message_sizes.contains(index)
             let parts = output_item(mut stream, index, item, false)?
             if stream.calls.contains(index) { call_count += 1 }
             for i in 0..parts.len() {
                 let pos = Position { output: index, content: i }
-                if check_parts && stream.parts.get_view(pos) is .Some(seen) {
+                if !stream.anonymous_deltas && stream.parts.get_view(pos) is .Some(seen) {
                     check_snapshot(seen, parts[i])?
                     matched += 1
                 }
@@ -69,7 +68,7 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
     // Fall back to the stream only when there are no terminal output items.
     // An explicit message with no parts is still a snapshot to reconcile.
     if index == 0 { text = streamed_text(stream)? }
-    else if stream.indexed {
+    else if !stream.anonymous_deltas {
         if index != stream.item_types.len() || matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
     let calls = finished_calls(mut stream)?
@@ -96,7 +95,7 @@ priv struct Stream {
     item_indexes: Map<str, u64> = Map.new()
     output: u64 = 0
     content: u64 = 0
-    indexed: bool = false
+    anonymous_deltas: bool = true
     text_done: bool = false
     result: Option<Completion> = .None
     done: bool = false
@@ -107,7 +106,7 @@ priv fn register_item(mut stream: Stream, index: u64, tag: str, move id: Option<
     if stream.item_types.get_view(index) is .Some(prior) {
         // Unindexed text deltas can span multiple terminal items, including
         // a reasoning item before the message. Never infer a call from text.
-        if prior != tag && (stream.indexed || stream.item_ids.contains(index) ||
+        if prior != tag && (!stream.anonymous_deltas || stream.item_ids.contains(index) ||
             prior == "function_call" || tag == "function_call") { fail .InvalidResponse }
     } else { stream.item_types.insert(index, tag.clone()) }
     let .Some(key) = move id else { return }
@@ -139,7 +138,12 @@ priv fn snapshot_part(mut stream: Stream, pos: Position, text: str, complete: bo
 
 priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
     let index = doc.opt_u64("output_index")?
-    if index.is_some() || doc.opt_field("content_index")?.is_some() { stream.indexed = true }
+    // Only a stream of anonymous deltas can span parts without identifying
+    // their boundaries. A completed snapshot always fixes those boundaries.
+    if kind != "response.output_text.delta" || index.is_some() ||
+       doc.opt_field("content_index")?.is_some() || doc.opt_field("item_id")?.is_some() {
+        stream.anonymous_deltas = false
+    }
     let output = index ?? stream.output
     if output == std.u64.MAX { fail .InvalidResponse }
     let arguments = kind.starts_with("response.function_call_arguments.")

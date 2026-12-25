@@ -162,6 +162,26 @@ test "an empty terminal output is not an explicit empty message snapshot" {
     }
 }
 
+test "completed text without explicit indexes cannot grow in a terminal snapshot" {
+    let text = sse(r#"{"type":"response.output_text.done","item_id":"msg_1","text":"Inspecting"}"#)
+    let part = sse(r#"{"type":"response.content_part.done","item_id":"msg_1","part":{"type":"output_text","text":"Inspecting"}}"#)
+    let call = sse("{\"type\":\"response.output_item.done\",\"item\":$CALL_ITEM}")
+    let message = MESSAGE_ITEM.replace("{\"type\":\"message\"", "{\"type\":\"message\",\"id\":\"msg_1\"")
+    let matching = terminal(completed("$message,$CALL_ITEM"))
+    let conflict = matching.replace("Inspecting", "Inspecting more")
+    for event in [text, part] {
+        for start in [event.clone(), event.replace("\"item_id\":\"msg_1\",", "")] {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$call$conflict")) } {
+                assert (try tool_reply(.OpenAICodex, [])) is .Err(.InvalidResponse)
+            }
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok("$start$call$matching")) } {
+                let reply = tool_reply(.OpenAICodex, [])?
+                assert reply.text == "Inspecting" && reply.calls == [read_call()]
+            }
+        }
+    }
+}
+
 test "Codex reconciles deltas and repeated call snapshots with full or empty terminal output" {
     let added = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":""}}"#)
     let delta = sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{"}"#)
