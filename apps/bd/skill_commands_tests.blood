@@ -71,15 +71,15 @@ test "skill completion keeps built-ins first, clips long labels and includes man
         assert app.editor.text == "/skill:check-w" && app.suggestions.labels.is_empty()
         on_key(mut app, .Text("o"))
         on_key(mut app, .Tab)
-        assert app.editor.text == "/skill:check-workspace" && !app.session.busy()
+        assert app.editor.text == "/skill:check-workspace " && !app.session.busy()
         on_key(mut app, .Enter)
-        assert app.sent == ["/skill:check-workspace"] && app.session.history.len() == 2
+        assert app.sent == ["/skill:check-workspace "] && app.session.history.len() == 2
         assert app.session.history[0] is .Message(m) && !m.content.contains("檢查工作區")
         assert app.session.history[1] is .Message(m) && m.role == .User && m.content.contains("MANUAL_BODY") && !m.content.contains("disable-model-invocation")
         on_key(mut app, .Up)
-        assert app.editor.text == "/skill:check-workspace" && app.suggestions.labels.is_empty()
+        assert app.editor.text == "/skill:check-workspace " && app.suggestions.labels.is_empty()
         on_key(mut app, .AltEnter)
-        assert app.session.queued() == 0 && app.sent.len() == 1 && app.transcript.contains("Finish the task")
+        assert app.session.queued() == 1 && app.sent.len() == 2 && !app.transcript.contains("Finish the task")
     }
 }
 
@@ -111,7 +111,7 @@ test "skill suggestions page through every match without filling the terminal" {
         let end = frame(mut app, 80, 24)
         assert end.contains("→ $last ") && end.contains("16/16")
         on_key(mut app, .Tab)
-        assert app.editor.text == last
+        assert app.editor.text == "$last "
     }
 }
 
@@ -126,25 +126,30 @@ test "skill completion while working keeps the draft and the live progress row s
         app.working = "Thinking"
         on_key(mut app, .Text("/ski"))
         let view = frame(mut app, 120, 24)
-        assert view.contains("→ /skill:check-workspace") && view.contains("Tab complete") && view.contains("Enter fills")
+        assert view.contains("→ /skill:check-workspace") && view.contains("Tab complete") && view.contains("Enter steer")
+        assert !view.contains("Enter fills") && view.contains("Alt+Enter queue")
         assert app.progress_row > 0 && view.split("\x1b[${app.progress_row};1H").len() == 2
         on_key(mut app, .Down)
         on_key(mut app, .Tab)
-        assert app.editor.text == "/skill:check"
+        assert app.editor.text == "/skill:check "
         preview_reply(mut app, "working")
         let small = frame(mut app, 38, 10)
-        assert small.contains("→ /skill:check ") && small.contains("Enter fills") && small.contains("^C stop")
-        on_key(mut app, .Enter)
-        assert app.suggestions.labels.is_empty() && app.editor.text == "/skill:check"
-        assert frame(mut app, 38, 10).contains("Run when idle")
-        on_key(mut app, .Text(" next"))
+        assert small.contains("/skill:check ") && !small.contains("Run when idle")
+        on_key(mut app, .Text("next"))
         on_key(mut app, .AltEnter)
-        assert app.editor.text == "/skill:check next" && app.sent == ["first"] && app.session.queued() == 0
+        assert app.editor.text.is_empty() && app.sent == ["first", "/skill:check next"] && app.session.queued() == 1
+        on_key(mut app, .Text("/ski"))
+        on_key(mut app, .Enter)
+        assert app.suggestions.labels.is_empty() && app.editor.text.is_empty() && app.session.queued() == 2
+        on_key(mut app, .Enter)
+        assert app.session.queued() == 2
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
         schedule(mut app)
-        assert !app.session.busy() && app.editor.text == "/skill:check next"
-        on_key(mut app, .Enter)
-        assert app.sent == ["first", "/skill:check next"] && app.session.busy()
+        assert app.session.queued() == 1 && app.session.history[3] is .Message(m) && m.content.contains("MANUAL_BODY")
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "steered", usage: .None }))
+        schedule(mut app)
+        assert app.session.queued() == 0 && app.session.history[5] is .Message(m) && m.content.ends_with("\n\nnext")
     }
 }
 
@@ -282,7 +287,7 @@ test "recalling a deleted skill cannot invoke a surviving prefix match after rel
         on_key(mut app, .Text("-w"))
         assert app.suggestions.labels == ["/skill:check-workspace"]
         on_key(mut app, .Tab)
-        assert app.editor.text == "/skill:check-workspace"
+        assert app.editor.text == "/skill:check-workspace "
     }
 }
 

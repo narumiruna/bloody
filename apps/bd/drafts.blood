@@ -1,0 +1,74 @@
+namespace bd
+
+priv fn reset_drafts(mut app: App) {
+    app.drafts.clear()
+    app.editing_follow = .None
+    app.parked = tui.Editor.new()
+    app.editor = tui.Editor.new()
+    app.attachment = ""
+    app.notice = ""
+    reset_recall(mut app)
+    dismiss_completion(mut app)
+}
+
+// A withdrawal is final for the running session. A later submission is a
+// new input, including a fresh trust check for a recalled skill.
+priv fn withdraw(mut app: App) {
+    if app.session.queued() == 0 { return }
+    record_queue(mut app, .Discard {})
+    let items = app.session.take_queued()
+    for item in move items {
+        // Queued text beginning with ! came from an escaped literal, not a command.
+        if item.text.starts_with("!") { item.text = "\\${item.text}" }
+        app.drafts.push(move item)
+    }
+}
+
+priv fn draft_menu(mut app: App, index: u64) {
+    dismiss_completion(mut app)
+    if app.drafts.is_empty() {
+        app.screen = .Chat
+        app.notice = "No retrieved drafts."
+        return
+    }
+    let labels: Vec<str> = []
+    for item in app.drafts {
+        let kind = if item.follow { "Follow-up" } else { "Steering" }
+        labels.push("$kind  ${tui.label(item.text, 200)}")
+    }
+    let selected = std.num.min(index, labels.len() - 1)
+    choose(mut app, .Drafts, "Retrieved drafts · Delete discard", move labels, selected)
+}
+
+priv fn discard_draft(mut app: App, index: u64) {
+    let old = std.mem.take(mut app.drafts)
+    let i: u64 = 0
+    for item in move old {
+        if i != index { app.drafts.push(move item) }
+        i += 1
+    }
+}
+
+priv fn edit_draft(mut app: App, index: u64) {
+    let .Some(item) = app.drafts.get_view(index) else { return }
+    app.draft_index = index
+    app.editing_follow = .Some(item.follow)
+    app.parked = std.mem.replace(mut app.editor, tui.Editor.new())
+    app.editor.text = item.text.clone()
+    // Until the user edits the name, a retrieved skill means that exact skill.
+    dismiss_completion(mut app)
+}
+
+priv fn finish_draft(mut app: App, sent: bool) {
+    let index = app.draft_index
+    let edited = std.mem.replace(mut app.editor, std.mem.replace(mut app.parked, tui.Editor.new()))
+    app.editing_follow = .None
+    dismiss_completion(mut app)
+    if sent {
+        if app.history_offset > 0 { app.history_offset += 1 }
+        discard_draft(mut app, index)
+    } else {
+        app.drafts[index].text = edited.take()
+        draft_menu(mut app, index)
+    }
+}

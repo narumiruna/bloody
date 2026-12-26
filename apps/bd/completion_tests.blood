@@ -1,0 +1,152 @@
+namespace bd
+
+priv fn completion_text(mut app: App, text: str) {
+    app.editor = tui.Editor.new()
+    app.editor.text = text.clone()
+    complete(mut app)
+}
+
+test "skill completion ranks exact names, prefixes and ordered matches without changing builtin priority" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for name in ["explore-z", "ex-plore", "explore-a", "explore", "reload-docs"] {
+            let dir = "${home.path()}/.agents/skills/$name"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/SKILL.md", "---\ndescription: Demo\n---\nDemo instructions")?
+        }
+        let app = skill_command_app(home.path())?
+        for text in ["/explore", "/skill:explore"] {
+            completion_text(mut app, text)
+            assert app.suggestions.labels == ["/skill:explore", "/skill:explore-a", "/skill:explore-z", "/skill:ex-plore"]
+        }
+        for text in ["/skill:expl", "/xplr"] {
+            completion_text(mut app, text)
+            assert app.suggestions.labels.len() == 4 && app.suggestions.labels.contains("/skill:explore")
+        }
+        completion_text(mut app, "/re")
+        assert app.suggestions.labels[0] == "/reload" && app.suggestions.labels.contains("/skill:reload-docs")
+        accept_completion(mut app, true)
+        assert app.editor.text == "/reload"
+        app.sent = ["/skill:explor"]
+        app.history_offset = 1
+        completion_text(mut app, "/skill:explor")
+        assert app.suggestions.labels.is_empty()
+    }
+}
+
+test "skill Tab is undoable, adds only a missing separator and keeps arguments at the caret" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        on_key(mut app, .Text("/ckw"))
+        on_key(mut app, .Tab)
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/skill:check-workspace " && app.sent.is_empty()
+        on_key(mut app, .Undo)
+        assert app.editor.text == "/ckw" && app.editor.position() == 4
+        on_key(mut app, .Tab)
+        on_key(mut app, .Text("review"))
+        assert app.editor.text == "/skill:check-workspace review" && !app.session.busy()
+        for suffix in ["  review  \n", "\n參數\n  ", "\targs"] {
+            app.editor = tui.Editor.new()
+            app.editor.text = suffix.clone()
+            for _ in suffix.chars() { app.editor.apply(.Left) }
+            on_key(mut app, .Text("/ckw"))
+            on_key(mut app, .Tab)
+            assert app.editor.text == "/skill:check-workspace$suffix"
+            assert app.editor.position() == "/skill:check-workspace".len()
+        }
+    }
+}
+
+test "completion cannot replace a hidden path token inside a large paste or change a shell review" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        let text = "${std.text.repeat("line\n", 10)}@example"
+        on_key(mut app, .Paste(text.clone()))
+        assert !app.file_menu && !suggesting(app)
+        on_key(mut app, .Enter)
+        assert app.sent == [text] && !app.transcript.contains("[paste")
+        on_key(mut app, .Text("!!printf @example"))
+        assert !app.file_menu && !suggesting(app)
+    }
+}
+
+priv fn finish_paths(mut app: App, mut scan: coding_agent.PathScan) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    while app.paths.pending { let _ = poll_paths(mut app, mut scan) }
+}
+
+test "file completion scopes folders, preserves the suffix, and never submits or reads file contents" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let app = sample_app()
+        app.dir = "$root/.bd"
+        std.sys.Fs.make_dir_all("$root/中文 docs")?
+        std.sys.write_text("$root/中文 docs/Hello world.txt", "PRIVATE CONTENT")?
+        std.sys.write_text("$root/Hello world.txt", "PRIVATE CONTENT")?
+        let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let scan = coding_agent.PathScan.new(project)
+        defer scan.close()
+        app.editor.apply(.Text(" and more"))
+        app.editor.apply(.Home)
+        on_key(mut app, .Text("看看 @中"))
+        on_key(mut app, .Enter)
+        assert app.sent.is_empty() && app.paths.pending
+        finish_paths(mut app, mut scan)
+        assert app.suggestions.labels[0] == "中文 docs/"
+        on_key(mut app, .Tab)
+        assert app.editor.text == "看看 @\"中文 docs/ and more" && app.paths.pending
+        finish_paths(mut app, mut scan)
+        assert app.suggestions.labels == ["中文 docs/Hello world.txt"]
+        on_key(mut app, .Enter)
+        assert app.editor.text == "看看 \"中文 docs/Hello world.txt\" and more"
+        assert app.editor.position() == "看看 \"中文 docs/Hello world.txt\"".len()
+        assert app.sent.is_empty() && !app.file_menu && !app.session.busy()
+        on_key(mut app, .Undo)
+        assert app.editor.text == "看看 @\"中文 docs/ and more"
+    }
+}
+
+test "file completion filters the current cache, drops cancelled results and ignores email and login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let app = sample_app()
+        app.dir = "$root/.bd"
+        for dir in ["src", "tests"] {
+            std.sys.Fs.create_dir("$root/$dir")?
+            std.sys.write_text("$root/$dir/README.md", "body")?
+        }
+        let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let scan = coding_agent.PathScan.new(project)
+        defer scan.close()
+        on_key(mut app, .Text("me@example.com"))
+        assert !app.file_menu && !app.paths.pending
+        on_key(mut app, .Text(" @r"))
+        finish_paths(mut app, mut scan)
+        on_key(mut app, .Text("dm"))
+        assert !app.paths.pending && app.suggestions.labels == ["src/README.md", "tests/README.md"]
+        on_key(mut app, .Text("x"))
+        assert !app.file_menu && app.suggestions.labels.is_empty()
+        on_key(mut app, .Clear)
+        on_key(mut app, .Text("@tests/"))
+        on_key(mut app, .Escape)
+        assert !poll_paths(mut app, mut scan) && !app.file_menu && app.suggestions.labels.is_empty()
+        on_key(mut app, .Clear)
+        on_key(mut app, .Text("@src/"))
+        finish_paths(mut app, mut scan)
+        assert app.suggestions.labels == ["src/README.md"]
+        on_key(mut app, .Enter)
+        assert app.editor.text == "src/README.md" && app.sent.is_empty()
+        app.screen = .ApiKey
+        completion_text(mut app, "@src/")
+        assert !app.file_menu && !app.paths.pending && app.suggestions.labels.is_empty()
+    }
+}

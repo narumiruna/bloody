@@ -22,9 +22,9 @@ The following checks describe acceptance criteria for the first release.
 
 ### Start `bd`
 
-Running `bd` opens a full-screen terminal UI in the current working directory. The header shows the directory and activity. The prompt stays at the bottom while the conversation scrolls with Page Up and Page Down. The first release has three local commands: `/login`, `/model`, and `/settings`.
+Running `bd` opens a full-screen terminal UI in the current working directory. The header shows the directory and activity. The prompt stays at the bottom while the conversation scrolls with Page Up and Page Down. Local commands include `/login`, `/model`, `/settings` and `/reload`.
 
-**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation. Type `/mod`, check the `/model` suggestion, and press Tab to complete it. Resize the terminal without typing and verify that the prompt stays at the bottom. Exit with Ctrl+D and verify that the original shell screen returns.
+**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation. Type `/mod`, check the `/model` suggestion, and press Tab to complete it. Resize the terminal without typing and verify that the prompt stays at the bottom. Clear it with Ctrl+C. Exit with Ctrl+D and verify that the original shell screen returns.
 
 ### Follow activity during a turn
 
@@ -90,19 +90,29 @@ Example `~/.bd/settings.json` (not a default model choice):
 | `edit` | Replace one exact match. Verify that surrounding text is unchanged. If the old text is missing or ambiguous, report the problem and leave the file unchanged. |
 | `bash` | Run a command in the working directory. Verify the model receives output and exit status for both a passing check and a failing check. Retain the beginning and end of output that exceeds 2,000 lines or 50 KiB. |
 
-**Parallel calls:** Dispatch up to four consecutive reads, changes to distinct paths, or Bash commands per group. Verify that same-file changes and different groups run in order, and every result reaches the correct call ID in model order. An action failure skips later undispatched actions except reads, without rolling back siblings. Ctrl+C cancels the group and reaps child processes. File contents must not determine tool status. Check capacity on the complete next request, not on projected results.
+**Parallel calls:** Dispatch up to four consecutive reads, changes to distinct paths, or Bash commands per group. Verify that same-file changes and different groups run in order, and every result reaches the correct call ID in model order. An action failure skips later undispatched actions except reads, without rolling back siblings. With no menu or suggestions open, Esc cancels the group and reaps child processes. File contents must not determine tool status. Check capacity on the complete next request, not on projected results.
 
 **Loop check:** In a disposable checkout, use scripted model responses to request a read, an edit, and a test. Return a failing test result, then request a correction and a second test. Verify that each result reaches the corresponding call exactly once, the agent can correct its edit, and the final reply reports the actual test outcome.
 
 ### Steer or queue work
 
-The proposed shortcuts distinguish a correction to the current task (**steer**) from a separate task (**follow-up**).
+The default chat shortcuts distinguish a correction to the current task (**steer**) from a separate task (**follow-up**).
 
 | Action | Acceptance check |
 | --- | --- |
 | `Enter` while idle sends a new task. | Submit a prompt. The UI shows that work has started and continues to accept input. |
 | `Enter` while busy steers the current task. | While a tool is running, send “Stop editing and explain the failure.” The UI acknowledges the correction. After the dispatched group returns, the model receives it before another group starts. Already completed work is not undone. |
 | `Alt+Enter` while busy queues a follow-up. | Queue two requests, then send a steer. The steer affects the current task. The queued requests start in submission order, one at a time, after the preceding task finishes. Neither is sent as a correction. |
+| `Alt+↑` or `Alt+Q` withdraws pending inputs. | Queue two identical prompts with different modes. Confirm the preview reflects each mode. Retrieve them without stopping the tool, edit the follow-up, and resubmit it once. The other entry stays a draft and the original editor and cursor return. |
+| `Esc` stops work. | Close suggestions first. Stop a retry or a running tool. Check that queued prompts are now drafts, completed results survive and no prompt is replayed on resume. Ctrl+C clears chat; Ctrl+D deletes forward and exits only at an empty idle prompt without pending drafts or output. |
+
+### Compose and review input
+
+- Select a trusted skill by bare name or abbreviation. Tab completes the name without sending. Enter and Alt+Enter (or Ctrl+Q) work as for ordinary messages. The provider gets one expansion per accepted input. Show only the command in the queue, transcript and recall. Reject busy local commands with one replaceable hint and no transcript spam.
+- Wrap long drafts without changing their contents. Test vertical motion, word edits, undo and two folded pastes across resizes. Shift+Enter and Ctrl+J add a newline. Hidden sign-in values cannot be recalled, completed, exported or restored with undo.
+- Complete a project path with `@`. Check that directory selection continues the search and file selection inserts only a path. Do not read contents, follow links, search protected bd data or send a message.
+- Use Ctrl+G in idle chat. A successful editor session replaces only the draft. Cancellation preserves it. Both restore terminal modes and remove temporary files. Validate private keybindings as a unit at startup and reload. A failed reload keeps the previous bindings and does not confirm success.
+- Require a separate, default-cancel review before user-initiated Bash. Run only after showing the complete command and whether its output will be shared. Check that `!` attaches the result once to the next message unless detached, and `!!` stays out of requests, summaries, recall and storage. Do not reinterpret CLI prompts or model text as shell input. Model tool approvals are unchanged.
 
 ## Success measures
 
@@ -122,4 +132,4 @@ First-version choices:
 
 1. Allow regular project-file reads, writes and edits automatically. At startup, show the current Bash mode and warn that commands run without asking the user, without a sandbox, and with the user's permissions outside the project. [YOLO](../bd.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
 2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
-3. On cancellation or an unrecoverable model error, show undispatched inputs and clear the queues. Let the model handle individual tool failures.
+3. On explicit stop, keep undispatched inputs as editable drafts. On an unrecoverable model error, report the unsent inputs and clear the queues. Let the model handle individual tool failures.

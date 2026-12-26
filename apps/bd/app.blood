@@ -1,9 +1,9 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills }
+priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills, Drafts, ConfirmShell }
 
-priv enum Lifecycle { Running, Reload { settings: Settings }, ReviewingSkills, Quit }
+priv enum Lifecycle { Running, Reload { settings: Settings, keys: Keybindings }, ReviewingSkills, Quit }
 
 priv struct App {
     dir: str
@@ -26,7 +26,18 @@ priv struct App {
     screen: Screen = .Chat
     foreground: Foreground = .Idle
     reported: Option<ProgramStatus> = .None
+    keys: Keybindings = Keybindings {}
     editor: tui.Editor = tui.Editor.new()
+    framed: bool = false
+    file_menu: bool = false
+    paths: PathSearch = PathSearch {}
+    notice: str = ""
+    local_shell: str = ""
+    attachment: str = ""
+    drafts: Vec<agent.QueuedInput> = []
+    parked: tui.Editor = tui.Editor.new()
+    editing_follow: Option<bool> = .None
+    draft_index: u64 = 0
     sent: Vec<str> = []
     history_offset: u64 = 0
     draft: tui.Editor = tui.Editor.new()
@@ -99,6 +110,7 @@ priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, 
 priv enum StopCause { Failed, Cancelled }
 
 priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
+    app.notice = ""
     app.foreground = if cause is .Cancelled { .Idle } else { .Error }
     app.compact.waiting = false
     app.turn_start = .None

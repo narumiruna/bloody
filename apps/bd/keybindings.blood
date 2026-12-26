@@ -1,0 +1,122 @@
+namespace bd
+
+priv struct Keybindings {
+    wsl: bool = false
+    entries: Vec<Keybinding> = chat_bindings(false)
+}
+
+priv struct Keybinding {
+    name: str
+    action: tui.Key
+    physical: tui.Key
+    label: str
+}
+
+priv fn binding(move name: str, move action: tui.Key, move label: str) -> Keybinding {
+    let physical = action.clone()
+    Keybinding { name, action, physical, label }
+}
+
+// Keyboard.feed already groups equivalent encodings. Moving an action frees
+// its entire chord, not just the alias chosen for the hint.
+priv fn chat_bindings(wsl: bool) -> Vec<Keybinding> {
+    [
+        binding("submit", .Enter, "Enter")
+        binding("newline", .ShiftEnter, "Shift+Enter")
+        binding("follow_up", .AltEnter, if wsl { "Ctrl+Q" } else { "Alt+Enter" })
+        binding("take_queue", .TakeQueue, if wsl { "Alt+Q" } else { "Alt+Up" })
+        binding("complete", .Tab, "Tab")
+        binding("toggle_tools", .ToggleTools, "Ctrl+O")
+        binding("external", .External, "Ctrl+G")
+        binding("undo", .Undo, if wsl { "Alt+Z" } else { "Ctrl+-" })
+        binding("word_left", .WordLeft, "Ctrl+Left")
+        binding("word_right", .WordRight, "Ctrl+Right")
+        binding("delete_word", .DeleteWord, "Ctrl+W")
+        binding("kill_start", .KillStart, "Ctrl+U")
+        binding("kill_end", .KillEnd, "Ctrl+K")
+        binding("clear", .Interrupt, "Ctrl+C")
+    ]
+}
+
+priv fn physical_key(label: str) -> tui.Key fails { StorageError } {
+    // Only spare chords and the actions in the table are assignable. An
+    // alias must not mask a fixed control such as Ctrl+D or navigation.
+    let letter = tui.Key.letter_chord(label)
+    if letter is .Some(.Shortcut(name)) { return .Shortcut(name.clone()) }
+    for entry in chat_bindings(false) {
+        if entry.label == label || (letter is .Some(key) && key == entry.action) { return entry.action.clone() }
+    }
+    fail .InvalidSettings
+}
+
+priv fn parse_keys(json: str, wsl: bool) -> Keybindings fails { StorageError } {
+    let entries = chat_bindings(wsl)
+    let seen = Set.new<str>()
+    let cursor = std.json.Cursor.new(json)
+    while (cursor.next_field() ?? fail .InvalidSettings) is .Some(field) {
+        let name = field.key_str() ?? fail .InvalidSettings
+        let label = field.value.decode<str>() ?? fail .InvalidSettings
+        if !seen.insert(name.clone()) { fail .InvalidSettings }
+        for entry in mut entries {
+            if entry.name != name { continue }
+            entry.physical = physical_key(label)?
+            entry.label = label.clone()
+            break
+        } else { fail .InvalidSettings }
+    }
+    if !cursor.at_end() { fail .InvalidSettings }
+    // Validate the final table so swaps work in either order.
+    for i in 0..entries.len() {
+        for j in 0..i {
+            if entries[i].physical == entries[j].physical { fail .InvalidSettings }
+        }
+    }
+    Keybindings { wsl, entries }
+}
+
+priv fn read_keys(dir: str, wsl: bool) -> Keybindings needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let json = read_private("${directory_path(lock)}/keybindings.json")? ?? "{}"
+    parse_keys(json, wsl)?
+}
+
+priv fn load_keys(dir: str) -> Keybindings needs { std.sys.Fs, std.sys.Env } fails { StorageError } {
+    let wsl = std.sys.Env.var_non_empty("WSL_DISTRO_NAME").is_some() || std.sys.Env.var_non_empty("WSL_INTEROP").is_some()
+    read_keys(dir, wsl)?
+}
+
+priv fn reload_keys(app: App) -> Keybindings needs { std.sys.Fs } fails { StorageError } {
+    read_keys(app.dir, app.keys.wsl)?
+}
+
+// Sign-in can own the foreground after the login form has closed.
+priv fn use_chat_keys(app: App) -> bool {
+    app.screen is .Chat && (app.working.is_empty() || app.session.busy())
+}
+
+priv fn bound_key(app: App, key: tui.Key) -> tui.Key {
+    if !use_chat_keys(app) { return key.clone() }
+    let replaced = false
+    for entry in app.keys.entries {
+        if entry.physical == key { return entry.action.clone() }
+        if entry.action == key { replaced = true }
+    }
+    if replaced { return .Shortcut("") }
+    key.clone()
+}
+
+priv fn key_label(app: App, key: tui.Key) -> str {
+    if key is .Escape { return "Esc" }
+    if key is .CtrlD { return "Ctrl+D" }
+    if !use_chat_keys(app) {
+        for entry in chat_bindings(app.keys.wsl) {
+            if entry.action == key { return entry.label.clone() }
+        }
+        return ""
+    }
+    for entry in app.keys.entries {
+        if entry.action == key { return entry.label.clone() }
+    }
+    ""
+}

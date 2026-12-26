@@ -1,0 +1,98 @@
+namespace bd
+
+priv struct PathSearch {
+    start: Option<u64> = .None
+    folder: str = ""
+    query: str = ""
+    names: Vec<str> = []
+    restart: bool = false
+    pending: bool = false
+}
+
+// Only the text up to the caret participates. A directory containing spaces
+// leaves an open quote after @ until the user selects its final component.
+priv fn path_token(text: str, pos: u64) -> Option<(u64, str)> {
+    let from = if pos > 1026 { text.floor_char_boundary(pos - 1026) } else { 0 }
+    let start = loop (end: u64 = pos) {
+        let at = from + (std.text.rfind(text[from..end], "@") ?? return .None)
+        if at == 0 || std.text.is_whitespace(std.text.decode_char(text, text.floor_char_boundary(at - 1)).c) { break at }
+        continue(at)
+    }
+    let quoted = text[start + 1..pos].starts_with("\"")
+    let offset = if quoted { start + 2 } else { start + 1 }
+    let query: view str = text[offset..pos]
+    for c in query.chars() {
+        if c == '"' || c < 32 || (!quoted && std.text.is_whitespace(c)) { return .None }
+    }
+    .Some((start, query.to_owned()))
+}
+
+priv fn leaf_start(path: str) -> u64 {
+    let slash = std.text.rfind(path, "/") ?? return 0
+    slash + 1
+}
+
+priv fn path_labels(mut app: App) {
+    let groups: Vec<Vec<str>> = [[], [], []]
+    for name in app.paths.names {
+        let relative: view str = name[app.paths.folder.len()..]
+        let end = if relative.ends_with("/") { relative.len() - 1 } else { relative.len() }
+        let leaf = leaf_start(relative[..end])
+        if leaf > 0 && app.paths.query.is_empty() { continue }
+        let lower = std.text.ascii_lower_str(relative[..end].clone())
+        let rank = std.num.min(match_rank(lower, app.paths.query), match_rank(lower[leaf..], app.paths.query))
+        if rank < groups.len() { groups[rank].push(name.clone()) }
+    }
+    let labels: Vec<str> = []
+    for group in move groups {
+        group.sort()
+        for label in move group { labels.push(move label) }
+    }
+    // Do not move the selection out from under someone paging through a scan.
+    let index: u64 = 0
+    if app.suggestions.index > 0 && app.suggestions.labels.get_view(app.suggestions.index) is .Some(selected) {
+        for i in 0..labels.len() { if labels[i] == selected { index = i; break } }
+    }
+    app.suggestions.index = index
+    app.suggestions.labels = move labels
+    app.file_menu = app.paths.pending || !app.suggestions.labels.is_empty()
+}
+
+priv fn complete_paths(mut app: App, start: u64, query: str) {
+    let split = leaf_start(query)
+    let folder: view str = query[..split]
+    if app.paths.start != .Some(start) || app.paths.folder != folder {
+        app.paths = PathSearch { start: .Some(start), folder: folder.to_owned(), restart: true, pending: true }
+    }
+    app.paths.query = std.text.ascii_lower_str(query[split..].clone())
+    app.suggestions.index = 0
+    path_labels(mut app)
+}
+
+// Keystrokes only filter the current directory's bounded cache. The next
+// terminal poll discards any old cursor before it can publish stale results.
+priv fn poll_paths(mut app: App, mut scan: coding_agent.PathScan) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if app.screen != .Chat && app.paths.start.is_some() { dismiss_completion(mut app) }
+    if !app.paths.pending { scan.cancel(); return false }
+    if app.paths.restart {
+        scan.start(app.paths.folder, app.dir)
+        app.paths.restart = false
+    }
+    let before = app.paths.names.len()
+    app.paths.pending = scan.poll(mut app.paths.names)
+    if app.paths.names.len() == before && app.paths.pending { return false }
+    path_labels(mut app)
+    true
+}
+
+priv fn insert_path(mut app: App, label: str) {
+    let pos = app.editor.position()
+    let .Some(start) = app.paths.start else { return }
+    let folder = label.ends_with("/")
+    let quoted = for c in label.chars() { if std.text.is_whitespace(c) { break true } } else { false }
+    let path = if folder {
+        if quoted { "@\"$label" } else { "@$label" }
+    } else if quoted { "\"$label\"" } else { label.clone() }
+    app.editor.replace_range(start, pos, path)
+    if folder { complete(mut app) } else { dismiss_completion(mut app) }
+}

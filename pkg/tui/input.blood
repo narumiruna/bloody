@@ -2,8 +2,9 @@ namespace tui
 
 @derive(Eq)
 pub enum Key {
-    Text(str), Backspace, Delete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
-    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, Eof
+    Text(str), Paste(str), Backspace, Delete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
+    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, CtrlD, Eof,
+    TakeQueue, External, Undo, WordLeft, WordRight, DeleteWord, KillEnd, KillStart, Shortcut(str)
 }
 
 priv const PASTE_END: str = "\x1b[201~"
@@ -37,10 +38,6 @@ priv fn sequence(code: str) -> Option<Key> {
         "\x1b[3~" => .Some(.Delete)
         "\x1b[5~" => .Some(.PageUp)
         "\x1b[6~" => .Some(.PageDown)
-        "\x1b[27;5;99~" => .Some(.Interrupt)
-        "\x1b[27u" => .Some(.Escape)
-        "\x1b[27;2;13~" => .Some(.ShiftEnter)
-        "\x1b[27;3;13~" => .Some(.AltEnter)
         _ => extended_key(code)
     }
 }
@@ -50,8 +47,10 @@ priv fn extended_key(code: str) -> Option<Key> {
     if !code.starts_with("\x1b[") || code.len() < 4 { return .None }
     let final = code[code.len()-1..code.len()]
     let fields = code[2..code.len()-1].clone().split(";")
-    if fields.len() > 2 || fields[0].is_empty() { return .None }
-    let params = if fields.len() == 2 { fields[1].clone() } else { "1" }
+    // xterm modifyOtherKeys uses CSI 27;modifier;codepoint~.
+    let modify = final == "~" && fields.len() == 3 && fields[0] == "27"
+    if (!modify && fields.len() > 2) || fields[0].is_empty() { return .None }
+    let params = if fields.len() >= 2 { fields[1].clone() } else { "1" }
     let modifiers = params.split(":")
     if modifiers.len() > 2 { return .None }
     let event = if modifiers.len() == 2 { modifiers[1] } else { "1" }
@@ -61,55 +60,58 @@ priv fn extended_key(code: str) -> Option<Key> {
     if flags == 0 || flags > 256 { return .None }
     let mod_key = (flags - 1) % 64
     let key = fields[0]
-    if mod_key == 0 {
-        if key == "1" {
-            return match final {
-                "A" => .Some(.Up)
-                "B" => .Some(.Down)
-                "C" => .Some(.Right)
-                "D" => .Some(.Left)
-                "H" => .Some(.Home)
-                "F" => .Some(.End)
-                _ => .None
-            }
-        }
-        if final == "~" {
-            return match key {
-                "3" => .Some(.Delete)
-                "5" => .Some(.PageUp)
-                "6" => .Some(.PageDown)
-                _ => .None
-            }
-        }
-        if final != "u" { return .None }
-        if event == "1" && key == "27" { return .Some(.Escape) }
-        if event == "1" && key == "13" { return .Some(.Enter) }
-        if event == "1" && key == "9" { return .Some(.Tab) }
-        return match key {
-            "57350" => .Some(.Left)
-            "57351" => .Some(.Right)
-            "57352" => .Some(.Up)
-            "57353" => .Some(.Down)
-            "127" => .Some(.Backspace)
+    if key == "1" && final != "u" {
+        if mod_key == 2 && event == "1" && final == "A" { return .Some(.TakeQueue) }
+        if mod_key == 4 && final == "D" { return .Some(.WordLeft) }
+        if mod_key == 4 && final == "C" { return .Some(.WordRight) }
+        if mod_key != 0 { return .None }
+        return match final {
+            "A" => .Some(.Up)
+            "B" => .Some(.Down)
+            "C" => .Some(.Right)
+            "D" => .Some(.Left)
+            "H" => .Some(.Home)
+            "F" => .Some(.End)
             _ => .None
         }
     }
-    // Never repeat commands: a second interrupt can exit bd.
-    if final != "u" || event != "1" { return .None }
-    if key == "13" && mod_key == 1 { return .Some(.ShiftEnter) }
-    if key == "13" && mod_key == 2 { return .Some(.AltEnter) }
-    if mod_key != 4 { return .None }
-    match key.split(":")[0] {
-        "97" => .Some(.Home)
-        "98" => .Some(.Left)
-        "99" => .Some(.Interrupt)
-        "100" => .Some(.Eof)
-        "101" => .Some(.End)
-        "102" => .Some(.Right)
-        "111" => .Some(.ToggleTools)
-        "117" => .Some(.Clear)
-        _ => .None
+    if !modify && final == "~" && mod_key == 0 {
+        return match key {
+            "3" => .Some(.Delete)
+            "5" => .Some(.PageUp)
+            "6" => .Some(.PageDown)
+            _ => .None
+        }
     }
+    if !modify && final != "u" { return .None }
+    let point = if modify { fields[2].clone() } else { key.split(":")[0].clone() }
+    let n = std.num.parse_u64(point) ?? return .None
+    if mod_key == 0 {
+        if event == "1" && n == 27 { return .Some(.Escape) }
+        if event == "1" && n == 13 { return .Some(.Enter) }
+        if event == "1" && n == 10 { return .Some(.ShiftEnter) }
+        if event == "1" && n == 9 { return .Some(.Tab) }
+        return match n {
+            57350 => .Some(.Left)
+            57351 => .Some(.Right)
+            57352 => .Some(.Up)
+            57353 => .Some(.Down)
+            127 => .Some(.Backspace)
+            _ => .None
+        }
+    }
+    if mod_key == 4 && n == 57350 { return .Some(.WordLeft) }
+    if mod_key == 4 && n == 57351 { return .Some(.WordRight) }
+    // Accept repeats for navigation, but never replay a command.
+    if event != "1" { return .None }
+    if mod_key == 1 && n == 13 { return .Some(.ShiftEnter) }
+    if mod_key == 2 && n == 13 { return .Some(.AltEnter) }
+    if mod_key == 2 && n == 57352 { return .Some(.TakeQueue) }
+    if mod_key == 4 && n == 45 { return .Some(.Undo) }
+    if n < 97 || n > 122 { return .None }
+    if mod_key == 4 { return ctrl_letter(n.to_u8()) }
+    if mod_key == 2 { return alt_letter(n.to_u8()) }
+    .None
 }
 
 priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> bool {
@@ -124,8 +126,13 @@ priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> b
             k.after_cr = b == 13
             return true
         }
-        keys.push(.Escape)
-        return false
+        if b == 27 {
+            keys.push(.Escape)
+            return false
+        }
+        // A prefixed letter is one Alt chord, never Esc followed by text.
+        if alt_letter(b) is .Some(key) { keys.push(move key) }
+        return b < 128
     }
     // Consume unsupported sequences through their final byte, not as editable text.
     if b < 32 || b > 126 {
@@ -155,7 +162,7 @@ priv fn Keyboard.flush_text(mut k: Keyboard, mut keys: Vec<Key>, partial: bool) 
     }
 }
 
-/// Pass an empty slice after the Esc timeout. Paste is one text event, never keystrokes.
+/// Pass an empty slice after the Esc timeout. Paste is a single event, never keystrokes.
 pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
     let keys: Vec<Key> = []
     if bytes.is_empty() && k.pending_escape() {
@@ -172,7 +179,10 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
                 if k.late_escape {
                     k.buffer.clear()
                     k.late_escape = false
-                } else { k.flush_text(mut keys, false) }
+                } else {
+                    keys.push(.Paste(std.text.from_utf8_lossy(k.buffer.view_of())))
+                    k.buffer.clear()
+                }
             }
             continue
         }
@@ -201,19 +211,12 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
         k.flush_text(mut keys, false)
         k.after_cr = b == 13
         match b {
-            1 => keys.push(.Home)
-            2 => keys.push(.Left)
-            3 => keys.push(.Interrupt)
-            4 => keys.push(.Eof)
-            5 => keys.push(.End)
-            6 => keys.push(.Right)
             8 | 127 => keys.push(.Backspace)
             9 => keys.push(.Tab)
-            10 | 13 => keys.push(.Enter)
-            15 => keys.push(.ToggleTools)
-            21 => keys.push(.Clear)
+            13 => keys.push(.Enter)
             27 => k.escape = "\x1b"
-            _ => {}
+            31 => keys.push(.Undo)
+            _ => if b >= 1 && b <= 26 && ctrl_letter(b + 96) is .Some(key) { keys.push(move key) }
         }
     }
     if !k.paste && !k.late_escape { k.flush_text(mut keys, true) }

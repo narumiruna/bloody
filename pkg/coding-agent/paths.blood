@@ -1,0 +1,122 @@
+namespace coding_agent
+
+// Keep only the current directory open. Each poll resumes its kernel cursor;
+// even one enormous directory must not monopolize the input loop.
+pub linear struct PathScan {
+    priv anchor: str
+    priv mount: Option<u64>
+    priv ids: Vec<std.sys.FileId> = []
+    priv todo: std.VecDeque<str> = std.VecDeque.new()
+    priv folder: str = ""
+    priv listing: Option<std.os.DirFd> = .None
+    priv cursor: std.os.DirCursor = std.os.DirCursor.new()
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv remaining: u64 = 0
+    priv deadline: u64 = 0
+}
+
+/// The caller keeps the pinned project descriptor open until close.
+pub fn PathScan.new(project: std.os.Fd) -> PathScan needs { std.sys.Fs } {
+    PathScan { anchor: fd_path(project), mount: skill_mount(project) }
+}
+
+pub fn PathScan.close(move scan: PathScan) needs { std.os.Libc } {
+    let PathScan { listing, .. } = move scan
+    if move listing is .Some(dir) { std.os.DirFd.close_quiet(move dir) }
+}
+
+pub fn PathScan.cancel(mut scan: PathScan) needs { std.os.Libc } {
+    if scan.listing.take() is .Some(dir) { std.os.DirFd.close_quiet(move dir) }
+    scan.todo.clear()
+    scan.remaining = 0
+}
+
+priv fn path_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let lower = std.text.ascii_lower_str(name)
+    if lower == ".git" || lower == ".bd" { return false }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == '"' || c == '\\' { return false }
+    }
+    true
+}
+
+/// Start a new bounded search, optionally scoped to a relative folder ending in '/'.
+pub fn PathScan.start(mut scan: PathScan, folder: str, config_dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    scan.cancel()
+    if scan.mount.is_none() || folder.len() > 1024 { return }
+    if !folder.is_empty() {
+        if !folder.ends_with("/") { return }
+        let parts = folder.split_views("/")
+        if parts.len() > 17 { return }
+        for i in 0..parts.len() - 1 { if !path_component(parts[i]) { return } }
+    }
+    let root = std.sys.Fs.read_link(scan.anchor) ?? return
+    let config = std.sys.Fs.resolve(config_dir) ?? return
+    if root == config || std.path.is_under_in(.Posix, root, config) { return }
+    scan.ids = protected_ids(config_dir) ?? return
+    scan.todo.push_back(folder.clone())
+    scan.remaining = 4096
+    scan.deadline = std.sys.Clock.now() + 2_000_000_000
+}
+
+priv fn PathScan.open_next(mut scan: PathScan, move folder: str) needs { std.sys.Fs, std.os.Libc } {
+    let dir = walk_dir(scan.anchor, folder, scan.ids, scan.mount) ?? return
+    defer std.os.close_quiet(move dir)
+    let listing = std.os.DirFd.open_dir_nofollow_bytes("${fd_path(dir)}/.") ?? return
+    scan.folder = move folder
+    scan.cursor = std.os.DirCursor.new()
+    let old = std.mem.replace(mut scan.listing, .Some(move listing))
+    if move old is .Some(previous) { std.os.DirFd.close_quiet(move previous) }
+}
+
+// O_PATH obtains metadata without reading file contents or opening a device.
+// Check the pinned identity and mount rather than trusting dirent names or types.
+priv fn PathScan.entry(mut scan: PathScan, dir: i32, name: str, mut paths: Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    if !path_component(name) || scan.folder.len() + name.len() > 1024 { return }
+    let fd = std.os.open("/proc/self/fd/$dir/$name", 0x0020_0000i32 | std.os.o_nofollow(), 0) ?? return
+    defer std.os.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return
+    if stat.kind != .Dir && (stat.kind != .File || stat.nlink != 1) { return }
+    if protected(stat, scan.ids) || skill_mount(fd) != scan.mount { return }
+    let path = "${scan.folder}$name"
+    if stat.kind == .Dir {
+        path.push("/")
+        if path.split_views("/").len() <= 17 { scan.todo.push_back(path.clone()) }
+    }
+    paths.push(move path)
+}
+
+// A subdirectory may have moved out of the project between terminal polls.
+priv fn PathScan.still_inside(scan: PathScan) -> bool needs { std.sys.Fs } {
+    let .Some(dir) = scan.listing else { return true }
+    let root = std.sys.Fs.read_link(scan.anchor) ?? return false
+    let actual = std.sys.Fs.read_link("/proc/self/fd/${dir.raw_fd()}") ?? return false
+    actual == std.path.normalize(std.path.join(root, scan.folder))
+}
+
+/// Append a page of relative names. True means more work remains.
+pub fn PathScan.poll(mut scan: PathScan, mut paths: Vec<str>) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let slice = std.sys.Clock.now() + 4_000_000
+    if !scan.still_inside() { scan.cancel(); return false }
+    for _ in 0..256 {
+        let now = std.sys.Clock.now()
+        if scan.remaining == 0 || now >= scan.deadline { scan.cancel(); return false }
+        if now >= slice { return true }
+        let .Some(dir) = scan.listing else {
+            let .Some(folder) = scan.todo.pop_front() else { return false }
+            scan.open_next(move folder)
+            continue
+        }
+        let next = scan.cursor.next(dir, mut scan.buf, 16384) ?? .None
+        let .Some(entry) = next else {
+            if scan.listing.take() is .Some(done) { std.os.DirFd.close_quiet(move done) }
+            continue
+        }
+        scan.remaining -= 1
+        let name = std.text.from_utf8_slice(scan.buf.view_range(entry.name_off, entry.name_off + entry.name_len)) ?? continue
+        let raw = dir.raw_fd()
+        scan.entry(raw, name, mut paths)
+    }
+    true
+}

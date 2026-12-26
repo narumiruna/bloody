@@ -55,7 +55,10 @@ priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fail
             message.push_bytes(bytes[start..i])
             let text = message.to_str() ?? fail .StorageUnavailable
             let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
-            if move entry is .Message { role: .User, content, skill_command, .. } {
+            if move entry is .Message { role: .User, content, skill_command, attachment_at, .. } {
+                if attachment_at is .Some(at) && at < content.len() && content.is_char_boundary(at) {
+                    return tui.label(content[..at], 100)
+                }
                 return tui.label(skill_command ?? content, 100)
             }
             fail .StorageUnavailable
@@ -118,11 +121,13 @@ priv fn decode_image(url: str) -> ai.Image fails { StorageError } {
 priv struct ReviewInput {
     content: str
     follow: bool
+    skill: bool
     resolved: bool = false
 }
 
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
+    attachments: Map<u64, u64> = Map.new()
     skill_commands: Map<u64, str> = Map.new()
     results: std.VecDeque<ResultInfo> = std.VecDeque.new()
     inputs: Vec<ReviewInput> = []
@@ -182,35 +187,50 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
                 let _ = session.restore_checkpoint(agent.Checkpoint { generation, boundary, summary, usage })
             }
         }
-        .Queued { content, follow } => {
+        .Queued { content, follow, skill } => {
+            let manual = skill ?? false
+            if manual {
+                let name = content.strip_prefix(SKILL_PREFIX) ?? fail .StorageUnavailable
+                if name.is_empty() || std.text.trim_start_view(name).len() != name.len() { fail .StorageUnavailable }
+            }
             let index = recovery.inputs.len()
             if follow { recovery.followups.push_back(index) }
             else { recovery.steers.push_back(index) }
-            recovery.inputs.push(ReviewInput { content, follow })
+            recovery.inputs.push(ReviewInput { content, follow, skill: manual })
         }
         .Discard {} => {
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images, skill_command } => {
-            if !pending.is_empty() { fail .StorageUnavailable }
+        .Message { role, content, images, skill_command, attachment_at } => {
+            if attachment_at is .Some(at) {
+                if role != .User || skill_command.is_some() || !images.is_empty() || at == 0 || at >= content.len() ||
+                    !content.is_char_boundary(at) || !content[at..].starts_with("\n\n$SHELL_DATA\n") ||
+                    !recovery.steers.is_empty() || !recovery.followups.is_empty() { fail .StorageUnavailable }
+                recovery.attachments.insert(session.history.len(), at)
+            }
+            if !pending.is_empty() || (role != .User && skill_command.is_some()) { fail .StorageUnavailable }
             if role == .Developer {
                 if content != agent.STOP_NOTICE || !images.is_empty() { fail .StorageUnavailable }
                 // A stopped turn's remaining inputs are for review only.
                 recovery.steers = std.VecDeque.new()
                 recovery.followups = std.VecDeque.new()
             } else if role == .User {
-                // Display only. Never resolve a skill or replace its recorded model input.
-                if move skill_command is .Some(command) {
-                    recovery.skill_commands.insert(session.history.len(), move command)
-                }
                 // The user history record itself acknowledges dispatch, so a crash
                 // cannot separate a delivered message from its acknowledgement.
                 let index = if recovery.steers.is_empty() { recovery.followups.pop_front() }
                             else { recovery.steers.pop_front() }
                 if index is .Some(i) {
-                    if recovery.inputs[i].content != content { fail .StorageUnavailable }
+                    let queued = recovery.inputs[i]
+                    if queued.skill {
+                        let .Some(command) = skill_command else { fail .StorageUnavailable }
+                        if queued.content != command || content.is_empty() || !images.is_empty() { fail .StorageUnavailable }
+                    } else if skill_command.is_some() || queued.content != content { fail .StorageUnavailable }
                     recovery.inputs[i].resolved = true
+                }
+                // Display only. Never resolve a skill or replace its recorded model input.
+                if move skill_command is .Some(command) {
+                    recovery.skill_commands.insert(session.history.len(), move command)
                 }
             }
             let msg = ai.Message { role, content }
@@ -269,7 +289,8 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
         match session.history[index] {
             .Message(msg) => {
                 if msg.role == .User {
-                    let display = recovery.skill_commands.lookup(index) ?? msg.content.clone()
+                    let display = if recovery.attachments.lookup(index) is .Some(at) { msg.content[..at].clone() }
+                        else { recovery.skill_commands.lookup(index) ?? msg.content.clone() }
                     transcript.push_prompt(display)
                     sent.push(move display)
                 } else if msg.role == .Assistant { transcript.push_markdown(ASSISTANT, msg.content) }
@@ -303,7 +324,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
         let tag = if input.follow { "  not sent · follow-up  " } else { "  not sent · steer  " }
         transcript.push(tag, input.content)
     }
-    reset_recall(mut app)
+    reset_drafts(mut app)
     app.sent = move sent
     app.skill_commands = move recovery.skill_commands
     if app.detailed_ui { transcript.toggle_tools() }

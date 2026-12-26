@@ -112,18 +112,24 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
 }
 
 priv fn schedule(mut app: App) {
-    if app.job.is_some() || app.screen != .Chat || !app.session.busy() { return }
+    if app.job.is_some() || (app.screen != .Chat && app.screen != .Drafts) || !app.session.busy() { return }
     let before = app.session.history.len()
     if app.compact.waiting && app.compact.active.is_some() { return }
-    let step = if app.compact.waiting { agent.Step.Model } else { app.session.next() }
+    let step = if app.compact.waiting { agent.Step.Model } else { app.session.next_named(mut app.skill_commands) }
     while step is .Tool(call) && app.action_failed && call.name != "read" {
         app.session.result(SKIP_FAILED.clone())
-        step = app.session.next()
+        step = app.session.next_named(mut app.skill_commands)
     }
     if !(step is .Tool(_)) { app.action_failed = false }
     show_undispatched(mut app, before)
+    for i in before..app.session.history.len() {
+        if app.session.history[i] is .Message(msg) && msg.role == .User {
+            app.transcript.push_prompt(app.skill_commands.get_view(i) ?? msg.content)
+        }
+    }
     match move step {
         .Idle => {
+            if app.notice == BUSY_COMMAND { app.notice = "" }
             app.turn_start = .None
             app.elapsed = 0
             app.foreground = .Done

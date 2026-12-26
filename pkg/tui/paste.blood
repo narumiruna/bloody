@@ -1,0 +1,72 @@
+namespace tui
+
+// Metadata only: Editor.text remains the sole source of the pasted bytes.
+@derive(Copy)
+priv struct Fold { start: u64, end: u64, lines: u64, chars: u64 }
+
+priv fn folded(start: u64, text: str) -> Option<Fold> {
+    let lines: u64 = 1
+    let chars: u64 = 0
+    for c in text.chars() {
+        if c == 10 { lines += 1 }
+        chars += 1
+    }
+    if lines <= 10 && chars <= 1000 { return .None }
+    .Some(Fold { start, end: start + text.len(), lines, chars })
+}
+
+priv fn caption(f: Fold, cells: u64) -> str {
+    let name = if f.lines > 10 { "[paste ${f.lines} lines]" } else { "[paste ${f.chars} chars]" }
+    if name.len() <= cells { return name }
+    label("[paste]", cells)
+}
+
+// The first block that ends after this byte. Non-overlapping, in source order.
+priv fn fold_index(e: Editor, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = e.folds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if e.folds[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// True when a completion starting here would rewrite a hidden part of the draft.
+pub fn Editor.folded_at(e: Editor, offset: u64) -> bool {
+    let i = fold_index(e, offset)
+    i < e.folds.len() && e.folds[i].start <= offset
+}
+
+priv fn shift_folds(mut e: Editor, start: u64, end: u64, size: u64, paste: Option<Fold>) {
+    let i = fold_index(e, start)
+    if i == e.folds.len() {
+        if paste is .Some(f) { e.folds.push(f) }
+        return
+    }
+    // A completion that edits only part of a block expands the remaining bytes.
+    let keep: Vec<Fold> = e.folds.slice(0, i)
+    if paste is .Some(f) { keep.push(f) }
+    for j in i..e.folds.len() {
+        let f = e.folds[j]
+        if f.start < end { continue }
+        f.start = f.start - (end - start) + size
+        f.end = f.end - (end - start) + size
+        keep.push(f)
+    }
+    e.folds = move keep
+}
+
+priv fn shown(e: Editor, start: u64, end: u64, cells: u64) -> str {
+    let at = start
+    let out = ""
+    for i in fold_index(e, at)..e.folds.len() {
+        let f = e.folds[i]
+        if f.start >= end { break }
+        out.push(single_line(e.text[at..f.start]))
+        out.push(caption(f, cells))
+        at = f.end
+    }
+    out.push(single_line(e.text[at..end]))
+    out
+}

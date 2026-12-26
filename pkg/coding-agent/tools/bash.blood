@@ -1,5 +1,14 @@
 namespace coding_agent
 
+/// Only for an explicitly confirmed user command. Model calls must use Approval.run.
+pub fn local_bash(command: str, project: std.os.Fd, sanitize: str -> str) -> ToolResult needs { std.sys.Process } {
+    let raw = bash(command, "/proc/self/fd/${project.borrow().raw_fd()}", 600_000_000_000)
+    // Visible control characters can occupy more bytes or lines than the original.
+    let result = bounded(sanitize(raw.output), raw.status)
+    result.truncated = raw.truncated || result.truncated
+    move result
+}
+
 priv fn bash_error(kind: std.sys.IoKind) -> str {
     if kind is .TimedOut { "Error: bash timed out." }
     else { "Error: bash process I/O failed." }

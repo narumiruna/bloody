@@ -45,6 +45,7 @@ test "reload waits for skill review and skipping does not grant access" {
         defer pins.close()
         save_login(app.dir, app.settings, fake_key())?
         let _ = project_guide(app.cwd, "private-guide")?
+        write_private("${app.dir}/keybindings.json", r#"{"submit":"Ctrl+R"}"#)?
         submit(mut app, "/reload", false)
         let cwd = app.cwd.clone()
         rebuild(mut app, mut pins, move cwd, true)
@@ -52,6 +53,8 @@ test "reload waits for skill review and skipping does not grant access" {
         assert frame(mut app, 110, 24).contains("Trust project skills?") && !app.transcript.contains("✓ Reloaded")
         chat_key(mut app, pins, .Escape)
         assert app.lifecycle is .Running && app.transcript.contains("✓ Reloaded · Conversation kept")
+        assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
+        assert key_label(app, .Enter) == "Ctrl+R"
         assert !app.skills.prompt().contains("private-guide") && !std.sys.Fs.exists("${app.dir}/trust.json")?
     }
 }
@@ -68,7 +71,7 @@ test "reload rebuilds even with identical settings and no saved conversation" {
         submit(mut app, "queued", true)
         submit(mut app, "/reload", false)
         assert app.session.queued() == 1 && app.session.busy()
-        on_key(mut app, .Interrupt)
+        on_key(mut app, .Escape)
         let count = app.session.history.len()
         let events = app.journal.unsaved.len()
         assert events > 0
@@ -88,6 +91,7 @@ test "reload rebuilds even with identical settings and no saved conversation" {
             assert app.compact.epoch > epoch && app.compact.failures == 0
             assert app.session.history.len() == count && app.session.history[1] is .Message(m) && m.content == "in memory"
             assert app.editor.text == "draft" && app.journal.failed && app.journal.unsaved.len() == events
+            assert app.drafts.len() == 1 && app.drafts[0].text == "queued" && app.drafts[0].follow
         }
         on_key(mut app, .Text("!"))
         assert app.editor.text == "draf!t"

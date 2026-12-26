@@ -6,8 +6,8 @@ pub struct Session {
     pub checkpoint: Option<Checkpoint> = .None
     pub history: Vec<ai.Item> = []
     priv pending: std.VecDeque<ai.Call> = std.VecDeque.new()
-    priv steering: Vec<ai.Message> = []
-    priv followups: std.VecDeque<ai.Message> = std.VecDeque.new()
+    priv inputs: std.VecDeque<PendingInput> = std.VecDeque.new()
+    priv steering: u64 = 0
     priv running: bool = false
     priv needs_reply: bool = false
 }

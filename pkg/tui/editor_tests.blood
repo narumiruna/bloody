@@ -52,3 +52,151 @@ test "vertical movement preserves display column through short lines and normali
     e.apply(.Text("?"))
     assert e.text == "界e\u{301}!x\n\nab?c"
 }
+
+test "soft wrap preserves words and column, crossing rows before history" {
+    let e = Editor { text: "one three\n界e\u{301}👩‍💻\nx" }
+    let original = e.text.clone()
+    // Six usable cells: "one " and "three" must be separate rows.
+    assert e.visual_lines(9, false) == 4
+    assert e.visual_lines(11, true) == 4
+    assert e.visual_lines(24, true) == 3
+    assert !e.move_visual(.Down, 9, false)
+    assert e.move_visual(.Up, 9, false) && e.position() == "one three\n".len()
+    assert e.move_visual(.Up, 9, false) && e.position() == 5
+    assert e.move_visual(.Up, 9, false) && e.position() == 1
+    assert !e.move_visual(.Up, 9, false)
+    e.apply(.End)
+    assert e.position() == 9
+    e.apply(.Home)
+    assert e.position() == 0
+    assert e.take() == original
+    e.apply(.Text("one two"))
+    assert e.visual_lines(6, false) == 2
+    assert e.move_visual(.Up, 6, false) && e.position() == 3
+    assert e.take() == "one two"
+}
+
+test "soft wrap owns the first byte of each continuation, even at exact width" {
+    let e = Editor { text: "abcd界👩‍💻" }
+    assert e.visual_lines(7, false) == 2
+    assert e.move_visual(.Up, 7, false) && e.position() == 3
+    assert e.move_visual(.Down, 7, false) && e.position() == e.text.len()
+    e.apply(.Left)
+    e.apply(.Left)
+    assert e.position() == 4
+    assert e.move_visual(.Up, 7, false) && e.position() == 0
+    e.apply(.End)
+    e.apply(.Text("\n"))
+    assert e.visual_lines(7, false) == 3
+    assert e.move_visual(.Up, 7, false) && e.position() == 4
+}
+
+test "word and line edits respect graphemes, punctuation, whitespace and hard breaks" {
+    let e = Editor { text: "first\n中文 hi_e\u{301},  👩‍💻last\nend" }
+    e.apply(.Home)
+    e.apply(.WordLeft)
+    assert e.position() == "first\n中文 hi_e\u{301},  👩‍💻".len()
+    e.apply(.DeleteWord)
+    e.apply(.DeleteWord)
+    assert e.text == "first\n中文 hi_e\u{301}last\nend"
+    e.apply(.WordLeft)
+    assert e.position() == "first\n中文 ".len()
+    e.apply(.WordLeft)
+    assert e.position() == "first\n中".len()
+    e.apply(.WordRight)
+    e.apply(.KillStart)
+    assert e.text == "first\n hi_e\u{301}last\nend"
+    e.apply(.KillEnd)
+    assert e.text == "first\n\nend"
+    e.apply(.Undo)
+    assert e.position() == "first\n".len()
+    e.apply(.WordRight)
+    assert e.position() == "first\n hi_e\u{301}last".len()
+}
+
+test "undo groups typing and restores the original cursor on clear, completion and replacement" {
+    let e = Editor { text: "/ex arg" }
+    e.apply(.WordLeft)
+    e.apply(.Left)
+    e.replace_range(0, 3, "/example")
+    assert e.text == "/example arg" && e.position() == 8
+    e.apply(.Text("1"))
+    e.apply(.Text("2"))
+    e.apply(.Clear)
+    assert e.text.is_empty()
+    e.apply(.Undo)
+    assert e.text == "/example12 arg" && e.position() == 10
+    e.apply(.Undo)
+    assert e.text == "/example arg" && e.position() == 8
+    e.apply(.Undo)
+    assert e.text == "/ex arg" && e.position() == 3
+    let end = e.text.len()
+    e.replace_range(0, end, "edited\r\nfile")
+    assert e.text == "edited\r\nfile" && e.visual_lines(40, true) == 2
+    e.apply(.Undo)
+    assert e.text == "/ex arg" && e.position() == 3
+    e.apply(.Text("!"))
+    assert e.take() == "/ex! arg"
+    e.apply(.Undo)
+    assert e.text.is_empty()
+}
+
+test "undo is bounded and hidden edits never enter history or retain folds" {
+    let e = Editor.new()
+    for _ in 0..UNDO_LIMIT + 1 { e.apply(.Paste("x")) }
+    assert e.undo.edits.len() == UNDO_LIMIT
+    e.apply(.Paste(std.text.repeat("x", UNDO_BYTES)))
+    e.apply(.Clear)
+    assert e.undo.edits.is_empty() && e.undo.bytes == 0
+    e.apply(.Text("draft"))
+    e.apply_hidden(.Clear)
+    e.apply_hidden(.Paste(std.text.repeat("secret\n", 12)))
+    assert e.folds.is_empty() && e.undo.edits.is_empty()
+    e.apply_hidden(.Backspace)
+    e.apply_hidden(.Clear)
+    e.apply_hidden(.Undo)
+    e.apply(.Undo)
+    assert e.text.is_empty()
+}
+
+test "paste thresholds use normalized lines and Unicode scalars, not bytes or typed text" {
+    let e = Editor.new()
+    e.apply(.Paste(std.text.repeat("界", 1000)))
+    assert e.folds.is_empty()
+    e.apply(.Paste(std.text.repeat("界", 1001)))
+    assert e.folds.len() == 1
+    assert e.multiline_field(48, 1, "").contains("[paste 1001 chars]")
+    e.apply(.Paste(std.text.repeat("x\r\n", 9)))
+    assert e.folds.len() == 1
+    e.apply(.Paste(std.text.repeat("y\r\n", 10)))
+    assert e.folds.len() == 2
+    e.apply(.Text(std.text.repeat("a", 1001)))
+    assert e.folds.len() == 2
+    let expected = "${std.text.repeat("界", 2001)}${std.text.repeat("x\n", 9)}${std.text.repeat("y\n", 10)}${std.text.repeat("a", 1001)}"
+    assert e.take() == expected
+    assert e.folds.is_empty()
+}
+
+test "folds move, delete and undo as atomic ranges, not lookalike user text" {
+    let e = Editor.new()
+    let a = std.text.repeat("a\n", 10)
+    let b = std.text.repeat("b", 1001)
+    e.apply(.Text("[paste 11 lines]"))
+    e.apply(.Paste(a.clone()))
+    e.apply(.Paste(b.clone()))
+    e.apply(.Left)
+    e.apply(.Backspace)
+    assert e.text == "[paste 11 lines]$b"
+    e.apply(.Undo)
+    assert e.text == "[paste 11 lines]$a$b" && e.folds.len() == 2
+    e.apply(.Delete)
+    assert e.text == "[paste 11 lines]$a"
+    e.apply(.Left)
+    e.apply(.Backspace)
+    assert e.text == "[paste 11 lines$a"
+    e.apply(.Right)
+    e.apply(.DeleteWord)
+    assert e.text == "[paste 11 lines"
+    e.apply(.Undo)
+    assert e.take() == "[paste 11 lines$a"
+}

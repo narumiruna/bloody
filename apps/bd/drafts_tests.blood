@@ -1,0 +1,115 @@
+namespace bd
+
+test "retrieving identical messages and Skills preserves type, spelling, and the parked multiline caret" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        submit(mut app, "active", false)
+        submit(mut app, "duplicate", true)
+        submit(mut app, "duplicate", false)
+        submit(mut app, "/skill:check a", false)
+        submit(mut app, "/skill:check-workspace b", true)
+        on_key(mut app, .Text("original\n草稿"))
+        on_key(mut app, .Left)
+        on_key(mut app, .TakeQueue)
+        assert app.screen is .Drafts && app.session.busy() && app.session.queued() == 0
+        assert app.menu.labels == ["Follow-up  duplicate", "Steering  duplicate", "Steering  /skill:check a", "Follow-up  /skill:check-workspace b"]
+        on_key(mut app, .Escape)
+        assert app.drafts.len() == 4 && app.editor.position() == "original\n草".len()
+        on_key(mut app, .TakeQueue)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Text(" edited"))
+        on_key(mut app, .Escape)
+        assert app.screen is .Drafts && app.drafts[0].text == "duplicate edited" && app.session.queued() == 0
+        on_key(mut app, .Enter)
+        on_key(mut app, .Enter)
+        assert app.session.queued_input(0) is .Some(item) && item.text == "duplicate edited" && item.follow
+        assert app.drafts.len() == 3 && app.editor.text == "original\n草稿"
+        on_key(mut app, .Text("-"))
+        assert app.editor.text == "original\n草-稿"
+        on_key(mut app, .TakeQueue)
+        on_key(mut app, .Delete)
+        assert app.drafts.len() == 3 && app.drafts[0].text == "/skill:check a"
+        std.sys.Fs.remove("${app.home}/.agents/skills/check/SKILL.md")?
+        on_key(mut app, .Enter)
+        on_key(mut app, .Enter)
+        assert app.session.queued() == 0 && app.editor.text == "/skill:check a" && app.drafts.len() == 3
+        on_key(mut app, .Escape)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Enter)
+        assert app.drafts.len() == 2 && app.session.queued() == 1
+        assert app.session.queued_input(0) is .Some(item) && item.follow && item.text == "/skill:check-workspace b"
+        assert app.editor.text == "original\n草-稿" && app.editor.position() == "original\n草-".len()
+    }
+}
+
+test "Ctrl+C clears, Ctrl+D deletes a grapheme, Esc cancels suggestions before stopping, EOF is unconditional" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        for _ in 0..2 { on_key(mut app, .Interrupt) }
+        assert app.lifecycle is .Running
+        on_key(mut app, .Text("Zé👩‍💻!"))
+        on_key(mut app, .Home)
+        on_key(mut app, .Right)
+        on_key(mut app, .CtrlD)
+        on_key(mut app, .CtrlD)
+        assert app.editor.text == "Z!" && app.lifecycle is .Running
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Undo)
+        assert app.editor.text == "Z!" && app.editor.position() == 1
+        on_key(mut app, .Enter)
+        on_key(mut app, .Undo)
+        submit(mut app, "recover", false)
+        assert app.editor.text.is_empty() && !stops_work(app, .CtrlD)
+        for key in [tui.Key.Interrupt, .CtrlD, .Interrupt] { on_key(mut app, key) }
+        assert app.session.busy() && app.session.queued() == 1 && app.lifecycle is .Running
+        on_key(mut app, .Text("/re"))
+        assert suggesting(app) && !stops_work(app, .Escape)
+        on_key(mut app, .Escape)
+        assert stops_work(app, .Escape) && app.session.busy()
+        on_key(mut app, .Escape)
+        assert !app.session.busy() && app.editor.text == "/re" && app.drafts.len() == 1
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .CtrlD)
+        assert app.lifecycle is .Running
+        on_key(mut app, .TakeQueue)
+        on_key(mut app, .Delete)
+        on_key(mut app, .CtrlD)
+        assert app.lifecycle is .Quit
+        let disconnected = sample_app()
+        submit(mut disconnected, "busy", false)
+        on_key(mut disconnected, .Text("/re"))
+        assert stops_work(disconnected, .Eof)
+        on_key(mut disconnected, .Eof)
+        assert disconnected.lifecycle is .Quit && !disconnected.session.busy()
+    }
+}
+
+test "busy local refusal remains one status across sizes and does not replace streaming text" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let sizes: Vec<(u64, u64)> = [(38, 10), (42, 12), (59, 34), (110, 24)]
+        for size in sizes {
+            let (cols, rows) = size
+            let app = sample_app()
+            submit(mut app, "busy", false)
+            preview_reply(mut app, "live text")
+            on_key(mut app, .Text("/re"))
+            assert frame(mut app, cols, rows).contains("Enter fills")
+            on_key(mut app, .Enter)
+            assert !suggesting(app) && app.editor.text == "/reload"
+            for _ in 0..10 { on_key(mut app, .Enter) }
+            let status = frame(mut app, cols, rows)
+            assert status.split("Run when idle").len() == 2 && status.contains("Esc stop")
+            assert app.editor.text == "/reload" && app.session.queued() == 0 && app.sent == ["busy"]
+            on_key(mut app, .Text(std.text.repeat(" ignored", 22)))
+            on_key(mut app, .AltEnter)
+            assert frame(mut app, cols, rows).split("Run when idle").len() == 2
+            assert !app.transcript.contains("Run when idle") && app.transcript.contains("live text")
+            assert app.lifecycle is .Running && app.session.busy()
+            on_key(mut app, .Escape)
+            assert !frame(mut app, cols, rows).contains("Run when idle")
+        }
+    }
+}
