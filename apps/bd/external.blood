@@ -38,42 +38,44 @@ priv fn edited_text(path: str, file: std.os.Fd, limit: u64) -> Option<str> needs
     .Some(text.replace("\r\n", "\n").replace("\r", "\n"))
 }
 
-priv fn external_editor(mut app: App, mut terminal: tui.Terminal)
+// True only if the terminal changed owners; otherwise keep processing this key batch.
+priv fn external_editor(mut app: App, mut terminal: tui.Terminal) -> bool
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.ProcSys, EditorSignals } fails { std.sys.IoError } {
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() {
         app.notice = "Edit only in idle chat"
-        return
+        return false
     }
     let argv = editor_argv(std.sys.Env.var("VISUAL") ?? "", std.sys.Env.var("EDITOR") ?? "")
     if argv.is_empty() {
         app.notice = "Set VISUAL or EDITOR"
-        return
+        return false
     }
     // Cover both mode transitions and cleanup. SIG_IGN would also disable
     // Ctrl+C in the child; exec resets a caught signal to its default.
     let previous = std.sys.ProcSys.signal(std.os.SIGINT, EditorSignals.handler().raw())
-    if previous == std.u64.MAX { app.notice = "Cannot prepare editor"; return }
+    if previous == std.u64.MAX { app.notice = "Cannot prepare editor"; return false }
     defer { let _ = std.sys.ProcSys.signal(std.os.SIGINT, previous) }
     app.notice = "Cannot create private draft"
-    let uuid = std.Uuid.v4() ?? return
+    let uuid = std.Uuid.v4() ?? return false
     let dir = "/tmp/bd-editor-${uuid.text()}"
-    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return false
     // Keep any editor-created backup files private and clean them up too.
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
-    check_dir(std.sys.Fs.lstat(dir) ?? return) ?? return
+    check_dir(std.sys.Fs.lstat(dir) ?? return false) ?? return false
     let path = "$dir/draft"
-    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? return
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? return false
     defer std.sys.Fs.close_quiet(move file)
-    check_private(std.sys.Fs.stat_fd(file) ?? return) ?? return
-    std.sys.Fs.write_all(file, app.editor.text) ?? return
+    check_private(std.sys.Fs.stat_fd(file) ?? return false) ?? return false
+    std.sys.Fs.write_all(file, app.editor.text) ?? return false
     argv.push(path.clone())
     terminal.suspend()?
     let result = try run_editor(argv)
     terminal.resume()?
-    let .Ok(ok) = result else { app.notice = "Cannot run editor"; return }
-    if !ok { app.notice = "Edit cancelled"; return }
+    let .Ok(ok) = result else { app.notice = "Cannot run editor"; return true }
+    if !ok { app.notice = "Edit cancelled"; return true }
     let limit = std.num.max(STORAGE_LIMIT, app.editor.text.len())
-    let .Some(text) = edited_text(path, file, limit) else { app.notice = "Invalid or replaced draft"; return }
+    let .Some(text) = edited_text(path, file, limit) else { app.notice = "Invalid or replaced draft"; return true }
     app.notice = ""
     if text != app.editor.text { app.editor.replace_range(0, app.editor.text.len(), text) }
+    true
 }

@@ -30,12 +30,25 @@ priv fn command_end(text: str) -> u64 {
     text.len()
 }
 
+priv fn same_skill(original: str, editor: tui.Editor) -> bool {
+    if original == editor.text { return true }
+    let end = command_end(editor.text)
+    editor.position() <= end && original[..command_end(original)] == editor.text[..end]
+}
+
+priv fn restored_skill(app: App) -> bool {
+    if !app.editor.text.starts_with(SKILL_PREFIX) { return false }
+    if app.editing_follow.is_some() && app.draft_index < app.drafts.len() {
+        return same_skill(app.drafts[app.draft_index].text, app.editor)
+    }
+    app.history_offset > 0 && app.history_offset <= app.sent.len() &&
+        same_skill(app.sent[app.sent.len() - app.history_offset], app.editor)
+}
+
 priv fn complete(mut app: App) {
-    if app.screen != .Chat || shell_input(app.editor.text) { return dismiss_completion(mut app) }
-    // Recalling an exact command must not silently select another skill if
-    // the original skill was deleted or its trust grant was revoked.
-    if app.history_offset > 0 && app.history_offset <= app.sent.len() && app.editor.text.starts_with(SKILL_PREFIX) &&
-        app.editor.text == app.sent[app.sent.len() - app.history_offset] { return dismiss_completion(mut app) }
+    // A removed skill must not be replaced by the next prefix match on Enter,
+    // even after an argument edit or Undo.
+    if app.screen != .Chat || shell_input(app.editor.text) || restored_skill(app) { return dismiss_completion(mut app) }
     let pos = app.editor.position()
     if path_token(app.editor.text, pos) is .Some((start, query)) {
         if app.editor.folded_at(start) { return dismiss_completion(mut app) }

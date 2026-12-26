@@ -87,6 +87,33 @@ test "Ctrl+C clears, Ctrl+D deletes a grapheme, Esc cancels suggestions before s
     }
 }
 
+test "retrieved inputs show fill or return to chat, never send or run a local command" {
+    provide { std.sys.Host, std.os.Libc } {
+        for busy in [false, true] {
+            let app = sample_app()
+            if busy { submit(mut app, "busy", false) }
+            app.drafts.push(agent.QueuedInput { text: "edit", follow: false })
+            on_key(mut app, .TakeQueue)
+            on_key(mut app, .Enter)
+            on_key(mut app, .Interrupt)
+            on_key(mut app, .Text("/re"))
+            assert footer(app, 80).contains("Enter fills") && !footer(app, 80).contains("Enter runs")
+            on_key(mut app, .Enter)
+            assert app.editor.text == "/reload" && !suggesting(app)
+            for text in ["/reload", "!printf hello", "!!local"] {
+                on_key(mut app, .Interrupt)
+                on_key(mut app, .Text(text.clone()))
+                if suggesting(app) { on_key(mut app, .Escape) }
+                let hint = footer(app, 80)
+                assert hint.contains(DRAFT_COMMAND) && hint.contains("Esc back") && !hint.contains("Enter")
+                on_key(mut app, .Enter)
+                assert app.notice == DRAFT_COMMAND && app.screen is .Chat && app.lifecycle is .Running
+                assert app.editor.text == text && app.session.queued() == 0 && app.session.busy() == busy
+            }
+        }
+    }
+}
+
 test "busy local refusal remains one status across sizes and does not replace streaming text" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let sizes: Vec<(u64, u64)> = [(38, 10), (42, 12), (59, 34), (110, 24)]

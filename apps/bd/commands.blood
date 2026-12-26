@@ -3,6 +3,7 @@ namespace bd
 priv const SKILL_PREFIX: str = "/skill:"
 priv const CREDENTIAL_WARNING: str = "Not sent. Enter credentials only in /login."
 priv const BUSY_COMMAND: str = "Run when idle"
+priv const DRAFT_COMMAND: str = "Return to chat to run a command."
 
 priv fn suggesting(app: App) -> bool {
     // Keep the built-in command names and the input visible together.
@@ -55,10 +56,17 @@ priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs
     app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
 }
 
-priv fn blocked_command(app: App, text: str) -> bool {
-    if !app.session.busy() && app.working.is_empty() && app.job.is_none() { return false }
+priv fn local_command(text: str) -> bool {
     let start = std.text.trim_start_view(text)
     (start.starts_with("/") && !start.starts_with(SKILL_PREFIX)) || shell_input(text)
+}
+
+priv fn blocked_command(app: App, text: str) -> bool {
+    (app.session.busy() || !app.working.is_empty() || app.job.is_some()) && local_command(text)
+}
+
+priv fn fills_command(app: App) -> bool {
+    !app.file_menu && !skill_input(app) && (app.session.busy() || app.editing_follow.is_some())
 }
 
 priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
@@ -174,7 +182,10 @@ priv fn recall(mut app: App, older: bool) {
         app.history_offset += 1
     } else {
         if app.history_offset == 0 { return }
-        app.history_offset -= 1
+        // Clearing does not sever the history link: Undo can restore the
+        // original command, while Down on the cleared input returns to chat.
+        if app.editor.text.is_empty() { app.history_offset = 0 }
+        else { app.history_offset -= 1 }
         if app.history_offset == 0 {
             app.editor = std.mem.replace(mut app.draft, tui.Editor.new())
             return
@@ -203,13 +214,12 @@ priv fn stops_work(app: App, key: tui.Key) -> bool {
 priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let prompt = prompt_text(app.editor.text)
     if prompt.is_empty() { return }
-    if blocked_command(app, prompt) {
-        app.notice = BUSY_COMMAND.clone()
+    if app.editing_follow.is_some() && local_command(prompt) {
+        app.notice = DRAFT_COMMAND.clone()
         return
     }
-    let local = prompt.starts_with("/") && !prompt.starts_with(SKILL_PREFIX)
-    if app.editing_follow.is_some() && (local || shell_input(prompt)) {
-        app.notice = "Return to chat to run a command."
+    if blocked_command(app, prompt) {
+        app.notice = BUSY_COMMAND.clone()
         return
     }
     if shell_input(prompt) { return confirm_shell(mut app) }
@@ -282,8 +292,6 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             app.login = .None
         } else if key is .Interrupt {
             dismiss_completion(mut app)
-            // Keep the parked draft reachable with Down, even after clearing recall.
-            if app.editing_follow.is_none() && app.draft.text.is_empty() { reset_recall(mut app) }
             app.editor.apply(.Clear)
         } else if suggesting(app) || app.file_menu {
             dismiss_completion(mut app)
@@ -334,8 +342,9 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             let file = app.file_menu
             let skill = skill_input(app)
             if key is .AltEnter && !skill && !file { return }
+            let fill = fills_command(app)
             accept_completion(mut app, key is .Tab)
-            if key is .Tab || file || (app.session.busy() && !skill) { return }
+            if key is .Tab || file || fill { return }
         }
     } else if app.file_menu && (key is .Enter || key is .AltEnter || key is .Tab) {
         return

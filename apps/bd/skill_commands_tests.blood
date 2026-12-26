@@ -270,15 +270,26 @@ test "recalling a deleted skill cannot invoke a surviving prefix match after rel
         rebuild(mut app, mut pins, move cwd, true)
         assert app.skill_commands.get_view(1) == .Some("/skill:check")
         assert app.skills.items.len() == 1 && app.skills.items[0].name == "check-workspace"
-        for key in [tui.Key.Delete, .Text(""), .End] {
+        for key in [tui.Key.Delete, .Text(""), .End, .Interrupt] {
             on_key(mut app, .Up)
             assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
             on_key(mut app, key)
+            if key is .Interrupt { on_key(mut app, .Undo) }
             assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
             on_key(mut app, .Enter)
             assert app.transcript.contains("Unknown skill.") && !app.session.busy()
             assert app.session.history.len() == 3 && app.sent == ["/skill:check"]
         }
+        app.drafts.push(agent.QueuedInput { text: "/skill:check", follow: true })
+        on_key(mut app, .TakeQueue)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Undo)
+        assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
+        on_key(mut app, .Enter)
+        assert app.sent == ["/skill:check"] && !app.session.busy() && app.editor.text == "/skill:check"
+        on_key(mut app, .Escape)
+        on_key(mut app, .Delete)
         on_key(mut app, .Up)
         on_key(mut app, .Text("-"))
         assert app.suggestions.labels == ["/skill:check-workspace"]

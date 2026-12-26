@@ -166,7 +166,11 @@ def unset_editor(t):
     start(t)
     t.send(EDIT)
     t.chat_frame("Set VISUAL or EDITOR")
+    t.send(EDIT + b"typed after refusal")
+    t.chat_frame("typed after refusal")
     check_restored(t)
+    t.send(smoke["CLEAR"])
+    t.chat_frame("Ask bd to work")
     t.close()
 
 

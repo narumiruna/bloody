@@ -98,8 +98,8 @@ priv fn suggestion_footer(app: App, info: str, queue: str, cells: u64) -> str {
     let enter = key_label(app, .Enter)
     let esc = key_label(app, .Escape)
     let action = if app.file_menu { "$enter inserts" }
+        else if fills_command(app) { "$enter fills" }
         else if !app.session.busy() { "$enter runs" }
-        else if !skill_input(app) { "$enter fills" }
         else if app.editing_follow == .Some(true) { "$enter queue" }
         else { "$enter steer" }
     let keys = if app.session.busy() && !app.file_menu && skill_input(app) && app.editing_follow != .Some(true) {
@@ -143,6 +143,7 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
     if !app.notice.is_empty() { return bar(app.notice, cancel, cells) }
     if suggesting(app) { return suggestion_footer(app, info, queue, cells) }
     if app.file_menu { return bar("File search", cancel, cells) }
+    if app.editing_follow.is_some() && local_command(app.editor.text) { return bar(DRAFT_COMMAND, cancel, cells) }
     let toggle_key = key_label(app, .ToggleTools)
     let toggle = if app.transcript.details() { "$toggle_key collapse" } else { "$toggle_key details" }
     let n = app.transcript.pending()

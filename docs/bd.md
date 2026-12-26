@@ -118,7 +118,7 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 The **Steering** and **Follow-up** preview shows pending messages, not model input or skill bodies. On small screens, look for the counts. After dispatch, the message appears once in the conversation. All pending corrections go before follow-ups.
 
-Press Alt+↑ to withdraw the pending messages. Enter edits the selected draft, Delete discards it and Esc returns to chat. While editing, Esc saves your changes back to the list. Enter resubmits and restores the original editor and cursor. While busy, a retrieved follow-up remains a follow-up. A skill is checked again on resubmission. Reopen the list with Alt+↑. Stopping a task also retrieves pending messages.
+Press Alt+↑ to withdraw the pending messages. Enter edits the selected draft, Delete discards it and Esc returns to chat. While editing, Esc saves your changes back to the list. You can complete local commands but cannot run them or Bash from a retrieved draft. Return to chat first. Enter resubmits and restores the original editor and cursor. While busy, a retrieved follow-up remains a follow-up. A skill is checked again on resubmission. Reopen the list with Alt+↑. Stopping a task also retrieves pending messages.
 
 Retrieved drafts stay in memory across `/reload`, not across `/new`, a session or login change, or exit. The journal retains the original submissions and records the withdrawal. It does not save subsequent edits until you send them. **Use this version or later to resume a conversation that dispatched a queued skill.** Older versions cannot match its original command to the expanded message.
 

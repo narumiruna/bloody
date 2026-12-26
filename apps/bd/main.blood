@@ -75,7 +75,7 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
             }
             dismiss_completion(mut app)
             app.notice = ""
-            external_editor(mut app, mut terminal)?
+            if !external_editor(mut app, mut terminal)? { continue }
             check_config(app)?
             render(mut app, terminal)?
             return .None
