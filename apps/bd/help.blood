@@ -48,7 +48,7 @@ priv fn help_key(mut app: App, key: tui.Key) {
         app.screen = .Chat
         return
     }
-    let page = help_height(app.rows)
+    let page = help_height(frame_rows(app.rows))
     let last = app.menu.labels.len() - std.num.min(page, app.menu.labels.len())
     app.menu.index = std.num.min(app.menu.index, last)
     match key {

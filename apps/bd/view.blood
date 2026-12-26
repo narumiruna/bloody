@@ -400,6 +400,10 @@ priv fn editing(app: App) -> bool {
     app.screen is .Chat || app.screen is .ApiKey || app.screen is .Callback
 }
 
+priv fn frame_rows(rows: u64) -> u64 {
+    if rows == 0 { 24 } else { rows }
+}
+
 priv fn available_rows(rows: u64) -> u64 {
     if rows >= 10 { rows - 2 } else if rows >= 3 { rows - 1 } else { rows }
 }
@@ -418,7 +422,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     app.cols = width
     app.rows = height_hint
     let cols: u64 = if width == 0 { 80 } else { width }
-    let rows: u64 = if height_hint == 0 { 24 } else { height_hint }
+    let rows = frame_rows(height_hint)
     let out = "\x1b[?25l\x1b[0m\x1b[2J"
     app.framed = false
     if app.screen is .Help { out.push(help_page(app, cols, rows)); return out }

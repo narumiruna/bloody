@@ -288,7 +288,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     let wheel = key is .WheelUp || key is .WheelDown
     if wheel || key is .PageUp || key is .PageDown {
         let up = key is .WheelUp || key is .PageUp
-        let rows = if app.rows == 0 { 24 } else { app.rows }
+        let rows = frame_rows(app.rows)
         if suggesting(app) {
             let step = if wheel { 1 } else { suggestion_page_size(rows, startup_warning(app, rows).len()) }
             app.suggestions.scroll(up, step)

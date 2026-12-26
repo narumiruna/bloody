@@ -48,6 +48,18 @@ test "/help is local before login, shows active chat keys and scrolls independen
     }
 }
 
+test "help pagination matches the displayed page when terminal size is unavailable" {
+    let app = sample_app()
+    show_help(mut app)
+    let top = frame(mut app, 0, 0)
+    assert !top.contains("Exit bd")
+    help_key(mut app, .PageDown)
+    assert frame(mut app, 0, 0).contains("Exit bd")
+    help_key(mut app, .End)
+    help_key(mut app, .PageUp)
+    assert frame(mut app, 0, 0) == top
+}
+
 test "a partial exit suggestion only fills, then an explicit /exit works without login" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
