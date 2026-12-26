@@ -648,8 +648,28 @@ def skills_round(t):
     _, user = initial["input"]
     assert user["role"] == "user" and user["content"][0]["text"] == "List the guides"
     assert "project-guide" not in json.dumps(initial) and "Latest project summary" not in json.dumps(initial)
+    # Page past the first eight commands and complete the skill while curl is waiting.
+    t.send("/")
+    t.expect("1/10")
+    t.send(b"\x1b[6~")
+    t.expect("→ /trust")
+    t.expect("9/10")
+    t.send(DOWN)
+    t.expect("→ /skill:personal-guide")
+    t.expect("10/10")
+    t.send("\t")
+    t.expect("❯ /skill:personal-guide")
+    t.send(" draft-argument\r")
+    t.expect("The command was not queued.")
     t.respond(result(message("Personal only")))
     t.expect("Personal only")
+    t.expect("❯ /skill:personal-guide draft-argument")
+    t.send(ENTER)
+    history = skill_request(t, personal)["input"]
+    assert len(history) == 4 and history[:2] == initial["input"]
+    check_expansion(history[-1], "smoke-body-personal", "draft-argument")
+    t.respond(result(message("Draft accepted")))
+    t.expect("Draft accepted")
     t.close()
     command = "/skill:manual-only smoke-flag-args"
     t.start(cwd, "--trust-project-skills", "-p", command)
@@ -749,9 +769,9 @@ def skills_round(t):
     t.close()
 
     entries = check_debug_log(log)
-    # Read rounds, explicit turn, resumed group, three -p runs, saved allow/skip, alias and rename.
+    # Read rounds, explicit turn, resumed group, three -p runs and draft, saved allow/skip, alias and rename.
     assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [
-        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
     ]
     debug = log.read_text()
     for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):

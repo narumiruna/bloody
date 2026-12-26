@@ -132,9 +132,30 @@ test "a short terminal pages through project sources before trust is actionable"
         assert app.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
         let last = frame(mut app, cols, 6)
         assert last.contains("$repo/.agents/skills") && last.contains("Trust (this run only)")
+        chat_key(mut app, pins, .PageDown)
+        assert frame(mut app, cols, 6).contains("→ Do not trust (remember)")
+        chat_key(mut app, pins, .PageUp)
+        assert app.menu.index == 0
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
         assert app.screen is .Chat && app.skills.prompt().contains("Trusted")
+    }
+}
+
+test "command paging uses the current height even before the first chat frame" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let _ = project_guide(app.cwd, "task")?
+        refresh_skills(mut app, mut pins, false, true)
+        assert frame(mut app, 100, 12).contains("→ Skip for now")
+        chat_key(mut app, pins, .Enter)
+        chat_key(mut app, pins, .Text("/"))
+        chat_key(mut app, pins, .PageDown)
+        assert frame(mut app, 100, 12).contains("→ /reload")
     }
 }
 
@@ -161,9 +182,13 @@ test "command suggestions start below the two Bash disclosure rows" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        let screen = frame(mut app, 80, 14)
+        let screen = frame(mut app, 80, 7)
         assert screen.contains("No sandbox.") && screen.contains("outside the project") && screen.contains("→ /model")
-        assert screen.contains("\x1b[5;1H\x1b[48;2;56;52;72m") && screen.contains("\x1b[12;1H")
+        assert screen.contains("\x1b[4;1H\x1b[48;2;56;52;72m") && screen.contains("\x1b[5;1H")
+        let short = frame(mut app, 80, 6)
+        assert short.contains("outside the project") && short.contains("→ /model") && !short.contains("View settings")
+        on_key(mut app, .PageDown)
+        assert frame(mut app, 80, 6).contains("→ /settings")
     }
 }
 

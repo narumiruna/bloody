@@ -96,17 +96,20 @@ priv fn footer(app: App, cells: u64) -> str {
         let queue = if app.session.queued() > 0 { "${app.session.queued()} queued" } else { "" }
         let prefix = if queue.is_empty() { "" } else { "$queue  ·  " }
         let compact = "${prefix}Ctrl+C stop"
-        let hints = "${prefix}Alt+Enter queue  ·  $toggle  ·  Ctrl+C stop"
-        let tools = "$prefix$toggle  ·  Ctrl+C stop"
+        let shortcut = if suggesting(app) { "Run when idle" } else { toggle.clone() }
+        let tools = "$prefix$shortcut  ·  Ctrl+C stop"
+        let hints = if suggesting(app) { "${prefix}↑↓ move  ·  Esc cancel  ·  $shortcut  ·  Ctrl+C stop" }
+            else if blocked_command(app, app.editor.text) { tools.clone() }
+            else { "${prefix}Alt+Enter queue  ·  $toggle  ·  Ctrl+C stop" }
         for keys in [hints, tools.clone()] {
             for left in [progress.clone(), short.clone(), "Working…"] {
                 if cells >= std.text.str_width(left) + std.text.str_width(keys) + 2 { return bar(left, keys, cells) }
             }
         }
         let left = if app.session.queued() > 0 { queue.clone() } else { "Working…" }
-        let narrow = "$left  $toggle  Ctrl+C stop"
+        let narrow = "$left  $shortcut  Ctrl+C stop"
         if cells >= std.text.str_width(narrow) { return narrow }
-        let minimal = "$left $toggle Ctrl+C stop"
+        let minimal = "$left $shortcut Ctrl+C stop"
         if cells >= std.text.str_width(minimal) { return minimal }
         if cells >= std.text.str_width(compact) + 10 { return bar("Working…", compact, cells) }
         return tui.label("Ctrl+C stop $queue", cells)
@@ -208,9 +211,33 @@ priv fn command_description(app: App, command: str) -> str {
     }
 }
 
+priv fn startup_warning(app: App, rows: u64, welcome_notices: bool = false) -> Vec<str> {
+    if !app.transcript.is_empty() && !welcome_notices { return [] }
+    let cols = if app.cols == 0 { 80 } else { app.cols }
+    bash_warning(app.settings.approval, cols - 1, rows - 1)
+}
+
+priv fn suggestion_page_size(rows: u64, warning_rows: u64) -> u64 {
+    let available = available_rows(rows)
+    let reserved = warning_rows + 2
+    if available <= reserved { return 1 }
+    std.num.min(std.num.clamp(rows / 3, 1, 8), available - reserved)
+}
+
+priv fn suggestion_hint(app: App, count: u64, cells: u64, framed: bool) -> str {
+    if count == app.suggestions.labels.len() { return "Tab complete" }
+    let position = "${app.suggestions.index + 1}/${app.suggestions.labels.len()}"
+    // Reserve the prompt, frame and Editor.field's three-cell gap before adding shortcuts.
+    let used = std.text.str_width(app.editor.text) + (if framed { 6 } else { 2 }) + 3
+    for hint in ["$position  ·  PgUp/PgDn  ·  Tab complete", "$position  ·  Tab complete"] {
+        if used + std.text.str_width(hint) <= cells { return hint.clone() }
+    }
+    position
+}
+
 priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
     let menu = app.suggestions
-    let start = if menu.index >= count { menu.index + 1 - count } else { 0 }
+    let start = std.num.min(menu.index / count * count, menu.labels.len() - count)
     let out = ""
     for i in start..start + count {
         let name = menu.labels[i]
@@ -261,10 +288,9 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     let controls = if suggesting(app) && available == 2 { 1 }
         else if editing { std.num.min(2, available) }
         else { std.num.min(available, app.menu.labels.len() + 3) }
-    let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
-    let welcome_notices = app.startup_notices && app.screen is .Chat && count == 0
-    let warning = if app.transcript.is_empty() || welcome_notices { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
-    if available - controls > warning.len() { count = std.num.min(count, available - controls - warning.len()) }
+    let welcome_notices = app.startup_notices && app.screen is .Chat && !suggesting(app)
+    let warning = startup_warning(app, rows, welcome_notices)
+    let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
     let height = available - controls - count
     // Give the startup warning space before the header and footer, never the input.
     if app.screen is .Chat && count == 0 && height < warning.len() {
@@ -283,6 +309,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         }
         height -= extra
     }
+    let suggestion_top = top + height
     app.progress_row = 0
     if framed && app.session.busy() && !app.transcript.scrolled() && height > 5 {
         height -= 1
@@ -319,10 +346,12 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${row - 1};1H${app.accent}╭$rule╮$RESET")
         out.push("\x1b[${row + extra + 1};1H${app.accent}╰$rule╯$RESET")
     }
-    if count > 0 { out.push(suggestions(app, top + intro + height, count, cells)) }
+    if count > 0 { out.push(suggestions(app, suggestion_top, count, cells)) }
     if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
     let hidden = app.screen != .Chat
-    let hint = if hidden { "Esc cancel" } else if count > 0 { "Tab complete" }
+    let hint = if hidden { "Esc cancel" }
+        else if count > 0 { suggestion_hint(app, count, cells, framed) }
+        else if blocked_command(app, app.editor.text) { "Run when idle" }
         else if app.session.busy() { "Enter steer" } else { "Enter send" }
     let placeholder = if hidden { "" } else if app.session.busy() { "Steer the current task…" }
         else { "Ask bd to work on this project…" }

@@ -79,6 +79,70 @@ test "skill completion keeps built-ins first, clips long labels and includes man
     }
 }
 
+test "skill suggestions page through every match without filling the terminal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for i in 0..16 {
+            let dir = "${home.path()}/.agents/skills/demo-$i"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/SKILL.md", "---\ndescription: Demo skill\n---\nBody")?
+        }
+        let app = skill_command_app(home.path())?
+        on_key(mut app, .Text("/sk"))
+        let wide = frame(mut app, 178, 48)
+        assert wide.split("/skill:").len() == 9 && wide.contains("1/18") && wide.contains("PgUp/PgDn")
+        on_key(mut app, .PageDown)
+        let next = frame(mut app, 178, 48)
+        assert next.contains("→ ${app.suggestions.labels[8]} ") && next.contains("9/18")
+        let small = frame(mut app, 38, 10)
+        assert small.split("/skill:").len() == 4 && small.contains("outside the project") && small.contains("9/18")
+        on_key(mut app, .PageUp)
+        assert app.suggestions.index == 5
+        on_key(mut app, .Text("ill:demo-"))
+        let narrow = frame(mut app, 38, 10)
+        assert narrow.contains("/skill:demo-") && narrow.contains("1/16") && !narrow.contains("Tab complete")
+        on_key(mut app, .Up)
+        let last = app.suggestions.labels[15].clone()
+        let end = frame(mut app, 80, 24)
+        assert end.contains("→ $last ") && end.contains("16/16")
+        on_key(mut app, .Tab)
+        assert app.editor.text == last
+    }
+}
+
+test "skill completion while working keeps the draft and the live progress row separate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        submit(mut app, "first", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Thinking"
+        on_key(mut app, .Text("/ski"))
+        let view = frame(mut app, 120, 24)
+        assert view.contains("→ /skill:check-workspace") && view.contains("Tab complete") && view.contains("Run when idle")
+        assert app.progress_row > 0 && view.split("\x1b[${app.progress_row};1H").len() == 2
+        on_key(mut app, .Down)
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/skill:check"
+        preview_reply(mut app, "working")
+        let small = frame(mut app, 38, 10)
+        assert small.contains("→ /skill:check ") && small.contains("Run when idle")
+        on_key(mut app, .Enter)
+        assert app.suggestions.labels.is_empty() && app.editor.text == "/skill:check"
+        on_key(mut app, .Text(" next"))
+        on_key(mut app, .AltEnter)
+        assert app.editor.text == "/skill:check next" && app.sent == ["first"] && app.session.queued() == 0
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert !app.session.busy() && app.editor.text == "/skill:check next"
+        on_key(mut app, .Enter)
+        assert app.sent == ["first", "/skill:check next"] && app.session.busy()
+    }
+}
+
 test "skill commands stay out of secret fields and reject credentials, unavailable files and unknown names locally" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?

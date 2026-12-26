@@ -126,7 +126,7 @@ test "signing in displays a cancellable wait state without a send prompt" {
     assert !waiting.contains("Ask bd") && !waiting.contains("Enter send") && !waiting.contains("\x1b[?25h")
 }
 
-test "no command suggestions while busy or in a secret field" {
+test "commands complete but cannot run while busy and never appear in a secret field" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.screen = .Callback
@@ -136,9 +136,9 @@ test "no command suggestions while busy or in a secret field" {
         on_key(mut app, .Escape)
         submit(mut app, "task", false)
         on_key(mut app, .Text("/mod"))
-        assert app.suggestions.labels.is_empty()
+        assert app.suggestions.labels == ["/model"]
         on_key(mut app, .Enter)
-        assert app.screen is .Chat && app.session.queued() == 0
+        assert app.editor.text == "/model" && app.screen is .Chat && app.session.queued() == 0
     }
 }
 
@@ -237,7 +237,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
     app.editor.apply(.Text("/"))
     complete(mut app)
     let slash = frame(mut app, 40, 14)
-    assert slash.contains("\x1b[2;1H${DIVIDER}─") && slash.contains("\x1b[6;1H")
+    assert slash.contains("\x1b[2;1H${DIVIDER}─") && slash.contains("完成") && slash.contains("→ /model")
 }
 
 test "expanded preview is literal across pages and cancellation replaces it with an interruption" {
