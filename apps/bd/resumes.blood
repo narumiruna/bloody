@@ -52,7 +52,7 @@ priv fn saved_chats(app: App) -> Vec<SavedChat> needs { std.sys.Fs } fails { Sto
 priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
     if app.binding.is_none() { line(mut app, "  ! ", "Use /login to sign in first."); return }
     let chats = saved_chats(app) catch {
-        e => return line(mut app, "  ! ", "Cannot list ~/.bd/sessions/: $e.")
+        e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
     }
     if chats.is_empty() { line(mut app, "  bd  ", "No previous conversations."); return }
     let labels: Vec<str> = []
@@ -197,7 +197,8 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     let chat = chats[index]
     let recovery = Recovery {}
     let (session, saved) = load_chat(app, chat, mut recovery) catch {
-        e => return line(mut app, "  ! ", "Cannot resume this conversation: $e. It may have changed or be incomplete.")
+        StorageError.StorageUnavailable => return line(mut app, "  ! ", "Cannot resume this conversation. It may have changed or be incomplete.")
+        e => return line(mut app, "  ! ", "Cannot resume this conversation. ${storage_message(e)}")
     }
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []

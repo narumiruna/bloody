@@ -322,9 +322,18 @@ priv fn checked_reply(move result: Completion, previous: Set<str>, trimmed: bool
 /// neither the preview nor an unfinished stream authorizes any tool call.
 pub fn respond_stream(model: Model, credential: Credential, input: [Item], tools: [Tool], effort: Option<Effort>, multiple_calls: bool, preview: str -> ()) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    let (req, previous, trimmed) = request(model, credential, input, tools, false, effort, false, multiple_calls, true)?
-    let result = stream_curl(curl_command(req.timeout_s), checked_config(req)?, preview)?
-    checked_reply(move result, previous, trimmed, false)?
+    respond_stream_detailed(model, credential, input, tools, effort, multiple_calls, preview) catch { e => fail e.error }
+}
+
+/// Same single request as respond_stream, with a content-free validation diagnostic.
+pub fn respond_stream_detailed(model: Model, credential: Credential, input: [Item], tools: [Tool], effort: Option<Effort>, multiple_calls: bool, preview: str -> ()) -> Completion
+    needs { std.sys.Process, std.sys.Clock } fails { StreamFailure } {
+    let (req, previous, trimmed) = request(model, credential, input, tools, false, effort, false, multiple_calls, true) catch {
+        e => fail stream_failure(e, .History)
+    }
+    let config = checked_config(req) catch { e => fail StreamFailure { error: e } }
+    let result = stream_curl(curl_command(req.timeout_s), config, preview)?
+    checked_reply(move result, previous, trimmed, false) catch { e => fail stream_failure(e, .ReusedCall) }
 }
 
 /// Set fit_history for agent sessions with an initial developer prompt.

@@ -36,7 +36,7 @@ test "logging uses only known fields, monotonic durations and safe error classif
         assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
         let trace = start_trace(mut app, .Model)
         std.sys.Clock.Test.advance(std.time.Duration { ns: 812_900_000 })
-        let outcome = receive(mut app, .Error(.Http { status: 429 }))
+        let outcome = receive(mut app, request_error(.Http { status: 429 }))
         log_event(mut app, .Finish { trace, outcome })
         let call = ai.Call { name: "SECRET\n", call_id: "SECRET", arguments: "SECRET" }
         let tool = start_trace(mut app, operation(.Tool { call, approval: .Yolo }))

@@ -1,0 +1,44 @@
+namespace bd
+
+priv const MAX_RETRIES: u64 = 3
+
+// Only a failed foreground model request can be replayed. A provider-declared
+// incomplete response (for example a token limit) is not a dropped stream.
+priv fn retry_delay(failure: ai.StreamFailure, retries: u64) -> u64 {
+    if retries >= MAX_RETRIES { return 0 }
+    if failure.issue is .Some(.Refusal) || failure.issue is .Some(.ProviderIncomplete) { return 0 }
+    let transient = match failure.error {
+        .Timeout | .TransportFailed => true
+        .Http { status } => match status {
+            408 | 429 | 500 | 502 | 503 | 504 | 520 | 524 => true
+            _ => false
+        }
+        .Incomplete => failure.issue == .Some(.UnexpectedEnd)
+        .InvalidResponse => match failure.issue {
+            .Some(.History) | .Some(.HttpStatus) | .None => false
+            _ => true
+        }
+        _ => false
+    }
+    if transient { 2 << retries } else { 0 }
+}
+
+priv fn wait_for_retry(mut app: App, mut terminal: tui.Terminal, results: std.sync.Channel<Summary>,
+    failure: ai.StreamFailure, retry: u64, delay: u64) -> Option<tui.Key>
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, StorageError } {
+    // A failed preview must not be appended to the next attempt or the journal.
+    app.streaming = ""
+    app.working = "Retry $retry/$MAX_RETRIES · Ctrl+C stop"
+    line(mut app, "  ! ", "${explain(failure.error, failure.issue)} Retry $retry/$MAX_RETRIES in ${delay}s.")
+    render(mut app, terminal)?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < delay * 1_000_000_000 {
+        if input(mut app, mut terminal, true)? is .Some(key) { return .Some(key) }
+        if poll_summary(mut app, results) {
+            save_session(mut app)
+            render(mut app, terminal)?
+        }
+    }
+    .None
+}
