@@ -72,13 +72,13 @@ priv fn session_entry(item: ai.Item, info: Option<ResultInfo> = .None) -> Sessio
     }
 }
 
-priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Random } fails { StorageError } {
+priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
     check_config(app)?
     let root = "${app.dir}/sessions"
     if app.journal.file.is_none() {
         if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
-        let id = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail .StorageUnavailable, .UrlNoPad)
-        app.journal.name = "$id.jsonl"
+        let id = app.session_ids.next() ?? fail .StorageUnavailable
+        app.journal.name = "${id.text()}.jsonl"
     }
     let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     defer std.sys.Fs.close_quiet(move dir)
@@ -130,7 +130,7 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Random } fails 
     }
 }
 
-priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Random } {
+priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     // Don't create a file for the initial developer prompt alone.
     if app.journal.failed || app.session.history.len() <= 1 { return }
     if app.journal.saved == app.session.history.len() && app.journal.unsaved.is_empty() && app.journal.generation == app.session.generation() { return }

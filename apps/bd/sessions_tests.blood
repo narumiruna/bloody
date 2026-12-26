@@ -1,7 +1,7 @@
 namespace bd
 
-test "session journal appends model history once and rotates on /new" {
-    provide { std.sys.Host } {
+test "session journal appends model history once and advances UUIDv7 on /new within one millisecond" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -13,7 +13,10 @@ test "session journal appends model history once and rotates on /new" {
         submit(mut app, "第一行\nsecond", false)
         save_session(mut app)
         let path = "$root/${app.journal.name}"
-        assert app.journal.name.ends_with(".jsonl")
+        let id = app.journal.name.strip_suffix(".jsonl")?
+        let uuid = std.Uuid.parse(id)?
+        assert uuid.version() == 7 && (uuid.lo >> 62) == 0b10
+        assert uuid.text() == id
         assert (std.sys.Fs.lstat(root)?.mode & 0o7777) == 0o700
         assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
         let first = std.sys.Fs.read_text(path)?
@@ -25,6 +28,7 @@ test "session journal appends model history once and rotates on /new" {
         stop(mut app, "Stopped")
         save_session(mut app)
         save_session(mut app)
+        assert app.journal.name == "$id.jsonl" && std.sys.Fs.list(root)?.len() == 1
         let text = std.sys.Fs.read_text(path)?
         assert text.starts_with(first) && text.ends_with("\n")
         let lines = text.lines()
@@ -35,10 +39,52 @@ test "session journal appends model history once and rotates on /new" {
         assert std.json.decode<SessionEntry>(lines[3])? is .Call { call_id, .. } && call_id == "a"
         assert std.json.decode<SessionEntry>(lines[4])? is .ImageOutput { image, .. } && image == "data:image/png;base64,AQID"
         submit(mut app, "/new", false)
+        save_session(mut app)
+        assert std.sys.Fs.list(root)?.len() == 1
         submit(mut app, "next", false)
         save_session(mut app)
+        let next = app.journal.name.strip_suffix(".jsonl")?
+        assert next > id && std.Uuid.parse(next)?.text() == next
         assert std.sys.Fs.read_text(path)? == text
         assert std.sys.Fs.read_text("$root/${app.journal.name}")?.lines().len() == 2
+    }
+}
+
+priv layer UnavailableRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "session ID generation failure leaves chat usable without creating a journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, UnavailableRandom } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "hello", false)
+        save_session(mut app)
+        assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
+        assert std.sys.Fs.list("${app.dir}/sessions")?.is_empty()
+    }
+}
+
+test "session journal never overwrites a colliding UUIDv7 file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let root = "${app.dir}/sessions"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let path = "$root/${std.Uuid.v7()?.text()}.jsonl"
+        write_private(path, "existing\n")?
+        submit(mut app, "hello", false)
+        save_session(mut app)
+        assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
+        assert std.sys.Fs.read_text(path)? == "existing\n" && std.sys.Fs.list(root)?.len() == 1
     }
 }
 
@@ -90,6 +136,47 @@ test "/resume restores idle history and appends only new messages" {
         save_session(mut app)
         let updated = std.sys.Fs.read_text(path)?
         assert updated.starts_with(original) && updated.lines().len() == 7 && updated.contains("continue")
+    }
+}
+
+test "/resume lists UUIDv7 and legacy journals and appends to the selected legacy file" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let root = "${app.dir}/sessions"
+        submit(mut app, "Recent chat", false)
+        app.session.reply(ai.Completion { text: "done", usage: .None })
+        assert app.session.next() is .Idle
+        save_session(mut app)
+        assert std.Uuid.parse(app.journal.name.strip_suffix(".jsonl")?)?.version() == 7
+        let recent = "$root/${app.journal.name}"
+        let untouched = std.sys.Fs.read_text(recent)?
+        submit(mut app, "/new", false)
+
+        let legacy = "q3J9Xk_2mN8vL0aBcD-eFg.jsonl"
+        let developer = r#"{"type":"message","role":"developer","content":"old instructions","images":[]}"#
+        let user = r#"{"type":"message","role":"user","content":"Legacy chat","images":[]}"#
+        let original = "$developer\n$user\n"
+        write_private("$root/$legacy", original)?
+        let file = std.sys.Fs.lstat("$root/$legacy")?.file_id()
+        submit(mut app, "/resume", false)
+        assert app.screen is .Resumes && app.menu.labels.len() == 2
+        if app.menu.labels[0].contains("Recent chat") { on_key(mut app, .Down) }
+        assert app.menu.labels[app.menu.index].contains("Legacy chat")
+        assert app.menu.labels[1 - app.menu.index].contains("Recent chat")
+        on_key(mut app, .Enter)
+        assert app.journal.name == legacy && app.journal.file == file && app.sent == ["Legacy chat"]
+        submit(mut app, "continue", false)
+        provide { UnavailableRandom } { save_session(mut app) }
+        assert std.sys.Fs.lstat("$root/$legacy")?.file_id() == file
+        let updated = std.sys.Fs.read_text("$root/$legacy")?
+        let lines = updated.lines()
+        assert updated.starts_with(original) && lines.len() == 3
+        assert std.json.decode<SessionEntry>(lines[2])? is .Message { role: .User, content, .. } && content == "continue"
+        assert std.sys.Fs.read_text(recent)? == untouched && std.sys.Fs.list(root)?.len() == 2
     }
 }
 

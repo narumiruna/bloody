@@ -11,6 +11,7 @@ priv struct App {
     debug_warned: bool = false
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     compact: Compaction = Compaction {}
+    session_ids: std.uuid.Sequence = std.uuid.Sequence {}
     journal: Journal = Journal {}
     screen: Screen = .Chat
     foreground: Foreground = .Idle
