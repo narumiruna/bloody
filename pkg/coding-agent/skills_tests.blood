@@ -183,6 +183,28 @@ test "a missing project source is reserved before consent and needs approval on 
     }
 }
 
+test "a late case variant of a project directory is not a personal skill or reference" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-case") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let repo = "$home/.agents/skills/repo"
+            let config = "$home/.bd"
+            fixture(repo, "description: Enclosing skill")?
+            fixture("$repo/src/.agents/skills/local", "description: Local")?
+            std.sys.Fs.create_dir("$repo/.git")?
+            std.sys.Fs.create_dir("$home/project")?
+            let pending = pins.discover("$repo/src", home, config)
+            assert pending.len() == 2 && pending[1].personal
+            let path = "$repo/.AGENTS/SKILLS/late"
+            fixture(path, "description: Not approved")?
+            let skills = pins.load(pending.slice(1, 2), config)
+            assert skills.items.len() == 1 && skills.items[0].name == "repo"
+            assert skill_call(skills, home, "read", "{\"path\":\"$path/SKILL.md\"}")?.starts_with("Error:")
+        }?
+    }
+}
+
 test "a frontmatter-only or blank skill cannot shadow a working one" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-empty") { home =>

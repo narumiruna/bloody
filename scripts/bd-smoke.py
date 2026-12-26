@@ -56,6 +56,13 @@ class Terminal:
         if cwd == "/mock/parent/project":
             auth = self.root / "home/.bd"
             mounts = ["--ro-bind", auth, cwd + "/alias", "--ro-bind", auth / "auth.json", cwd + "/alias-file"]
+        if cwd == "/mock/home-alias":
+            mounts = ["--ro-bind", self.root / "home", "/mock/home/view"]
+        if cwd == "/mock/bundle-alias":
+            sessions = self.root / "home/.bd/sessions"
+            bundle = "/mock/home/store/guide"
+            mounts = ["--ro-bind", sessions, bundle + "/refs", "--ro-bind", sessions / "private.jsonl", bundle + "/file",
+                      "--ro-bind", self.root / "other", bundle + "/nested"]
         if cwd == "/mock/mounted/src":
             mounts = ["--bind", self.root / "home/skill-store/repo", "/mock/mounted"]
         if cwd == "/mock/aliases":
@@ -424,6 +431,47 @@ def check_expansion(item, body, arguments):
     text = part["text"]
     assert text.count(body) == text.count(arguments) == 1
     assert not re.search(r"^(name|description|disable-model-invocation):", text, re.MULTILINE)
+
+
+def mounted_skills_round(t):
+    home = t.root / "home"
+    (home / ".agents").mkdir()
+    link = home / ".agents/skills"
+    link.symlink_to("../view")
+    guide = home / "store/guide"
+    guide.mkdir(parents=True)
+    (guide / "SKILL.md").write_text("---\ndescription: Public\n---\nBody")
+    (t.root / "home-alias").mkdir()
+    (t.root / "bundle-alias").mkdir()
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.close()
+
+    # A personal link to a mounted view of HOME must not index its contents.
+    t.start("/mock/home-alias", "-p", "Check home")
+    request = json.loads(t.request()[1])
+    assert "<available_skills>" not in json.dumps(request)
+    t.respond(result(message("Home checked")))
+    t.expect("Home checked")
+    t.close()
+
+    link.unlink()
+    link.symlink_to("../store")
+    (home / ".bd/sessions/private.jsonl").write_text("private journal")
+    (t.root / "other").mkdir()
+    (t.root / "other/SKILL.md").write_text("---\ndescription: Nested mount\n---\nOther")
+    t.start("/mock/bundle-alias", "-p", "Check bundle")
+    public = ("guide", "Public", "/mock/home/store/guide/SKILL.md")
+    skill_request(t, public)
+    base = "/mock/home/store/guide"
+    paths = ["refs/private.jsonl", "file", "nested/SKILL.md"]
+    t.respond(result(*(call("read", str(i), path=f"{base}/{path}") for i, path in enumerate(paths))))
+    outputs = skill_request(t, public)["input"][-len(paths):]
+    assert all(item["output"].startswith("Error:") for item in outputs)
+    t.respond(result(message("Bundle checked")))
+    t.expect("Bundle checked")
+    t.close()
 
 
 def skills_round(t):
@@ -1108,4 +1156,5 @@ if __name__ == "__main__":
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
     smoke(skills_round)
+    smoke(mounted_skills_round)
     print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals, skills and terminal restoration passed")

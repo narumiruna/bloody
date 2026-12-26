@@ -81,7 +81,8 @@ priv fn index_skill(source: SkillSource, path: str, dir: std.os.Fd, ids: [std.sy
     let fd = std.sys.Fs.open("${fd_path(dir)}/SKILL.md", .ReadNonBlockNoFollow) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
     let file = std.sys.Fs.stat_fd(fd) ?? return .None
-    if file.kind != .File || file.nlink != 1 || protected(file, ids) || file.len > SKILL_LIMIT { return .None }
+    if file.kind != .File || file.nlink != 1 || protected(file, ids) || file.len > SKILL_LIMIT ||
+        skill_mount(fd) != .Some(source.root.mount) { return .None }
     // Validate even the undisplayed suffix before this file can win a
     // collision. Keep only the metadata and body offset in the index.
     let bytes = std.sys.Fs.read_exact_at(fd, 0, file.len) ?? return .None
@@ -167,7 +168,7 @@ priv fn scan_skills(mut skills: Skills, source: SkillSource, path: str, dir: std
     for name in children {
         if depth >= 16 || remaining == 0 { skills.warn("Skill scan limit reached at $path."); return }
         if excluded(source, "$path/$name") { continue }
-        let child = walk_dir(fd_path(dir), name, ids, source.boundaries) ?? continue
+        let child = walk_dir(fd_path(dir), name, ids, .Some(source.root.mount), source.boundaries) ?? continue
         defer std.sys.Fs.close_quiet(move child)
         scan_skills(mut skills, source, "$path/$name", child, ids, depth + 1, mut remaining)
     }

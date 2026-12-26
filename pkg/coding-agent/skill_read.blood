@@ -22,7 +22,7 @@ priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs 
     let root = open_skill_root(skill.source.root, ids)?
     defer std.sys.Fs.close_quiet(move root)
     let base = std.path.parent(skill.location) ?? fail std.sys.io(.Denied, skill.location)
-    let dir = walk_dir(fd_path(root), std.path.relative(skill.source.root.path, base), ids, skill.source.boundaries)?
+    let dir = walk_dir(fd_path(root), std.path.relative(skill.source.root.path, base), ids, .Some(skill.source.root.mount), skill.source.boundaries)?
     errdefer std.sys.Fs.close_quiet(move dir)
     if std.sys.Fs.stat_fd(dir)?.file_id() != .Some(skill.directory) ||
         std.sys.Fs.lstat("${fd_path(dir)}/SKILL.md")? != skill.file { fail std.sys.io(.Denied, base) }
@@ -39,11 +39,11 @@ priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str)
     let dir = skill_directory(skill, ids)?
     defer std.sys.Fs.close_quiet(move dir)
     let parent = std.path.parent(path) ?? return failed(INVALID.clone())
-    let folder = walk_dir(fd_path(dir), std.path.relative(base, parent), ids, skill.source.boundaries)?
+    let folder = walk_dir(fd_path(dir), std.path.relative(base, parent), ids, .Some(skill.source.root.mount), skill.source.boundaries)?
     defer std.sys.Fs.close_quiet(move folder)
     let leaf = std.path.file_name(path) ?? return failed(INVALID.clone())
     let expected: Option<std.sys.Stat> = if path == skill.location { .Some(skill.file) } else { .None }
-    apply_file("read", args, "${fd_path(folder)}/$leaf", ids, expected)?
+    apply_file("read", args, "${fd_path(folder)}/$leaf", ids, expected, .Some(skill.source.root.mount))?
 }
 
 pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> Result<str, str> needs { std.sys.Fs } {
@@ -55,7 +55,8 @@ pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> R
         defer std.sys.Fs.close_quiet(move dir)
         let fd = std.sys.Fs.open("${fd_path(dir)}/SKILL.md", .ReadNonBlockNoFollow) ?? return .Err(SKILL_CHANGED)
         defer std.sys.Fs.close_quiet(move fd)
-        if (std.sys.Fs.stat_fd(fd) ?? return .Err(SKILL_CHANGED)) != skill.file { return .Err(SKILL_CHANGED) }
+        if skill_mount(fd) != .Some(skill.source.root.mount) ||
+            (std.sys.Fs.stat_fd(fd) ?? return .Err(SKILL_CHANGED)) != skill.file { return .Err(SKILL_CHANGED) }
         let bytes = std.sys.Fs.read_regular_bounded_fd(fd, SKILL_LIMIT) ?? return .Err(SKILL_CHANGED)
         let text = bytes.to_str() ?? return .Err("Skill must be UTF-8 text.")
         if (std.sys.Fs.stat_fd(fd) ?? return .Err(SKILL_CHANGED)) != skill.file || !text.is_char_boundary(skill.body) {

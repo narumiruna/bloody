@@ -5,6 +5,7 @@ pub struct SkillRoot {
     pub path: str
     pub personal: bool
     priv id: std.sys.FileId
+    priv mount: u64
     priv link: str = ""
     priv link_stat: Option<std.sys.Stat> = .None
 }
@@ -34,9 +35,36 @@ pub fn SkillPins.close(move pins: SkillPins) needs { std.sys.Fs } {
 
 priv fn fd_path(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
 
+// Device and inode alone do not distinguish bind mounts. Keep a skill
+// and all its files on the mount of its project directory or HOME.
+priv fn skill_mount(fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } {
+    let info = std.sys.Fs.read_text("/proc/self/fdinfo/${fd.borrow().raw_fd()}") ?? return .None
+    for line in info.split_views("\n") {
+        if line.starts_with("mnt_id:") { return .Some(std.num.parse_u64(line[7..].trim()) ?? return .None) }
+    }
+    .None
+}
+
+// Reserve case variants even if a source did not exist at discovery.
+// Also compare the live canonical entry to catch filesystem aliases.
+priv fn reserved_child(bounds: ProjectBoundaries, parent: std.os.Fd, part: str, child: std.sys.Stat)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bounds.projects.is_empty() && bounds.agents.is_empty() { return false }
+    let id = std.sys.Fs.stat_fd(parent)?.file_id() ?? return true
+    for name in [".agents", "skills"] {
+        if name == ".agents" && !bounds.projects.contains(id) { continue }
+        if name == "skills" && !bounds.agents.contains(id) { continue }
+        if std.text.ascii_lower_str(part) == name { return true }
+        let path = "${fd_path(parent)}/$name"
+        if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.file_id() == child.file_id() { return true }
+    }
+    false
+}
+
 // Walk one component at a time from an open directory. Never re-resolve an
 // earlier component after checking it, even for read-only skill directories.
-priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], boundaries: ProjectBoundaries = ProjectBoundaries {}) -> std.os.Fd
+priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], mount: Option<u64> = .None,
+                 boundaries: ProjectBoundaries = ProjectBoundaries {}) -> std.os.Fd
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move dir)
@@ -44,17 +72,16 @@ priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], boundaries: 
     for part in relative.split_views("/") {
         if part == "." || part.is_empty() { continue }
         if part == ".." { fail std.sys.io(.Denied, relative) }
-        if part == ".agents" || part == "skills" {
-            let id = std.sys.Fs.stat_fd(dir)?.file_id() ?? fail std.sys.io(.Denied, relative)
-            if (part == ".agents" && boundaries.projects.contains(id)) ||
-                (part == "skills" && boundaries.agents.contains(id)) { fail std.sys.io(.Denied, relative) }
-        }
-        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/$part"
-        let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
-        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
+        let path = "${fd_path(dir)}/$part"
+        let next = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        let previous = std.mem.replace(mut dir, move next)
+        defer std.sys.Fs.close_quiet(move previous)
         let stat = std.sys.Fs.stat_fd(dir)?
-        if stat.kind != .Dir || protected(stat, ids) { fail std.sys.io(.Denied, parent) }
+        if stat.kind != .Dir || protected(stat, ids) || reserved_child(boundaries, previous, part, stat)? {
+            fail std.sys.io(.Denied, path)
+        }
     }
+    if mount.is_some() && skill_mount(dir) != mount { fail std.sys.io(.Denied, relative) }
     move dir
 }
 
@@ -78,27 +105,31 @@ priv fn skill_root(mut pins: SkillPins, base: str, personal: bool, ids: [std.sys
     let path = std.path.join(base, ".agents/skills")
     if !skill_path(path) { return .None }
     let entry = std.sys.Fs.lstat(path) ?? return .None
+    let base_dir = walk_dir("/", base, ids) ?? return .None
+    defer std.sys.Fs.close_quiet(move base_dir)
+    let base_id = (std.sys.Fs.stat_fd(base_dir) ?? return .None).file_id() ?? return .None
+    let mount = skill_mount(base_dir) ?? return .None
     let link = ""
     if personal && entry.kind == .Symlink {
         let parent = std.path.join(base, ".agents")
-        let dir = walk_dir("/", parent, ids) ?? return .None
+        let dir = walk_dir("/", parent, ids, .Some(mount)) ?? return .None
         defer std.sys.Fs.close_quiet(move dir)
         let target = std.sys.Fs.read_link("${fd_path(dir)}/skills") ?? return .None
         link = path.clone()
         path = std.path.normalize(std.path.join(parent, target))
         if !skill_path(path) || !std.path.is_under_in(.Posix, path, base) { return .None }
     } else if entry.kind != .Dir { return .None }
-    let dir = walk_dir("/", path, ids) ?? return .None
+    let dir = walk_dir("/", path, ids, .Some(mount)) ?? return .None
     let stat = try std.sys.Fs.stat_fd(dir)
     let .Ok(st) = stat else { std.sys.Fs.close_quiet(move dir); return .None }
     let .Some(id) = st.file_id() else { std.sys.Fs.close_quiet(move dir); return .None }
     let linked = !link.is_empty()
-    if linked && (!owned_link(link, entry, st) || (try std.sys.Fs.lstat(link)) != .Ok(entry)) {
+    if id == base_id || (linked && (!owned_link(link, entry, st) || (try std.sys.Fs.lstat(link)) != .Ok(entry))) {
         std.sys.Fs.close_quiet(move dir)
         return .None
     }
     pins.dirs.push_linear(move dir)
-    .Some(SkillRoot { path, personal, id, link, link_stat: if linked { .Some(entry) } else { .None } })
+    .Some(SkillRoot { path, personal, id, mount, link, link_stat: if linked { .Some(entry) } else { .None } })
 }
 
 // Discovery only probes directory metadata. Do not list project contents
@@ -149,11 +180,11 @@ pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: 
 priv fn open_skill_root(root: SkillRoot, ids: [std.sys.FileId]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     if root.link_stat is .Some(entry) {
         let parent = std.path.parent(root.link) ?? fail std.sys.io(.Denied, root.link)
-        let dir = walk_dir("/", parent, ids)?
+        let dir = walk_dir("/", parent, ids, .Some(root.mount))?
         defer std.sys.Fs.close_quiet(move dir)
         if std.sys.Fs.lstat("${fd_path(dir)}/skills")? != entry { fail std.sys.io(.Denied, root.link) }
     }
-    let fd = walk_dir("/", root.path, ids)?
+    let fd = walk_dir("/", root.path, ids, .Some(root.mount))?
     errdefer std.sys.Fs.close_quiet(move fd)
     if std.sys.Fs.stat_fd(fd)?.file_id() != .Some(root.id) { fail std.sys.io(.Denied, root.path) }
     move fd
