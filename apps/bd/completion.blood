@@ -1,0 +1,88 @@
+namespace bd
+
+// Use scalar values, not individual UTF-8 bytes, for ordered-letter matches.
+priv fn match_rank(name: str, query: str) -> u64 {
+    if name == query { return 0 }
+    if name.starts_with(query) { return 1 }
+    if name.len() < query.len() { return 3 }
+    let at: u64 = 0
+    for c in name.chars() {
+        let next = std.text.decode_char(query, at)
+        if c != next.c { continue }
+        at += next.len
+        if at == query.len() { return 2 }
+    }
+    3
+}
+
+priv fn dismiss_completion(mut app: App) {
+    app.suggestions.labels.clear()
+    app.suggestions.index = 0
+    app.file_menu = false
+    app.paths = PathSearch {}
+}
+
+priv fn command_end(text: str) -> u64 {
+    for pair in std.text.char_indices(text) {
+        let (at, c) = pair
+        if std.text.is_whitespace(c) { return at }
+    }
+    text.len()
+}
+
+priv fn same_skill(original: str, editor: tui.Editor) -> bool {
+    if original == editor.text { return true }
+    let end = command_end(editor.text)
+    editor.position() <= end && original[..command_end(original)] == editor.text[..end]
+}
+
+priv fn restored_skill(app: App) -> bool {
+    if !app.editor.text.starts_with(SKILL_PREFIX) { return false }
+    if app.editing_follow.is_some() && app.draft_index < app.drafts.len() {
+        return same_skill(app.drafts[app.draft_index].text, app.editor)
+    }
+    app.history_offset > 0 && app.history_offset <= app.sent.len() &&
+        same_skill(app.sent[app.sent.len() - app.history_offset], app.editor)
+}
+
+priv fn complete(mut app: App) {
+    // A removed skill must not be replaced by the next prefix match on Enter,
+    // even after an argument edit or Undo.
+    if app.screen != .Chat || shell_input(app.editor.text) || restored_skill(app) { return dismiss_completion(mut app) }
+    let pos = app.editor.position()
+    if path_token(app.editor.text, pos) is .Some((start, query)) {
+        if app.editor.folded_at(start) { return dismiss_completion(mut app) }
+        return complete_paths(mut app, start, query)
+    }
+    dismiss_completion(mut app)
+    if !app.editor.text.starts_with("/") || pos == 0 || app.editor.folded_at(0) { return }
+    let end = command_end(app.editor.text)
+    if pos > end { return }
+    let command: view str = app.editor.text[..end]
+    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"] {
+        if name.starts_with(command) { app.suggestions.labels.push(name.clone()) }
+    }
+    // Built-ins keep their original priority (in particular /re → /reload).
+    // Within a rank retain the stable order of the trusted skill index.
+    let query: view str = command[1..]
+    let groups: Vec<Vec<str>> = [[], [], []]
+    for skill in app.skills.items {
+        let name = "$SKILL_PREFIX${skill.name}"
+        let rank = std.num.min(match_rank(skill.name, query), match_rank(name[1..], query))
+        if rank < groups.len() { groups[rank].push(move name) }
+    }
+    for group in move groups {
+        for label in move group { app.suggestions.labels.push(move label) }
+    }
+}
+
+priv fn accept_completion(mut app: App, tab: bool) {
+    if !suggesting(app) { return }
+    let label = app.suggestions.labels[app.suggestions.index].clone()
+    if app.file_menu { return insert_path(mut app, label) }
+    let end = command_end(app.editor.text)
+    if tab && label.starts_with(SKILL_PREFIX) && end == app.editor.text.len() { label.push(" ") }
+    app.editor.replace_range(0, end, label)
+    if tab && !label.starts_with(SKILL_PREFIX) { complete(mut app) }
+    else { dismiss_completion(mut app) }
+}

@@ -1,0 +1,149 @@
+namespace bd
+
+// The old decoder ignores the new key, but its content comparison cannot
+// acknowledge a dispatched Skill. Such journals must stay on a newer bd.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum LegacyQueueEntry {
+    Queued { content: str, follow: bool }
+}
+
+test "queued Skills use the frozen body once and bind commands after checkpoints and skipped calls" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let command = "/skill:check original"
+        submit(mut app, "start", false)
+        schedule(mut app)
+        submit(mut app, command, true)
+        submit(mut app, "same", false)
+        submit(mut app, command, false)
+        submit(mut app, "same", true)
+        assert app.session.queued() == 4 && app.skill_commands.len() == 0
+        assert !app.transcript.contains(command) && !app.transcript.contains("same")
+        assert app.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 2, summary: "handoff" })
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.journal.name}"
+        let queued = std.sys.Fs.read_text(path)?
+        let lines = queued.lines()
+        assert !queued.contains("PACKAGE_BODY") && lines.len() == 7
+        assert std.json.decode<SessionEntry>(lines[2])? is .Queued { content, skill: .Some(true), follow: true } && content == command
+        assert std.json.decode<LegacyQueueEntry>(lines[2])? is .Queued { content, follow: true } && content == command
+        assert !lines[3].contains("skill") && std.json.decode<SessionEntry>(lines[6])? is .Checkpoint { .. }
+        std.sys.Fs.remove("${app.home}/.agents/skills/check/SKILL.md")?
+        let id = app.journal.name.strip_suffix(".jsonl")?
+        let interrupted = sample_app()
+        interrupted.dir = app.dir.clone()
+        interrupted.config_path = app.dir.clone()
+        resume_by_id(mut interrupted, id)?
+        assert interrupted.session.next() is .Idle && interrupted.sent == ["start"]
+        assert interrupted.transcript.contains("not sent · follow-up  $command") && interrupted.transcript.contains("not sent · steer  $command")
+        assert app.job.take() is .Some(.Model { .. })
+        let call = ai.Call { name: "read", call_id: "skip", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        assert app.session.history[3] is .Output { call_id: "skip", output } && output.starts_with("Skipped")
+        assert app.skill_commands.len() == 1 && app.skill_commands.get_view(5) == .Some(command)
+        assert app.session.queued() == 2 && app.transcript.render(100, 50).split(command).len() == 2
+        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        assert input.len() == 6 && input[4] is .Message(m) && m.content == "same"
+        assert input[5] is .Message(m) && m.content.contains("PACKAGE_BODY") && m.content.ends_with("original")
+        for _ in 0..2 {
+            receive(mut app, .Model(ai.Completion { text: "next", usage: .None }))
+            schedule(mut app)
+            assert app.job.take() is .Some(.Model { .. })
+        }
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert app.job.is_none() && !app.session.busy() && app.skill_commands.len() == 2
+        assert app.transcript.render(100, 50).split(command).len() == 3 && !app.transcript.contains("PACKAGE_BODY")
+        save_session(mut app)
+        assert std.sys.Fs.read_text(path)?.split("PACKAGE_BODY").len() == 3
+        let resumed = move interrupted
+        resume_by_id(mut resumed, id)?
+        assert resumed.session.generation() == 1 && resumed.session.next() is .Idle
+        assert resumed.sent == ["start", "same", command.clone(), command.clone(), "same"]
+        assert resumed.skill_commands.get_view(5) == .Some(command) && resumed.skill_commands.get_view(7) == .Some(command)
+        assert resumed.session.history[7] is .Message(m) && m.content.contains("PACKAGE_BODY")
+        assert !resumed.transcript.contains("not sent") && !resumed.transcript.contains("PACKAGE_BODY")
+    }
+}
+
+test "taking pending Skills during a tool leaves the tool runnable and Discard settles the journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        submit(mut app, "start", false)
+        let call = ai.Call { name: "read", call_id: "active", arguments: "{}" }
+        app.session.reply(ai.Completion { text: "", calls: [call], usage: .None })
+        schedule(mut app)
+        submit(mut app, "/skill:check", true)
+        submit(mut app, "/skill:check-workspace", false)
+        withdraw(mut app)
+        assert app.drafts.len() == 2 && app.drafts[0].text == "/skill:check" && app.drafts[1].text == "/skill:check-workspace"
+        draft_menu(mut app, 0)
+        assert app.job.take() is .Some(.Tool { .. }) && app.active.is_some()
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "finished" }))
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { input, .. }) && input.len() == 4 && input[3] is .Output { output: "finished", .. }
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert !app.session.busy() && app.screen == .Drafts
+        save_session(mut app)
+        let id = app.journal.name.strip_suffix(".jsonl")?
+        app.screen = .Chat
+        app.attachment = "local result"
+        resume_by_id(mut app, id)?
+        assert app.sent == ["start"] && app.session.next() is .Idle
+        assert !app.transcript.contains("not sent") && app.skill_commands.len() == 0
+        assert app.drafts.is_empty() && app.attachment.is_empty()
+    }
+}
+
+test "withdrawing while waiting for capacity leaves the original model step intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        submit(mut app, "withdraw me", false)
+        withdraw(mut app)
+        assert app.compact.waiting && app.session.busy() && app.session.queued() == 0
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { input, .. }) && input.len() == 2
+        assert !app.compact.waiting && app.drafts[0].text == "withdraw me"
+        receive(mut app, .Model(ai.Completion { text: "ok", usage: .None }))
+        schedule(mut app)
+        assert !app.session.busy() && app.session.history.len() == 3
+    }
+}
+
+test "legacy queues require identical content; only explicitly marked Skills match by command" {
+    let legacy = r#"{"type":"queued","content":"plain","follow":false}"#
+    let session = agent.Session.new("instructions")
+    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let recovery = Recovery {}
+    restore_entry(mut session, mut pending, mut recovery, std.json.decode<SessionEntry>(legacy)?)?
+    restore_entry(mut session, mut pending, mut recovery, .Message { role: .User, content: "plain", images: [] })?
+    assert recovery.inputs[0].resolved && recovery.skill_commands.len() == 0
+    let bad = SessionEntry.Queued { content: "ordinary", follow: false, skill: .Some(true) }
+    assert (try restore_entry(mut session, mut pending, mut recovery, move bad)) is .Err(.StorageUnavailable)
+    for manual in [false, true] {
+        let wrong: Vec<SessionEntry> = [
+            .Message { role: .User, content: "changed", images: [] },
+            .Message { role: .User, content: "expanded", images: [], skill_command: .Some("/skill:other") },
+            .Message { role: .Assistant, content: "expanded", images: [], skill_command: .Some("/skill:check") }
+        ]
+        if manual { wrong.push(.Message { role: .User, content: "/skill:check", images: [] }) }
+        else { wrong.push(.Message { role: .User, content: "expanded", images: [], skill_command: .Some("/skill:check") }) }
+        for msg in move wrong {
+            let attempt = Recovery {}
+            let item = SessionEntry.Queued { content: "/skill:check", follow: true, skill: if manual { .Some(true) } else { .None } }
+            restore_entry(mut session, mut pending, mut attempt, move item)?
+            assert (try restore_entry(mut session, mut pending, mut attempt, move msg)) is .Err(.StorageUnavailable)
+            assert !attempt.inputs[0].resolved && attempt.skill_commands.len() == 0
+        }
+    }
+}

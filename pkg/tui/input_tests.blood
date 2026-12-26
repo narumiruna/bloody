@@ -42,14 +42,24 @@ test "a paste arriving after Escape cancelled a field cannot enter the next fiel
 test "keyboard maps line editing and control keys, with just one Enter for CRLF" {
     let k = Keyboard {}
     let bytes: Vec<u8> = [1, 5, 8, 127, 21, 3, 4, 13]
-    assert k.feed(bytes) == [Key.Home, .End, .Backspace, .Backspace, .Clear, .Interrupt, .Eof, .Enter]
-    assert k.feed("\n\n") == [Key.Enter]
+    assert k.feed(bytes) == [Key.Home, .End, .Backspace, .Backspace, .KillStart, .Interrupt, .CtrlD, .Enter]
+    assert k.feed("\n\n") == [Key.ShiftEnter]
+    assert k.feed("\r\n\n\r") == [Key.Enter, .ShiftEnter, .Enter]
     assert k.feed("\x0f") == [Key.ToggleTools]
     assert k.feed("\t\x1b[5~\x1b[6~") == [Key.Tab, .PageUp, .PageDown]
-    assert k.feed("\x1b[200~\t\x1b[5~\x1b[201~") == [Key.Text("\t\x1b[5~")]
+    assert k.feed("\x1b[200~\t\x1b[5~\x1b[201~") == [Key.Paste("\t\x1b[5~")]
 }
 
-test "bracketed paste stays one literal text event even with fake keys and split delimiters" {
+test "a paste split after the editor shortcut cannot straddle a terminal handoff" {
+    let bytes = "\x1b[200~draft\r/new\r\x1b[201~"
+    for split in 1..bytes.len() {
+        let k = Keyboard.new()
+        assert k.feed("\x07${bytes[..split]}") == [Key.External] && k.incomplete()
+        assert k.feed(bytes[split..]) == [Key.Paste("draft\r/new\r")] && !k.incomplete()
+    }
+}
+
+test "bracketed paste stays one literal paste event even with fake keys and split delimiters" {
     let body = "漢字\r\n/login\n\u{3}\u{4}\x1b[B\x1b\r\x1b[201!"
     let input = "\x1b[200~$body\x1b[201~"
     let bytes: [u8] = input
@@ -58,8 +68,9 @@ test "bracketed paste stays one literal text event even with fake keys and split
         assert k.feed(bytes[i..i + 1]).is_empty()
         if i > 0 { assert !k.pending_escape() }
     }
-    assert k.feed("~\r") == [Key.Text(body.clone()), .Enter]
-    assert k.feed("a\x1b[200~b\n\x1b[201~c") == [Key.Text("a"), .Text("b\n"), .Text("c")]
+    assert k.feed("~\r") == [Key.Paste(body.clone()), .Enter]
+    assert k.feed("a\x1b[200~b\n\x1b[201~c") == [Key.Text("a"), .Paste("b\n"), .Text("c")]
+    assert k.feed("\x1b[200~\x1bq\x11\x07\x1b[201~\x1b[200~x\x1b[201~") == [Key.Paste("\x1bq\x11\x07"), .Paste("x")]
 }
 
 test "SGR wheel events survive split reads and other mouse events stay out of text" {
@@ -77,8 +88,8 @@ test "Shift Enter decodes across reads in CSI u and modifyOtherKeys" {
 
 test "keyboard disambiguation preserves Ctrl shortcuts" {
     let k = Keyboard.new()
-    assert k.feed("\x1b[97;5u\x1b[101;5u\x1b[117;5u") == [Key.Home, .End, .Clear]
-    assert k.feed("\x1b[99;5u\x1b[100;5u\x1b[111;5u") == [Key.Interrupt, .Eof, .ToggleTools]
+    assert k.feed("\x1b[97;5u\x1b[101;5u\x1b[117;5u") == [Key.Home, .End, .KillStart]
+    assert k.feed("\x1b[99;5u\x1b[100;5u\x1b[111;5u") == [Key.Interrupt, .CtrlD, .ToggleTools]
 }
 
 test "Ctrl+C accepts modifyOtherKeys and Kitty lock flags but ignores releases" {
@@ -86,7 +97,7 @@ test "Ctrl+C accepts modifyOtherKeys and Kitty lock flags but ignores releases" 
     assert k.feed("\x1b[27;5;").is_empty()
     assert k.feed("99~\x1b[99;69u\x1b[99;133u\x1b[99:67;197:1u") == [Key.Interrupt, .Interrupt, .Interrupt, .Interrupt]
     assert k.feed("\x1b[99;5:3u\x1b[99;6u\x1b[27;6;99~").is_empty()
-    assert k.feed("\x1b[200~\x1b[27;5;99~\x1b[201~") == [Key.Text("\x1b[27;5;99~")]
+    assert k.feed("\x1b[200~\x1b[27;5;99~\x1b[201~") == [Key.Paste("\x1b[27;5;99~")]
 }
 
 test "extended arrows move the editor on press and repeat but not release" {
@@ -97,8 +108,48 @@ test "extended arrows move the editor on press and repeat but not release" {
     assert e.text == "a界Xb"
     assert k.feed("\x1b[57350u\x1b[57351;193:1u") == [Key.Left, .Right]
     assert k.feed("\x1b[1;1A\x1b[1;1B") == [Key.Up, .Down]
-    assert k.feed("\x1b[1;5D\x1b[1;2C\x1b[57351;1:3u").is_empty()
+    assert k.feed("\x1b[1;5D\x1b[1;2C\x1b[57351;1:3u") == [Key.WordLeft]
     assert k.feed("\x02\x06\x1b[98;5u\x1b[102;5u") == [Key.Left, .Right, .Left, .Right]
     assert k.feed("\x1b[13;129u\x1b[13;1:2u\x1b[27;65u\x1b[9;193u") == [Key.Enter, .Escape, .Tab]
     assert k.feed("\x1b[13;130u\x1b[13;67u") == [Key.ShiftEnter, .AltEnter]
+}
+
+priv fn split_key(input: str, expected: Key) {
+    let bytes: [u8] = input
+    for i in 1..bytes.len() {
+        let k = Keyboard.new()
+        assert k.feed(bytes[0..i]).is_empty()
+        assert k.feed(bytes[i..]) == [expected.clone()]
+    }
+}
+
+test "Ctrl+D is not EOF and LF and Ctrl+J are not submit in any encoding" {
+    let k = Keyboard.new()
+    assert k.feed("\x04\n\r") == [Key.CtrlD, .ShiftEnter, .Enter]
+    for input in ["\x1b[100;5u", "\x1b[27;5;100~"] { split_key(input, .CtrlD) }
+    for input in ["\x1b[106;5u", "\x1b[27;5;106~", "\x1b[10u", "\x1b[13;2u"] { split_key(input, .ShiftEnter) }
+    for input in ["\x1b[13u", "\x1b[27;1;13~"] { split_key(input, .Enter) }
+    assert k.feed("\x1b[100;5:2u\x1b[100;5:3u\x1b[106;5:3u\x1b[13;1:3u").is_empty()
+}
+
+test "queue aliases consume Alt prefixes across reads without emitting Escape" {
+    let k = Keyboard.new()
+    assert k.feed("\x11\x1bq\x1b\r") == [Key.CtrlQ, .TakeQueue, .AltEnter]
+    assert k.feed("\n\x1b\n") == [Key.AltEnter]
+    for input in ["\x1bq", "\x1b[1;3A", "\x1b[57352;3u", "\x1b[113;67u", "\x1b[27;3;113~"] { split_key(input, .TakeQueue) }
+    split_key("\x1b\r", .AltEnter)
+    for input in ["\x1b[113;5u", "\x1b[27;5;113~"] { split_key(input, .CtrlQ) }
+    assert k.feed("\x1b[1;3:2A\x1b[1;3:3A\x1b[113;3:3u\x1b[113;5:2u").is_empty()
+    assert k.feed("\x1b!\x1b?\x1b[1;8A").is_empty()
+}
+
+test "editing and external shortcuts share raw and extended encodings" {
+    let k = Keyboard.new()
+    assert k.feed("\x07\x17\x0b\x15\x1f") == [Key.External, .DeleteWord, .KillEnd, .KillStart, .Undo]
+    assert k.feed("\x1b[103;5u\x1b[119;5u\x1b[107;5u\x1b[117;5u\x1b[45;5u") == [Key.External, .DeleteWord, .KillEnd, .KillStart, .Undo]
+    assert k.feed("\x1b[27;5;103~\x1b[27;5;119~\x1b[27;5;107~\x1b[27;5;117~\x1b[27;5;45~") == [Key.External, .DeleteWord, .KillEnd, .KillStart, .Undo]
+    for input in ["\x1bz", "\x1b[122;3u", "\x1b[27;3;122~"] { split_key(input, .Undo) }
+    for input in ["\x1bb", "\x1b[98;3u", "\x1b[1;5D", "\x1b[57350;5u"] { split_key(input, .WordLeft) }
+    for input in ["\x1bf", "\x1b[102;3u", "\x1b[1;5C", "\x1b[57351;5u"] { split_key(input, .WordRight) }
+    assert k.feed("\x1b[1;5:2C\x1b[1;5:3D\x1b[103;5:3u") == [Key.RepeatWordRight]
 }

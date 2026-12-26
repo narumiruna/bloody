@@ -9,7 +9,7 @@ priv fn reopen(dir: str) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Cloc
     move app
 }
 
-test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
+test "Ctrl+D leaves a tool running, EOF during or between tools closes only outstanding calls" {
     provide { std.sys.Host, std.os.Libc } {
         for between in [false, true] {
             let home = std.r#test.TempDir.new()?
@@ -31,6 +31,8 @@ test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
             } else {
                 let keyboard = tui.Keyboard.new()
                 for key in keyboard.feed("\x04") { on_key(mut app, key) }
+                assert app.lifecycle is .Running && app.session.busy() && app.active.is_some()
+                on_key(mut app, .Eof)
             }
             save_session(mut app)
             assert app.lifecycle is .Quit && !app.session.busy() && app.session.history.len() == 7
@@ -82,7 +84,7 @@ test "unexpected exit with pending tools recovers interleaved submissions only f
     }
 }
 
-test "dispatch consumes queued records once and Ctrl+C discards the remainder" {
+test "dispatch consumes queued records once and Esc withdraws the remainder" {
     provide { std.sys.Host, std.os.Libc } {
         for cancel in [false, true] {
             let home = std.r#test.TempDir.new()?
@@ -99,7 +101,7 @@ test "dispatch consumes queued records once and Ctrl+C discards the remainder" {
             app.session.reply(ai.Completion { text: "done", usage: .None })
             assert app.session.next() is .Model
             save_session(mut app)
-            on_key(mut app, if cancel { .Interrupt } else { .Eof })
+            on_key(mut app, if cancel { .Escape } else { .Eof })
             save_session(mut app)
             let resumed = reopen(app.dir)
             assert resumed.sent == ["start", "same", "same"] && resumed.session.next() is .Idle

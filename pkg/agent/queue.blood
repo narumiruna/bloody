@@ -4,29 +4,84 @@ pub const INTERRUPTED: str = "Interrupted. Side effects may have occurred. Do no
 
 pub const STOP_NOTICE: str = "The previous task stopped. Wait for a new user request."
 
+pub struct QueuedInput {
+    pub text: str
+    pub follow: bool
+}
+
+priv struct PendingInput {
+    message: ai.Message
+    command: Option<str>
+    follow: bool
+}
+
 pub fn Session.submit(mut s: Session, move text: str, follow_up: bool) -> Submission {
-    s.submit_images(move text, [], follow_up)
+    s.submit_named(move text, follow_up, .None)
+}
+
+/// Keep the original command for display while sending only content to the model.
+pub fn Session.submit_named(mut s: Session, move content: str, follow: bool, move command: Option<str>) -> Submission {
+    submit_message(mut s, ai.Message { role: .User, content }, follow, move command)
 }
 
 pub fn Session.submit_images(mut s: Session, move text: str, move images: Vec<ai.Image>, follow_up: bool) -> Submission {
-    let msg = ai.Message { role: .User, content: move text, images }
+    submit_message(mut s, ai.Message { role: .User, content: move text, images }, follow_up, .None)
+}
+
+priv fn submit_message(mut s: Session, move msg: ai.Message, follow: bool, move command: Option<str>) -> Submission {
     if !s.running {
         s.history.push(.Message(move msg))
         s.running = true
         s.needs_reply = true
         return .Start
     }
-    if follow_up {
-        s.followups.push_back(move msg)
-        return .FollowUp
-    }
-    s.steering.push(move msg)
+    s.inputs.push_back(PendingInput { message: move msg, command, follow })
+    if follow { return .FollowUp }
+    s.steering += 1
     .Steer
 }
 
-pub fn Session.has_steering(s: Session) -> bool { !s.steering.is_empty() }
+pub fn Session.has_steering(s: Session) -> bool { s.steering > 0 }
 
-pub fn Session.queued(s: Session) -> u64 { s.steering.len() + s.followups.len() }
+pub fn Session.steering_count(s: Session) -> u64 { s.steering }
+
+pub fn Session.queued(s: Session) -> u64 { s.inputs.len() }
+
+/// Inspect pending input in submission order, not dispatch order.
+pub fn Session.queued_input(s: Session, index: u64) -> Option<QueuedInput> {
+    let .Some(input) = s.inputs.get(index) else { return .None }
+    let text = if input.command is .Some(command) { command.clone() } else { input.message.content.clone() }
+    .Some(QueuedInput { text, follow: input.follow })
+}
+
+priv fn label(move input: PendingInput) -> str {
+    if move input.command is .Some(command) { return move command }
+    move input.message.content
+}
+
+/// Drain pending inputs in submission order without changing the running task.
+pub fn Session.take_queued(mut s: Session) -> Vec<QueuedInput> {
+    let taken: Vec<QueuedInput> = []
+    while s.inputs.pop_front() is .Some(input) {
+        let follow = input.follow
+        taken.push(QueuedInput { text: label(move input), follow })
+    }
+    s.steering = 0
+    move taken
+}
+
+// Rotate follow-ups to the back once, preserving FIFO order in both groups.
+priv fn take_steers(mut s: Session) -> Vec<PendingInput> {
+    let corrections: Vec<PendingInput> = Vec.with_capacity(s.steering)
+    if !s.has_steering() { return move corrections }
+    for _ in 0..s.inputs.len() {
+        let .Some(input) = s.inputs.pop_front() else { break }
+        if input.follow { s.inputs.push_back(move input) }
+        else { corrections.push(move input) }
+    }
+    s.steering = 0
+    move corrections
+}
 
 /// Stop the task and return the inputs that were never dispatched.
 pub fn Session.stop(mut s: Session) -> Vec<str> {
@@ -35,8 +90,8 @@ pub fn Session.stop(mut s: Session) -> Vec<str> {
     s.running = false
     s.needs_reply = false
     let dropped: Vec<str> = []
-    let corrections = std.mem.take(mut s.steering)
-    for msg in move corrections { dropped.push(move msg.content) }
-    while s.followups.pop_front() is .Some(msg) { dropped.push(move msg.content) }
-    dropped
+    let corrections = take_steers(mut s)
+    for input in move corrections { dropped.push(label(move input)) }
+    while s.inputs.pop_front() is .Some(input) { dropped.push(label(move input)) }
+    move dropped
 }

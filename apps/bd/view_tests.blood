@@ -23,6 +23,9 @@ test "full screen keeps the header and prompt pinned, reflows on resize and hide
     let hidden = frame(mut app, 90, 20)
     assert hidden.contains("••••••") && !hidden.contains("sk-not-a-real-key")
     assert hidden.contains("API key (hidden)") && hidden.contains("first")
+    app.notice = "External editor unavailable for hidden input."
+    let refused = frame(mut app, 90, 20)
+    assert refused.contains(app.notice) && !refused.contains("sk-not-a-real-key")
 }
 
 test "slash suggestions filter immediately, Tab completes and Enter opens a local picker" {
@@ -38,7 +41,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
         assert app.editor.text == "/settings" && app.screen is .Chat
         on_key(mut app, .Escape)
         assert app.editor.text == "/settings" && app.suggestions.labels.is_empty()
-        on_key(mut app, .Clear)
+        on_key(mut app, .Interrupt)
         on_key(mut app, .Text("/mod"))
         let filtered = frame(mut app, 70, 18)
         assert filtered.contains("→ /model") && !filtered.contains("→ /settings")
@@ -80,25 +83,25 @@ test "busy actions fit the footer without displacing the draft or the queue coun
         submit(mut app, "task", false)
         app.working = "Thinking"
         let narrow = frame(mut app, 42, 12)
-        assert narrow.contains("Enter steer") && narrow.contains("Alt+Enter queue") && narrow.contains("Ctrl+C stop")
+        assert narrow.contains("Enter steer") && narrow.contains("Alt+Enter queue") && narrow.contains("Esc stop")
         assert !narrow.contains("Working…") && !narrow.contains("Ctrl+O")
         let wide = frame(mut app, 110, 24)
         assert wide.contains("gpt-5.4  ·  Thinking: default") && wide.contains("Ctrl+O details")
-        assert wide.contains("Alt+Enter queue") && wide.contains("Ctrl+C stop") && !wide.contains("Working…")
+        assert wide.contains("Alt+Enter queue") && wide.contains("Esc stop") && !wide.contains("Working…")
         on_key(mut app, .Text(std.text.repeat("草稿", 30)))
         let draft = frame(mut app, 42, 6)
-        assert draft.contains("草稿") && draft.ends_with("\x1b[41G\x1b[?25h") && draft.contains("Alt+Enter queue")
+        assert draft.contains("草稿") && draft.ends_with("\x1b[9G\x1b[?25h") && draft.contains("Alt+Enter queue")
         for _ in 0..12 { submit(mut app, "later", true) }
         let queued = footer(app, 39)
-        assert std.text.str_width(queued) <= 39 && queued.contains("12 queued") && queued.contains("Ctrl+C stop")
+        assert std.text.str_width(queued) <= 39 && queued.contains("12 queued") && queued.contains("Esc stop")
         for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
         let short = frame(mut app, 42, 2)
-        assert short.contains("Busy") && short.contains("12 queued") && short.contains("^C stop")
-        assert frame(mut app, 12, 2).contains("Busy ^C")
-        on_key(mut app, .Clear)
+        assert short.contains("Busy") && short.contains("12 queued") && short.contains("Esc stop")
+        assert frame(mut app, 12, 2).contains("Busy Esc")
+        on_key(mut app, .Interrupt)
         on_key(mut app, .Text("/re"))
         let menu = frame(mut app, 42, 12)
-        assert menu.contains("12 queued") && menu.contains("Enter fills") && menu.contains("^C stop")
+        assert menu.contains("12 queued") && menu.contains("Enter fills") && menu.contains("Esc cancel") && !menu.contains("stop")
         for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
     }
 }
@@ -117,14 +120,14 @@ test "reload suggestions track the task and Enter fills only while busy" {
         assert app.suggestions.labels.is_empty() && app.editor.text == "/reload"
         let blocked = frame(mut app, 42, 12)
         assert blocked.contains("Run when idle") && !blocked.contains("Alt+Enter") && !blocked.contains("Enter steer")
-        on_key(mut app, .Clear)
+        on_key(mut app, .Interrupt)
         assert frame(mut app, 42, 12).contains("Alt+Enter queue")
         on_key(mut app, .Text("/re"))
         on_key(mut app, .Enter)
         assert app.editor.text == "/reload" && app.suggestions.labels.is_empty() && app.lifecycle is .Running
         assert app.session.queued() == 0 && !app.transcript.contains(BUSY_COMMAND)
         assert frame(mut app, 42, 12).contains("Run when idle")
-        on_key(mut app, .Clear)
+        on_key(mut app, .Interrupt)
         on_key(mut app, .Text("/re"))
         for busy in [true, false] {
             let action = if busy { "Enter fills" } else { "Enter runs" }
@@ -132,8 +135,8 @@ test "reload suggestions track the task and Enter fills only while busy" {
             for cols in widths {
                 let view = frame(mut app, cols, if cols == 42 { 12 } else { 24 })
                 assert view.contains("→ /reload") && view.contains("Tab complete") && view.contains(action)
-                assert view.contains("↑↓") && view.contains("Esc cancel") && view.contains("stop") == busy
-                if busy && cols == 42 { assert view.contains("Enter fills · Esc cancel · ^C stop") }
+                assert view.contains("↑↓") && view.contains("Esc cancel")
+                assert !view.contains("Ctrl+C stop") && !view.contains("Esc stop")
                 assert !view.contains("Enter select") && !view.contains("Alt+Enter") && !view.contains("Enter steer")
                 assert view.contains("gpt-5.4") == (cols == 110)
             }
@@ -146,6 +149,108 @@ test "reload suggestions track the task and Enter fills only while busy" {
         let idle = frame(mut app, 42, 12)
         assert app.editor.text == "/re" && idle.contains("Enter send") && !idle.contains("Enter runs")
     }
+}
+
+test "restricted input keeps one replaceable notice outside the transcript across resizes" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        preview_reply(mut app, "streamed answer")
+        let draft = "/reload ${std.text.repeat("long text ", 18)}suffix"
+        on_key(mut app, .Text(draft.clone()))
+        let widths: Vec<u64> = [38, 42, 59, 110]
+        let heights: Vec<u64> = [10, 12, 34, 24]
+        for i in 0..widths.len() {
+            for _ in 0..10 {
+                let view = frame(mut app, widths[i], heights[i])
+                assert view.split(BUSY_COMMAND).len() == 2 && view.contains("Esc stop")
+                assert view.contains("streamed answer") && view.ends_with("\x1b[?25h")
+                assert !view.contains("Enter steer") && !view.contains("Alt+Enter")
+                on_key(mut app, .Enter)
+            }
+            assert app.editor.text == draft && !app.transcript.contains(BUSY_COMMAND) && app.session.queued() == 0
+        }
+        app.notice = "Other notice\x1b[99J"
+        let replaced = frame(mut app, 42, 12)
+        assert replaced.contains("Other notice␛[99J") && !replaced.contains(BUSY_COMMAND)
+    }
+}
+
+test "available actions follow the visible selection and current keybindings" {
+    let app = sample_app()
+    let _ = app.session.submit("active", false)
+    app.transcript.push("", "active")
+    app.editor.apply(.Text("/re"))
+    app.suggestions.labels = ["/reload", "/skill:review"]
+    let local = frame(mut app, 42, 12)
+    assert local.contains("Enter fills") && local.contains("Esc cancel") && !local.contains("stop")
+    app.suggestions.index = 1
+    let _ = app.session.submit("already pending", true)
+    let skill = frame(mut app, 38, 10)
+    assert skill.contains("Enter steer") && skill.contains("Alt+Enter queue") && !skill.contains("stop")
+    assert skill.contains("1 queued") && skill.contains("Esc close")
+    let _ = app.session.take_queued()
+    app.keys = parse_keys(r#"{"complete":"Alt+X","submit":"Ctrl+N","toggle_tools":"Alt+M"}"#, true)?
+    let mapped = frame(mut app, 110, 24)
+    assert mapped.contains("Ctrl+N steer") && mapped.contains("Ctrl+Q queue") && mapped.contains("Alt+X complete")
+    for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+    app.file_menu = true
+    app.suggestions.labels = ["/reload", "folder/中 文.md"]
+    let files = frame(mut app, 110, 24)
+    assert files.contains("→ folder/中 文.md") && !files.contains("Restart bd")
+    assert files.contains("Ctrl+N inserts") && files.contains("Alt+X insert") && files.contains("Esc cancel")
+    assert !files.contains("queue") && !files.contains("stop")
+    app.suggestions.labels.clear()
+    let pending = frame(mut app, 42, 12)
+    assert pending.contains("Esc cancel") && !pending.contains("Esc stop") && !pending.contains("steer")
+    dismiss_completion(mut app)
+    app.editor = tui.Editor.new()
+    app.editor.text = "/skill:review work"
+    let full = frame(mut app, 110, 24)
+    assert full.contains("Ctrl+N steer") && full.contains("Ctrl+Q queue") && full.contains("Alt+M details")
+    assert full.contains("Esc stop") && !full.contains("Run when idle")
+}
+
+test "pending preview shows original commands, hidden counts and retrieval without terminal controls" {
+    let app = sample_app()
+    app.keys = parse_keys("{}", true)?
+    app.transcript.push("", "active")
+    let _ = app.session.submit("active", false)
+    let _ = app.session.submit_named("expanded body", false, .Some("/skill:inspect path"))
+    let _ = app.session.submit("next\x1b[99J\nline", true)
+    for i in 0..10 { let _ = app.session.submit("later $i", i % 2 == 0) }
+    let view = frame(mut app, 110, 24)
+    assert view.contains("Steering  /skill:inspect path") && !view.contains("expanded body")
+    assert view.contains("Follow-up  next␛[99J↵line") && !view.contains("\x1b[99J")
+    assert view.contains("+5 Steering") && view.contains("+4 Follow-up") && !view.contains("later 1")
+    assert view.contains("12 queued") && view.contains("Alt+Q retrieve")
+    let short = frame(mut app, 42, 6)
+    assert short.contains("6 Steering") && short.contains("6 Follow-up") && !short.contains("later")
+    assert short.contains("Ctrl+Q queue") && short.contains("Esc stop")
+    for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+    app.drafts = app.session.take_queued()
+    let retrieved = frame(mut app, 42, 12)
+    assert !retrieved.contains("queued") && !retrieved.contains("/skill:inspect")
+    assert retrieved.contains("12 drafts") && retrieved.contains("Alt+Q retrieve")
+    edit_draft(mut app, 1)
+    let edit = frame(mut app, 42, 12)
+    assert edit.contains("Editing Follow-up") && edit.contains("Enter queue") && edit.contains("Esc back")
+    assert !edit.contains("Esc stop") && !edit.contains("Enter steer") && !edit.contains("retrieve")
+}
+
+test "shell drafts and pending output never imply immediate execution or expose the attachment" {
+    let app = sample_app()
+    app.attachment = "private output"
+    for text in ["!cmd", "!!cmd"] {
+        app.editor = tui.Editor.new()
+        app.editor.text = text.clone()
+        let idle = frame(mut app, 59, 34)
+        assert idle.contains("Enter confirm shell") && idle.contains("Sharing shell output · Esc detach")
+        assert !idle.contains("private output") && !idle.contains("Enter send")
+    }
+    app.working = "Running Bash"
+    let running = frame(mut app, 42, 12)
+    assert running.contains("Esc stop") && !running.contains("Ctrl+C cancel")
 }
 
 test "busy progress stays visible across model and tool steps until idle" {
@@ -176,13 +281,15 @@ test "busy progress stays visible across model and tool steps until idle" {
     }
 }
 
-test "Working clears on failure and Ctrl+C" {
+test "Working survives Ctrl+C and clears on failure or Escape" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "first", false)
         app.working = "Thinking"
         let keyboard = tui.Keyboard.new()
         for key in keyboard.feed("\x1b[27;5;99~") { on_key(mut app, key) }
+        assert app.session.busy() && frame(mut app, 80, 24).contains("Thinking")
+        on_key(mut app, .Escape)
         assert !app.session.busy() && app.working.is_empty() && app.lifecycle is .Running
         assert !frame(mut app, 80, 24).contains("Working…")
         submit(mut app, "second", false)
@@ -331,7 +438,7 @@ test "expanded preview is literal across pages and cancellation replaces it with
             on_key(mut app, .PageDown)
         }
         assert pages == "  … ${preview.replace("\r\n", "")}"
-        on_key(mut app, .Interrupt)
+        on_key(mut app, .Escape)
         assert app.transcript.contains("! Interrupted Bash") && app.transcript.contains("task")
         assert !app.transcript.contains("… Bash")
         assert app.transcript.contains("Stopped") && !app.transcript.contains("✓")
@@ -384,11 +491,29 @@ test "Shift Enter adds a visible line in the same unsent chat message" {
         assert draft.ends_with("\x1b[5G\x1b[?25h")
         on_key(mut app, .Text("第二行"))
         assert app.editor.text == "第一行\n第二行" && !app.session.busy()
-        on_key(mut app, .Home)
+        on_key(mut app, .Up)
         assert frame(mut app, 80, 24).contains("\x1b[1A")
         on_key(mut app, .Enter)
         assert app.editor.text.is_empty() && app.session.busy()
     }
+}
+
+test "wrapped drafts share the frame width with navigation and keep progress separate" {
+    let app = sample_app()
+    let _ = app.session.submit("task", false)
+    app.transcript.push("", "task")
+    let draft = std.text.repeat("界", 47)
+    app.editor.apply(.Text(draft.clone()))
+    let wide = frame(mut app, 59, 34)
+    assert app.framed && app.progress_row > 0 && wide.split("Working…").len() == 2
+    assert wide.ends_with("\x1b[47G\x1b[?25h")
+    app.compact_ui = true
+    let compact = frame(mut app, 59, 34)
+    assert !app.framed && app.progress_row == 0 && compact.contains("Busy")
+    assert compact.ends_with("\x1b[41G\x1b[?25h")
+    let short = frame(mut app, 42, 2)
+    assert short.contains("↑2") && short.contains("Busy") && short.contains("Esc stop")
+    assert app.editor.text == draft && app.editor.position() == draft.len()
 }
 
 test "multiline arrows edit the draft before history and restore its caret" {
@@ -490,7 +615,7 @@ priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Cl
             let metadata = if light { "\x1b[38;2;75;79;99m" } else { DIM }
             assert folded.contains("8 Bash calls") && folded.contains("✓${metadata} Bash   ls && pwd")
             assert folded.contains("! Bash · Read missing") && folded.contains("… Bash · Searching for test")
-            assert folded.contains("Alt+Enter queue") && folded.contains("Ctrl+C stop")
+            assert folded.contains("Alt+Enter queue") && folded.contains("Esc stop")
             assert folded.contains("Ctrl+O details") == (widths[i] >= 60)
             on_key(mut app, .ToggleTools)
             let details = frame(mut app, widths[i], heights[i])
@@ -499,7 +624,7 @@ priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Cl
             on_key(mut app, .ToggleTools)
             assert frame(mut app, widths[i], heights[i]) == folded
         }
-        on_key(mut app, .Interrupt)
+        on_key(mut app, .Escape)
         assert frame(mut app, 80, 24).contains("! Interrupted Bash")
 }
 
@@ -514,7 +639,7 @@ test "steering keeps the clock while a queued follow-up starts a new turn" {
         schedule(mut app)
         let _ = app.job.take()
         assert tick(mut app) && header(app, 60).contains("Busy · 12s")
-        assert footer(app, 39).contains("1 queued") && footer(app, 39).contains("Ctrl+C stop")
+        assert footer(app, 39).contains("1 queued") && footer(app, 39).contains("Esc stop")
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
         schedule(mut app)
         assert app.session.busy() && app.turn_start.is_none() && app.elapsed == 0
@@ -548,17 +673,18 @@ test "comfortable chrome, compact fallback, history updates and opt-in native fi
     }
 }
 
-test "new tasks, steering and queued messages all sit on the right" {
+test "new tasks sit on the right while pending inputs are separate from the transcript" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "你好", false)
         submit(mut app, "now", false)
         submit(mut app, "next", true)
         let rows = app.transcript.render_scrollable(20, 6).split("\r\n")
-        assert rows.len() == 3
+        assert rows.len() == 1
         assert rows[0].starts_with("${std.text.repeat(" ", 14)}\x1b[") && rows[0].contains("你好")
-        assert rows[1].starts_with("        \x1b[") && rows[1].contains("▌ steer  ")
-        assert rows[2].starts_with("      \x1b[") && rows[2].contains("▌ queued  ")
+        let view = frame(mut app, 42, 12)
+        assert view.contains("Steering  now") && view.contains("Follow-up  next")
+        assert view.contains("2 queued") && view.contains("${key_label(app, .TakeQueue)} retrieve")
     }
 }
 
@@ -588,7 +714,7 @@ test "turn clock survives job transitions, respects motion preference and leaves
         std.sys.Clock.Test.advance(std.time.Duration { ns: 11_000_000_000 })
         assert tick(mut app) && header(app, 80).contains("↑ History · PgDn  Running Read · 12s")
         assert app.editor.text == "draft" && app.transcript.scrolled()
-        on_key(mut app, .Interrupt)
+        on_key(mut app, .Escape)
         assert !tick(mut app) && header(app, 80).contains("Ready") && !header(app, 80).contains("12s")
         submit(mut app, "next", false)
         assert header(app, 80).contains("Busy · 0s")

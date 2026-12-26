@@ -60,3 +60,55 @@ test "editor neutralizes pasted controls and masks credentials without exposing 
     let short = Editor { text: "z" }
     assert short.render("Login", true, 60) == hidden
 }
+
+test "multiline rendering shares soft wraps, caret and hidden line counts at one or more rows" {
+    let e = Editor { text: "abcd界👩‍💻\nlast" }
+    let single = e.multiline_field(7, 1, "")
+    assert single.contains("↑2") && single.contains("last") && !single.contains("abcd")
+    assert !single.contains("\r\n") && single.ends_with("\x1b[7G\x1b[?25h")
+    assert e.move_visual(.Up, 7, false)
+    let both = e.multiline_field(7, 1, "")
+    assert both.contains("+2") && both.contains("界👩‍💻")
+    assert e.move_visual(.Up, 7, false)
+    let framed = e.multiline_field(9, 2, "", true)
+    assert framed.contains("│ ↓1界👩‍💻") && framed.contains("abcd") && !framed.contains("last")
+    assert framed.contains("\x1b[1A") && framed.ends_with("\x1b[8G\x1b[?25h")
+    for n in 0..8 {
+        let narrow = e.multiline_field(n, 1, "")
+        assert !narrow.contains("\r\n") && narrow.ends_with("\x1b[?25h")
+    }
+    assert e.take() == "abcd界👩‍💻\nlast"
+}
+
+test "multi-digit hidden row counts do not clip the start or end of a full row" {
+    let e = Editor { text: "${std.text.repeat("a\n", 11)}abcd\nlast" }
+    let rows = e.multiline_field(8, 2, "")
+    assert rows.contains("↑11abcd") && rows.contains("last")
+    assert e.move_visual(.Up, 8, false) && e.position() == e.text.len() - 5
+}
+
+test "wrap measures tabs, combining characters and inert controls as displayed" {
+    let e = Editor { text: "e\u{301}\t\x1b[2J" }
+    assert e.visual_lines(8, false) == 2
+    let frame = e.multiline_field(8, 2, "")
+    assert frame.contains("e\u{301}    ") && frame.contains("␛[2J") && !frame.contains("\x1b[2J")
+    assert frame.ends_with("\x1b[7G\x1b[?25h")
+    assert e.move_visual(.Up, 8, false)
+    assert e.position() == "e\u{301}".len()
+}
+
+test "a collapsed paste is compact in both fields and expands only to its actual bytes on take" {
+    let e = Editor.new()
+    let paste = std.text.repeat("private\n", 10)
+    e.apply(.Paste(paste.clone()))
+    assert e.visual_lines(24, true) == 1
+    let field = e.field(false, 24, "", "", .Framed)
+    assert field.contains("[paste 11 lines]") && !field.contains("private")
+    let narrow = e.multiline_field(10, 1, "")
+    assert narrow.contains("[paste]") && !narrow.contains("private")
+    e.apply(.Text("!"))
+    assert e.visual_lines(10, false) == 2
+    assert e.move_visual(.Up, 10, false) && e.position() == 0
+    e.apply(.End)
+    assert e.take() == "$paste!"
+}

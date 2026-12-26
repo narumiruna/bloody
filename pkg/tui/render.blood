@@ -88,13 +88,13 @@ priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64) {
         let width = std.text.str_width(mask)
         return (move mask, width)
     }
-    let at = cursor(e)
-    let right = visible(e.text[at..e.text.len()], true)
+    let at = e.position()
+    let right = shown(e, at, e.text.len(), cells)
     // Reserve at least the next glyph when the caret is over a wide character.
     let first = std.text.cluster_bounded(right, 0, right.len()).width
     let desired = std.num.min(cells, std.num.max(cells / 3, first))
     let reserve = std.num.min(desired, std.text.str_width(right))
-    let line = suffix(visible(e.text[0..at], true), cells - reserve)
+    let line = suffix(shown(e, 0, at, cells), cells - reserve)
     let width = std.text.str_width(line)
     line.push(prefix(right, cells - width))
     (move line, width)
@@ -106,8 +106,12 @@ pub enum FieldStyle { Plain, Framed }
 /// Draw the active field last so the cursor stays on the input row.
 pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, style: FieldStyle = .Plain) -> str {
     let framed = style is .Framed
+    e.field_row(hidden, cols, placeholder, hint, framed, if framed { "│ ❯ " } else { "→ " })
+}
+
+priv fn Editor.field_row(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, framed: bool, margin: str) -> str {
     let cells = room(cols)
-    let prompt = prefix(if framed { "│ ❯ " } else { "→ " }, cells)
+    let prompt = prefix(margin, cells)
     let indent = std.text.str_width(prompt)
     let (line, caret) = editor_line(e, hidden, cells - indent)
     let shown = if e.text.is_empty() { label(placeholder, cells - indent) } else { move line }
@@ -125,29 +129,46 @@ pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: 
     out
 }
 
-/// Show a window of logical lines, drawing the caret line last.
+// Use the existing prompt margin for counts so they do not change wrapping.
+priv fn row_margin(i: u64, start: u64, end: u64, total: u64, framed: bool, active: bool, indent: u64) -> str {
+    let above = i == start && start > 0
+    let below = i + 1 == end && end < total
+    let mark = if above && below { "+${total - 1}" } else if above { "↑$start" }
+        else if below { "↓${total - end}" } else if !active { "" }
+        else if framed { "❯ " } else { "→ " }
+    let edge = if framed { "│" } else { "" }
+    let width = std.text.str_width(mark) + std.text.str_width(edge)
+    "$edge${std.text.repeat(" ", indent - std.num.min(indent, width))}$mark"
+}
+
+/// Show a window of visual rows, drawing the caret row last.
 pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str, framed: bool = false) -> str {
-    let lines = e.text.split("\n")
-    let (active, offset) = line_at_cursor(e, lines)
-    let at = cursor(e) - offset
-    let end = std.num.min(lines.len(), std.num.max(rows, active + 1))
-    let start = end - std.num.min(end, rows)
+    let layout = layout(e, cols, framed)
+    let active = layout.active
+    let indent = room(cols) - layout.cells
+    let height = std.num.max(1, rows)
+    let total = layout.rows.len()
+    let end = std.num.min(total, std.num.max(height, active + 1))
+    let start = end - std.num.min(end, height)
     let out = ""
     for i in start..end {
         if i > start { out.push("\r\n") }
-        if i != active {
-            if framed {
-                let text = label("│   ${lines[i]}", room(cols))
-                out.push("$PRIMARY$text\x1b[${cols + 1}G${LAVENDER}│$RESET")
-            } else {
-                let text = label("  ${lines[i]}", room(cols))
-                out.push("\x1b[48;2;56;52;72m\x1b[K$PRIMARY$text$RESET")
-            }
-        }
+        if i == active { continue }
+        let row = layout.rows[i]
+        let margin = row_margin(i, start, end, total, framed, false, indent)
+        let text = prefix("$margin${shown(e, row.start, row.end, layout.cells)}", room(cols))
+        if framed { out.push("$PRIMARY$text\x1b[${cols + 1}G${LAVENDER}│$RESET") }
+        else { out.push("\x1b[48;2;56;52;72m\x1b[K$PRIMARY$text$RESET") }
     }
     if end > active + 1 { out.push("\r\x1b[${end - active - 1}A") }
-    let line = Editor { text: lines[active].clone(), trailing: lines[active].len() - at }
-    out.push(line.field(false, cols, "", hint, if framed { .Framed } else { .Plain }))
+    let row = layout.rows[active]
+    let at = e.position()
+    let line = Editor { text: shown(e, row.start, at, layout.cells) }
+    let right = shown(e, at, row.end, layout.cells)
+    line.text.push(right)
+    line.trailing = right.len()
+    let margin = row_margin(active, start, end, total, framed, true, indent)
+    out.push(line.field_row(false, cols, "", hint, framed, margin))
     out
 }
 

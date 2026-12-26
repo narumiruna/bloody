@@ -121,6 +121,7 @@ test "exit preserves completed calls and rejects replies published after cancell
         schedule(mut app)
         let _ = app.job.take()
         app.siblings.push_back(activity(second, .Yolo))
+        preview_tools(mut app)
         app.working = "Running 2 tools"
         submit(mut app, "later", true)
         on_key(mut app, .ToggleTools)

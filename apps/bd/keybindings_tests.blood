@@ -1,0 +1,150 @@
+namespace bd
+
+test "Linux and WSL prefer different labels for the same physical chat shortcuts" {
+    let app = sample_app()
+    let keyboard = tui.Keyboard.new()
+    for wsl in [false, true] {
+        app.keys = parse_keys("{}", wsl)?
+        assert key_label(app, .AltEnter) == (if wsl { "Ctrl+Q" } else { "Alt+Enter" })
+        assert key_label(app, .TakeQueue) == (if wsl { "Alt+Q" } else { "Alt+Up" })
+        assert key_label(app, .Undo) == (if wsl { "Alt+Z" } else { "Ctrl+-" })
+        assert key_label(app, .Escape) == "Esc" && key_label(app, .CtrlD) == "Ctrl+D"
+        for entry in app.keys.entries {
+            assert bound_key(app, entry.physical) == entry.action
+            assert physical_key(key_label(app, entry.action))? == entry.physical
+        }
+        for key in keyboard.feed("\x11\x1b\r") { assert bound_key(app, key) is .AltEnter }
+        for key in keyboard.feed("\x1bq\x1b[1;3A") { assert bound_key(app, key) is .TakeQueue }
+    }
+}
+
+test "Ctrl+Q never submits a hidden API key or callback in any encoding" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        let keyboard = tui.Keyboard.new()
+        for screen in [Screen.ApiKey, .Callback] {
+            app.screen = screen
+            app.editor.apply_hidden(.Text("sk-partial"))
+            for key in keyboard.feed("\x11\x1b[113;5u\x1b[27;5;113~") {
+                let mapped = bound_key(app, key)
+                assert mapped is .CtrlQ
+                on_key(mut app, mapped)
+                assert app.screen == screen && app.editor.text == "sk-partial"
+            }
+            let _ = app.editor.take()
+        }
+    }
+}
+
+test "chat overrides replace entire alias groups and allow an atomic swap" {
+    let app = sample_app()
+    app.keys = parse_keys(r#"{"follow_up":"Ctrl+R","take_queue":"Alt+T","undo":"Alt+Z","complete":"Shift+Enter","newline":"Tab"}"#, true)?
+    assert key_label(app, .AltEnter) == "Ctrl+R" && key_label(app, .TakeQueue) == "Alt+T"
+    assert key_label(app, .Tab) == "Shift+Enter" && key_label(app, .ShiftEnter) == "Tab"
+    let k = tui.Keyboard.new()
+    let follow = k.feed("\x12\x1b[114;5u\x1b[27;5;114~")
+    let take = k.feed("\x1bt\x1b[116;3u\x1b[27;3;116~")
+    assert follow.len() == 3 && take.len() == 3
+    for key in follow { assert bound_key(app, key) is .AltEnter }
+    for key in take { assert bound_key(app, key) is .TakeQueue }
+    for key in k.feed("\x11\x1b\r\x1bq\x1b[1;3A") { assert bound_key(app, key) is .Shortcut(_) }
+    assert bound_key(app, .Tab) is .ShiftEnter && bound_key(app, .ShiftEnter) is .Tab
+    assert bound_key(app, .Paste("\x12\x1bt")) == .Paste("\x12\x1bt")
+    assert bound_key(app, .Text("Alt+T")) == .Text("Alt+T")
+    assert bound_key(app, .Eof) is .Eof
+}
+
+test "word motion repeats cannot submit a completed file when remapped" {
+    provide { std.sys.Host, std.os.Libc } {
+        for input in ["\x1b[1;5D\x1b[1;5:2D", "\x1b[57350;5u\x1b[57350;5:2u"] {
+            let app = sample_app()
+            let keyboard = tui.Keyboard.new()
+            let keys = keyboard.feed(input)
+            assert keys.len() == 2
+            assert bound_key(app, keys[1]) is .WordLeft
+            app.keys = parse_keys(r#"{"submit":"Ctrl+Left","word_left":"Enter"}"#, false)?
+            on_key(mut app, .Text("@doc"))
+            app.suggestions.labels = ["docs.md"]
+            assert app.file_menu && suggesting(app)
+            for key in keys {
+                let mapped = bound_key(app, key)
+                if !(mapped is .Shortcut(_)) { on_key(mut app, mapped) }
+            }
+            assert app.editor.text == "docs.md" && !suggesting(app)
+            assert app.sent.is_empty() && !app.session.busy()
+            app.keys = parse_keys(r#"{"follow_up":"Ctrl+Right","word_right":"Alt+Enter"}"#, false)?
+            for key in keyboard.feed("\x1b[1;5:2C\x1b[57351;5:2u") {
+                assert bound_key(app, key) is .Shortcut(_)
+            }
+        }
+    }
+}
+
+test "chat mappings cannot change hidden fields, confirmations, or selection screens" {
+    let app = sample_app()
+    app.keys = parse_keys(r#"{"submit":"Ctrl+R","external":"Enter","clear":"Alt+T","toggle_tools":"Ctrl+C"}"#, false)?
+    assert bound_key(app, .Enter) is .External && bound_key(app, .Interrupt) is .ToggleTools
+    assert key_label(app, .Enter) == "Ctrl+R" && key_label(app, .ToggleTools) == "Ctrl+C"
+    for screen in [Screen.ApiKey, .Callback, .Login, .Settings, .TrustSkills, .Drafts, .ConfirmShell] {
+        app.screen = screen
+        assert key_label(app, .Enter) == "Enter" && key_label(app, .Interrupt) == "Ctrl+C"
+        for key in [tui.Key.Enter, .Shortcut("Ctrl+R"), .External, .Interrupt, .Escape, .CtrlD, .Eof] {
+            assert bound_key(app, key) == key
+        }
+    }
+}
+
+test "sign-in retains physical Ctrl+C cancellation while foreground chat uses its custom bindings" {
+    let app = sample_app()
+    app.keys = parse_keys(r#"{"clear":"Ctrl+R","toggle_tools":"Ctrl+C"}"#, false)?
+    app.working = "Signing in"
+    assert app.screen is .Chat && !app.session.busy()
+    assert stops_work(app, bound_key(app, .Interrupt))
+    assert !stops_work(app, bound_key(app, .Shortcut("Ctrl+R")))
+    assert key_label(app, .Interrupt) == "Ctrl+C"
+    let _ = app.session.submit("active", false)
+    app.working = "Streaming"
+    assert bound_key(app, .Interrupt) is .ToggleTools
+    assert bound_key(app, .Shortcut("Ctrl+R")) is .Interrupt
+    assert key_label(app, .Interrupt) == "Ctrl+R"
+}
+
+test "keybinding validation rejects conflicts, macros, reserved keys and malformed objects" {
+    for json in [
+        "", "[]", "{}{}", "null", "{", r#"{"submit":false}"#, r#"{"submit":["Ctrl+R"]}"#
+        r#"{"missing":"Alt+X"}"#, r#"{"stop":"Alt+X"}"#, r#"{"exit":""}"#, r#"{"undo":"/login"}"#
+        r#"{"complete":"Escape"}"#, r#"{"complete":"Esc"}"#, r#"{"complete":"Ctrl+D"}"#, r#"{"submit":"Eof"}"#
+        r#"{"submit":"Ctrl+M"}"#, r#"{"undo":"Ctrl+A"}"#, r#"{"undo":"Ctrl+Left"}"#, r#"{"submit":"Alt+1"}"#
+        r#"{"undo":"Alt+X","undo":"Alt+Y"}"#, r#"{"submit":"Ctrl+R","complete":"Ctrl+R"}"#
+        r#"{"external":"Ctrl+Q"}"#, r#"{"submit":"Alt+Q"}"#, r#"{"undo":"Alt+B"}"#, r#"{"submit":"Ctrl+J"}"#
+    ] {
+        assert (try parse_keys(json, false)) is .Err(.InvalidSettings)
+    }
+}
+
+test "keybindings require a private file and failed validation preserves the active map" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/keybindings.json"
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {}, keys: load_keys(dir)? }
+        assert std.sys.Fs.list(dir)?.is_empty() && key_label(app, .Tab) == "Tab"
+        write_private(path, r#"{"complete":"Alt+T"}"#)?
+        app.keys = reload_keys(app)?
+        assert key_label(app, .Tab) == "Alt+T"
+        write_private(path, r#"{"complete":"Alt+X","submit":"Alt+X"}"#)?
+        assert (try reload_keys(app)) is .Err(.InvalidSettings)
+        assert key_label(app, .Tab) == "Alt+T"
+        change_mode(path, 0o644)?
+        assert (try load_keys(dir)) is .Err(.UnsafePermissions)
+        change_mode(path, 0o600)?
+        let target = home.join("elsewhere")?
+        std.sys.Fs.rename(path, target)?
+        std.sys.Fs.symlink(target, path)?
+        assert (try reload_keys(app)) is .Err(.UnsafePermissions)
+        std.sys.Fs.remove(path)?
+        app.keys = reload_keys(app)?
+        assert key_label(app, .Tab) == "Tab"
+    }
+}

@@ -28,7 +28,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 `bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Trust (this run only)**. After signing in:
 
 1. Ask “How do I run the Blood workspace tests?” The model sees the names, descriptions and absolute paths of the available skills. It can use `read` to load a matching skill and its references. The first request does not include their bodies.
-2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. When `bd` is idle, Enter sends the instructions without the frontmatter, followed by your request, as one user message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
+2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. Enter sends the instructions without the frontmatter, followed by your request, as one user message. During a task, Enter steers and Alt+Enter queues a follow-up. `bd` verifies and expands the skill when it accepts the command, not when it later sends the message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
 
 **Sources and trust.** Inside a Git repository, bd looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks only the starting directory. It asks before indexing project sources without a saved decision. Review unfamiliar instructions and supporting files first. If the paths span several screens, select **Next sources** to review each page.
 
@@ -75,12 +75,13 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` to browse commands and skills, even while `bd` works. The list shows up to eight matches at a time, fewer in short windows. For longer lists, `9/34` means you selected the ninth of 34 matches. Type more to filter, use ↑/↓ to move or PgUp/PgDn to change pages, and press Tab to complete. Esc hides suggestions without clearing your input.
-- With suggestions open, the footer shows `Enter runs` when idle and `Enter fills` while `bd` works. `Enter fills` completes the highlighted command without running it. Slash commands stay in the editor rather than steering or queuing a task. Press Enter when `bd` is idle to run the command. For example, `/mod` followed by Enter while idle opens the model picker.
-- Use `/reload` while idle to rebuild bd in the same terminal, even if settings haven't changed. It reloads settings and skills, cancels unfinished background summaries and starts fresh workers. After any skill review, `✓ Reloaded · Conversation kept` confirms the restart. The next line shows the active Bash approval and debug settings. Your conversation, completed summaries, session ID and input history stay in memory. It doesn't replay startup commands or load a new executable. Invalid settings or a different provider cancel the reload. Restart `bd` to switch providers. If the saved login changed, use `/login` to start a fresh conversation.
+- Commands come first. To find a skill, type its name after `/` or `/skill:`. Exact names come before prefixes, then letters in order. Tab adds a space after a skill name if needed and keeps existing arguments. It never sends the prompt.
+- With suggestions open, `Enter runs` selects and runs a command when idle. During a task, `Enter fills` only fills in a **local command** such as `/reload`. A fixed `Run when idle` hint replaces repeated warnings. You must press Enter again when idle. A **skill** works like a message, even while busy.
+- Use `/reload` while idle to rebuild bd in the same terminal, even if settings haven't changed. It reloads settings, chat keybindings and skills, cancels unfinished background summaries and starts fresh workers. After any skill review, `✓ Reloaded · Conversation kept` confirms the restart. The next line shows the active Bash approval and debug settings. Your conversation, completed summaries, session ID and input history stay in memory. It doesn't replay startup commands or load a new executable. Invalid settings, invalid keybindings or a different provider cancel the reload. Restart `bd` to switch providers. If the saved login changed, use `/login` to start a fresh conversation.
 - Use `/resume` while idle to pick a previous conversation (most recently modified first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Outstanding calls are marked interrupted; they may have had side effects. Unsent steers and follow-ups appear in submission order for review only, never as active work. Truncated JSON records and journals over 64 MiB cannot be resumed.
 - Use `/compact` at an idle prompt to summarize the conversation in the background, even when Auto compact is off. This makes an extra model request that may incur charges. A shorter summary replaces earlier context for future requests without deleting the transcript or input history.
 - Use `/new` at an idle prompt to start a fresh session. It clears the conversation and input history but keeps your sign-in, model and settings. It does not undo file changes.
-- At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Restoring a draft refreshes slash suggestions even after Esc. Recalled skill commands stay exact until you edit them. Press Enter to send the edited message.
+- At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Move past the top or bottom visual line to navigate history. Restoring a draft refreshes slash suggestions even after Esc. Recalled skill commands stay exact until you edit them. Press Enter to send the edited message.
 - Use the mouse wheel or Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Scroll to the end to follow new output again. Scrolling and resizing do not pause Bash commands.
 
 ## First session
@@ -94,17 +95,63 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 | Key | Behavior |
 | --- | --- |
-| Enter | Run a slash command when idle or complete the selection when busy. For ordinary text, send a new task or steer the current task: let the current request or tool group finish, skip undispatched calls, and send the correction before the next group. |
-| Shift+Enter | Insert a line break without sending (requires a terminal that distinguishes Shift+Enter from Enter). |
-| Alt+Enter | While busy, queue a follow-up. Slash commands stay in the editor. Follow-ups start in order after the previous task finishes. |
-| ← / → or Ctrl+B / Ctrl+F | Move one character, keeping combined characters and emoji together. |
-| ↑ / ↓ | Move between draft lines. At the first or last line, browse sent messages or restore the draft. When suggestions are visible, change the selection instead. |
-| Home / End or Ctrl+A / Ctrl+E | Go to the start or end of the draft, or the first or last picker item. While browsing conversation history, End returns to live output first. |
-| Ctrl+U | Clear the input. |
-| PgUp / PgDn or mouse wheel | Navigate the open picker or command suggestions; otherwise scroll the conversation. |
-| Ctrl+C | Stop work and discard queued inputs, cancel a selection, or clear the input. At an empty idle prompt, exit. |
-| Ctrl+O | Toggle all tool details, even while busy. Expand to see every command in the active group and previous text results. Press again to restore the summaries. |
-| Ctrl+D | Exit and keep queued inputs for review in `/resume`. |
+| Enter | Send text or a skill. While busy, steer the current task: let the current request or tool group finish, skip undispatched calls and send the correction before the next group. |
+| Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |
+| Alt+Enter or Ctrl+Q | Queue a follow-up while busy. Follow-ups start in order after the preceding task finishes. |
+| Alt+↑ or Alt+Q | Retrieve all pending messages as separate drafts without stopping the current task. |
+| ← / → or Ctrl+B / Ctrl+F | Move by one displayed character, including combined characters and emoji. |
+| ↑ / ↓ | Move one visual line, browse sent messages at the edges, or select a suggestion. |
+| Ctrl+← / Ctrl+→ or Alt+B / Alt+F | Move by word. Punctuation, wide characters and folded pastes count as separate units. |
+| Home / End or Ctrl+A / Ctrl+E | Move to the start or end of the logical line, or the first or last picker item. When scrolled back, End returns to live output first. |
+| Ctrl+W, Ctrl+U, Ctrl+K | Delete the previous word, back to the line start, or forward to the line end. **Ctrl+U no longer clears the entire draft.** |
+| Ctrl+- or Alt+Z | Undo an edit, including completion, paste and clear. The current draft keeps up to 100 edits and 2 MiB of deleted text and paste metadata. A larger deletion resets undo. |
+| Ctrl+G | Edit the full draft in an external editor while idle. |
+| PgUp / PgDn or mouse wheel | Navigate the open picker or suggestions; otherwise scroll the conversation. |
+| Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. |
+| Esc | Close suggestions or a picker first. In chat, stop the current task and retrieve pending inputs. Completed actions are not undone. |
+| Ctrl+O | Toggle all tool details, including commands in the active group and previous text results. |
+| Ctrl+D | Delete the character under the cursor. Exit only at an empty, idle chat prompt with no pending drafts or shell output. Terminal disconnection still interrupts work. |
+
+**Moving from earlier versions:** use Esc instead of Ctrl+C to stop work and Ctrl+D to exit. Enter must send CR or a distinct Enter sequence. A CRLF pair submits once. A terminal that sends only LF for Enter cannot distinguish it from Ctrl+J; configure it to send CR or bind `submit` to a spare key. Shift+Enter also requires a distinct terminal sequence. On WSL the hints prefer Ctrl+Q, Alt+Q and Alt+Z. Ctrl+Q only acts as Alt+Enter in chat. If a shortcut does not reach bd, check the host terminal's keybindings.
+
+### Pending messages and drafts
+
+The **Steering** and **Follow-up** preview shows pending messages, not model input or skill bodies. On small screens, look for the counts. After dispatch, the message appears once in the conversation. All pending corrections go before follow-ups.
+
+Press Alt+↑ to withdraw the pending messages. Enter edits the selected draft, Delete discards it and Esc returns to chat. While editing, Esc saves your changes back to the list. You can complete local commands but cannot run them or Bash from a retrieved draft. Return to chat first. Enter resubmits and restores the original editor and cursor. While busy, a retrieved follow-up remains a follow-up. A skill is checked again on resubmission. Reopen the list with Alt+↑. Stopping a task also retrieves pending messages.
+
+Retrieved drafts stay in memory across `/reload`, not across `/new`, a session or login change, or exit. The journal retains the original submissions and records the withdrawal. It does not save subsequent edits until you send them. **Use this version or later to resume a conversation that dispatched a queued skill.** Older versions cannot match its original command to the expanded message.
+
+### Files, paste and external editing
+
+- Type `@` at the start of a word. Tab or Enter selects a directory to continue searching, or inserts a relative file path, quoted if it contains spaces. This does not send the message or read the file contents. Esc cancels. The search stays on the project mount and skips links, protected bd data, `.git`, `.bd` and names with control characters, double quotes or backslashes. A search checks up to 4,096 entries, 16 directory levels and 1,024 path bytes, with a two-second budget between filesystem operations. Narrow the search with a directory prefix if a path is missing.
+- Bracketed paste inserts text, not keystrokes. After line-ending normalization, pastes of more than 10 lines or 1,000 Unicode characters appear as one marker. Delete it as one unit. Sending, retrieving or opening the draft uses the actual text.
+- Finish pasting before you press Ctrl+G. If a paste is still arriving, bd keeps it in the draft instead of opening the editor. Ctrl+G starts the first nonblank `VISUAL` or `EDITOR`, such as `nano -w`. bd splits arguments on spaces and tabs without a shell, quoting or expansion. The last argument is a private temporary file (mode `0600`). Use a trusted editor that saves in place. A zero exit status accepts UTF-8 text, including an empty file, up to 1 MiB or the original draft size if larger. Replacement files, invalid content and nonzero exits leave the draft unchanged. The editor can keep its own backups. Review the draft before sending it.
+
+### Chat keybindings
+
+Optional: save a JSON object in `~/.bd/keybindings.json` (mode `0600`, no symlinks). For example:
+
+```json
+{"follow_up":"Ctrl+R","take_queue":"Alt+T","undo":"Alt+Z"}
+```
+
+Use these case-sensitive action names: `submit`, `newline`, `follow_up`, `take_queue`, `complete`, `toggle_tools`, `external`, `undo`, `word_left`, `word_right`, `delete_word`, `kill_start`, `kill_end`, `clear`. Use their default keys from the table (write arrows as `Up`, `Left` or `Right`), `Tab` for completion, Alt+A through Alt+Z or Ctrl+L/N/P/R/T/X/Y. Equivalent encodings move together, for example Ctrl+Q and Alt+Enter. To swap conflicting keys, set both actions in the same file. Esc and Ctrl+D stay fixed. Chat bindings do not change menus or sign-in.
+
+Run `/reload` to apply the whole file. A conflict, invalid key or unknown action cancels the reload and keeps the previous settings. To recover from a startup error, fix the file or move it aside and restart bd.
+
+### Run Bash from chat
+
+**This is not a sandbox.** At an idle chat prompt, type `!printf hello` or `!!printf hello` and press Enter. Review the complete quoted command and the sharing mode. Cancel is selected by default. Select **Run** and press Enter to execute. If the command does not fit, enlarge the window or shorten it. To send text starting with `!`, type `\!` instead. For literal backslashes before that `!`, type one extra backslash: `\\!` sends `\!`. A prompt passed with `-p` does not start Bash or remove an escape.
+
+- `!` attaches the command, status and bounded output as user-provided data to your next message, **not** a separate request. Esc detaches it before you send. Once sent, the data is part of model history and the plaintext journal, and may be summarized. Recalling the prompt does not attach the output again, even after `/resume`.
+- `!!` displays the result only in this terminal. bd excludes it from input history, model requests, summaries, the journal and debug logs.
+
+If space permits, the header shows the current Git branch. bd checks it again when a Bash command finishes or stops.
+
+Both modes start in the original project directory, with your permissions, no standard input, a 600-second timeout and a 2,000-line / 50 KiB output limit. Esc stops the process group. The command can still modify files outside the project or leave external logs. These confirmations do not change the Auto or YOLO policy for **model** tool calls.
+
+### Activity and results
 
 `bd` shows assistant text as it arrives, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. Before a retry, `bd` clears the failed preview. If you stop a reply or the last attempt fails, any partial text stays on screen marked **Interrupted response**. Partial text is never saved or sent back to the model. Tools run only after the entire response passes validation.
 
@@ -124,7 +171,7 @@ Slash commands are local except for `/skill:name`, which sends a message, and `/
 
 ## Model request retries
 
-If a foreground model request fails, `bd` shows the cause and, when applicable, the next retry number and delay. It retries up to three times, after **2, 4 and 8 seconds**. Press **Ctrl+C** to stop, including during the wait.
+If a foreground model request fails, `bd` shows the cause and, when applicable, the next retry number and delay. It retries up to three times, after **2, 4 and 8 seconds**. Close suggestions or menus and press **Esc** to stop, including during the wait.
 
 - `bd` retries connection failures, timeouts, unexpected stream endings, invalid streamed replies and HTTP 408, 429, 500, 502, 503, 504, 520 or 524.
 - Each retry sends the same model input, including completed tool results. It can incur additional charges. It does not rerun tools, consume queued prompts, retry a failed sign-in or retry a failed token refresh.
@@ -134,7 +181,7 @@ If the request ultimately fails or you cancel it, `bd` shows which queued prompt
 
 ## What bd can access
 
-**Bash no longer asks you to confirm commands. It runs without a sandbox in both modes.** A command can read credentials, access the network, or change files outside the starting directory with your permissions. Project file changes also run automatically.
+**Bash calls from the model do not ask for your confirmation. They run without a sandbox in both modes.** The [chat shortcuts `!` and `!!`](#run-bash-from-chat) require confirmation. A command can read credentials, access the network, or change files outside the starting directory with your permissions. Project file changes also run automatically.
 
 At startup, `bd` shows the active mode. While idle, use **/settings → Approval** to select one:
 
@@ -154,7 +201,7 @@ Before sending a model request, bd checks the full context and the 8 MiB request
 
 **/settings → Auto compact** sets `compaction_threshold` in `~/.bd/settings.json` (integer percent, default `60`, `0` disables, maximum `100`). At the threshold, bd sends the current model a separate background request for a handoff. It may start earlier to reserve room for output. The header shows estimated context use and **Compacting**. This extra request can incur charges, and switching to the summary may invalidate cached input. Changing the threshold affects future decisions, not a running request.
 
-After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Ctrl+C can stop a turn waiting for capacity.
+After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Esc can stop a turn waiting for capacity.
 
 `~/.bd/settings.json` remembers the provider, model, `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
 
@@ -231,4 +278,4 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 ## Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.

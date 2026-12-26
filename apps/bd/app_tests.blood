@@ -119,7 +119,7 @@ test "Auto skip and invalid calls continue the same task without extra model tur
             schedule(mut app)
             assert app.job.take() is .Some(.Model { approval: .Auto, .. })
             submit(mut app, "/settings", false)
-            assert app.screen is .Chat && app.transcript.contains("Finish the task")
+            assert app.screen is .Chat && app.notice == BUSY_COMMAND && !app.transcript.contains("Finish the task")
             let skip = ai.Call {
                 name: "bash", call_id: "a"
                 arguments: r#"{"reason":"Not needed","risk":"unknown","approved":false,"command":"> marker"}"#
@@ -185,7 +185,7 @@ test "streaming is display-only across queue notices and replaces partial Markdo
         preview_reply(mut app, "好**\r")
         preview_reply(mut app, "\nnext\x1b[99J")
         let preview = frame(mut app, 100, 22)
-        assert preview.contains("Streaming") && app.transcript.contains("queued  later")
+        assert preview.contains("Streaming") && preview.contains("Follow-up  later") && !app.transcript.contains("later")
         assert preview.contains("**你好**") && preview.contains("next␛[99J") && !preview.contains("\x1b[99J")
         assert app.transcript.contains("**你好**\r\nnext␛[99J")
         assert app.session.history.len() == 2 && app.session.queued() == 1
@@ -207,7 +207,7 @@ test "interrupted previews remain marked on screen but cannot enter the next req
             schedule(mut app)
             let _ = app.job.take()
             preview_reply(mut app, "partial")
-            if cancel { on_key(mut app, .Interrupt) }
+            if cancel { on_key(mut app, .Escape) }
             else { receive(mut app, request_error(.TransportFailed)) }
             preview_reply(mut app, "late delta")
             assert app.streaming.is_empty() && !app.session.busy() && !app.transcript.contains("late delta")
@@ -279,6 +279,25 @@ test "chat arrows recall only submitted messages and restore the draft and curso
     }
 }
 
+test "clearing recalled input leaves the parked draft and cursor recoverable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.sent = ["last"]
+        on_key(mut app, .Text("草稿"))
+        on_key(mut app, .Left)
+        on_key(mut app, .Up)
+        assert app.editor.text == "last"
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .CtrlD)
+        assert app.editor.text.is_empty() && app.lifecycle is .Running
+        on_key(mut app, .Undo)
+        assert app.editor.text == "last"
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Down)
+        assert app.editor.text == "草稿" && app.editor.position() == "草".len()
+    }
+}
+
 test "read passes original image bytes through the worker to the next model request" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-image") { root =>
@@ -321,6 +340,8 @@ test "/reload applies saved settings only while idle and preserves the conversat
         defer pins.close()
         write_private(path, std.json.encode(next))?
         save_login(app.dir, next, fake_key())?
+        let keys = "${app.dir}/keybindings.json"
+        write_private(keys, r#"{"follow_up":"Ctrl+R"}"#)?
         submit(mut app, "first", false)
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Running && app.settings.approval is .Yolo
@@ -335,10 +356,17 @@ test "/reload applies saved settings only while idle and preserves the conversat
         assert app.lifecycle is .Reload { .. }
         rebuild(mut app, mut pins, home.path().clone(), true)
         assert app.settings == next && app.binding.is_some()
+        assert key_label(app, .AltEnter) == "Ctrl+R"
         assert app.session.history.len() == count && !app.session.busy()
         assert app.lifecycle is .Running && app.sent == ["first"]
         assert app.transcript.contains("✓ Reloaded · Conversation kept\r\n  Settings + skills · Auto · Debug on")
         assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
+        write_private(keys, r#"{"follow_up":"Ctrl+O"}"#)?
+        write_private(path, std.json.encode(key_settings()))?
+        submit(mut app, "/reload", false)
+        assert app.lifecycle is .Running && app.settings == next && app.transcript.contains("Invalid ~/.bd/keybindings.json")
+        assert key_label(app, .AltEnter) == "Ctrl+R"
+        write_private(keys, "{}")?
         write_private(path, "{}")?
         submit(mut app, "/reload", false)
         assert app.settings == next && app.transcript.contains("Invalid settings")

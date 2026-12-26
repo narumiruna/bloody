@@ -1,5 +1,7 @@
 namespace tui
 
+// Push Kitty keyboard disambiguation for modified Enter; LEAVE pops it.
+priv const ENTER: str = "\x1b[?1049h\x1b[>1u\x1b[?2004h\x1b[?1006h\x1b[?1000h"
 priv const LEAVE: str = "\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[<u\x1b[?1049l"
 
 pub linear struct Terminal {
@@ -19,9 +21,26 @@ pub fn Terminal.open() -> Terminal needs { std.sys.Stdio, std.sys.Tty, std.sys.P
     let mode = std.sys.Tty.raw_mode(fd)?
     errdefer { let _ = try std.sys.Tty.restore(fd, mode) }
     errdefer { let _ = try std.sys.Stdio.write_out(LEAVE) }
-    // Push Kitty keyboard disambiguation for modified Enter; LEAVE pops it.
-    std.sys.Stdio.write_out("\x1b[?1049h\x1b[>1u\x1b[?2004h\x1b[?1006h\x1b[?1000h")?
+    std.sys.Stdio.write_out(ENTER)?
     Terminal { fd, mode, poll }
+}
+
+/// Check before suspending: a partial input must finish in this decoder.
+pub fn Terminal.incomplete_input(t: Terminal) -> bool { t.keyboard.incomplete() }
+
+/// Restore line input and the primary screen for a foreground application.
+pub fn Terminal.suspend(t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    std.sys.Tty.restore(t.fd, t.mode)?
+    std.sys.Stdio.write_out(LEAVE)?
+}
+
+/// Return to raw input. Do not join partial key sequences across a handoff.
+pub fn Terminal.resume(mut t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    // A failed editor can leave tty flags that raw_mode does not reset.
+    std.sys.Tty.restore(t.fd, t.mode)?
+    let _ = std.sys.Tty.raw_mode(t.fd)?
+    t.keyboard = Keyboard {}
+    std.sys.Stdio.write_out(ENTER)?
 }
 
 pub fn Terminal.close(move t: Terminal) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {

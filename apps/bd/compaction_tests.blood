@@ -50,7 +50,7 @@ test "a late manual summary cannot replace the status of a newer task or login" 
             let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
             assert program_status(app) == .Working
             if action != "failure" { submit(mut app, action, false) }
-            if action == "cancel" { on_key(mut app, .Interrupt) }
+            if action == "cancel" { on_key(mut app, .Escape) }
             if action == "new task" {
                 schedule(mut app)
                 let _ = app.job.take()
@@ -115,7 +115,7 @@ test "capacity wait retains the model step, handles input, and stops safely when
         assert !app.compact.waiting && app.session.queued() == 1
         let interrupted = at_capacity(260000)
         schedule(mut interrupted)
-        on_key(mut interrupted, .Interrupt)
+        on_key(mut interrupted, .Escape)
         assert !interrupted.compact.waiting && !interrupted.session.busy()
         let .Some(ticket) = interrupted.compact.active else { assert false; return }
         finish_compaction(mut interrupted, handoff_result(ticket))

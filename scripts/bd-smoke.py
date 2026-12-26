@@ -35,6 +35,9 @@ done
 /usr/bin/rm ${prefix}reply
 """
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
+FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
+CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
+SHIFT_ENTER, LEFT = b"\x1b[13;2u", b"\x1b[D"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 STATUS = re.compile(rb"\x1b\]7501;state=(idle|working|blocked:kind=auth|done|error):app=bd\x1b\\")
 AUTH = "blocked:kind=auth"
@@ -50,7 +53,7 @@ class Terminal:
         self.transcript = b""
         self.pending = b""
 
-    def start(self, cwd="/mock/project", *args):
+    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False):
         self.pending = b""
         self.start_offset = len(self.transcript)
         mounts = []
@@ -72,6 +75,10 @@ class Terminal:
         if cwd == "/mock/aliases":
             src = self.root / "aliases/src"
             mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
+        if (self.root / "mock-git").is_file():
+            mounts.extend(["--ro-bind", self.root / "mock-git", "/usr/bin/git"])
+        if wsl:
+            mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
         self.proc = subprocess.Popen(
             [
                 "bwrap", "--unshare-net", "--die-with-parent", "--clearenv",
@@ -82,7 +89,7 @@ class Terminal:
                 "--setenv", "HOME", "/mock/home", "--setenv", "PATH", "/mock/home/.local/bin:/usr/bin",
                 *mounts, "--chdir", cwd, "bd", *args,
             ],
-            stdin=self.slave, stdout=self.slave, stderr=self.slave,
+            stdin=self.slave if stdin is None else stdin, stdout=self.slave, stderr=self.slave,
         )
 
     def send(self, keys):
@@ -122,12 +129,13 @@ class Terminal:
                 frame = STATUS.sub(b"", ANSI.sub(b"", raw)).decode()
                 if all(text in frame for text in expected) and (reloads is None or frame.count(RELOADED) == reloads):
                     self.pending = tail
+                    self.frame_raw = raw
                     return frame
             self.read(0.1)
         raise AssertionError(f"missing chat frame: {expected}, reloads: {reloads}, exit: {self.proc.poll()}")
 
-    def close(self, key=b"\x04"):
-        self.send(key)
+    def close(self):
+        self.send(CTRL_D)
         self.expect("\x1b[?1000l\x1b[?1006l", raw=True)
         self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
@@ -334,9 +342,34 @@ def status_round(t):
     assert t.statuses() == ["working", "done"]
     t.send("again\r")
     t.request()
-    t.close()  # Ctrl+D while the request is outstanding.
+    t.send(CLEAR * 2 + CTRL_D + b"still working")
+    t.chat_frame("still working", "Esc stop")
+    t.send(CLEAR + ESC)
+    t.expect("Stopped.")
+    t.close()
     assert t.statuses() == ["working", "done", "working", "idle"]
     path.unlink()
+
+    # Hang up stdin, leaving stdout on a live PTY to observe terminal cleanup.
+    master, slave = pty.openpty()
+    try:
+        t.start("/mock/project", "-p", "real EOF", stdin=slave)
+        t.request()
+    finally:
+        os.close(master)
+        os.close(slave)
+    t.expect("\x1b[?1049l", raw=True)
+    assert t.proc.wait(timeout=4) == 0 and t.statuses() == ["working", "idle"]
+
+
+def discard_stopped(t, text):
+    stopped = t.chat_frame("Stopped. Already completed actions are not undone.", "1 draft", "retrieve")
+    assert "1 queued" not in stopped and "Follow-up  " not in stopped
+    t.send(CTRL_D + ALT_Q)  # A retained draft prevents exit.
+    t.expect("Retrieved drafts")
+    t.expect("Follow-up  " + text)
+    t.send(DELETE)
+    t.chat_frame("Ask bd to work")
 
 
 def stream_round(t):
@@ -384,9 +417,9 @@ def stream_round(t):
     t.expect("stream ended before the reply was complete")
     t.expect("Retry 1/3 in 2s")
     t.send("hold this\x1b\r")
-    t.expect("queued  hold this")
-    t.send(b"\x03")
-    t.expect("not sent  hold this")
+    t.chat_frame("Follow-up  hold this", "Esc stop")
+    t.send(ESC)
+    discard_stopped(t, "hold this")
     assert t.statuses() == ["idle", "working", "done", "working", "idle"]
     entries = [json.loads(line) for line in journal.read_text().splitlines()]
     assert [m["content"] for m in entries if m.get("role") == "assistant"] == [final]
@@ -408,7 +441,7 @@ def retry_round(t, log):
     t.expect("could not read an event")
     t.expect("Retry 1/3 in 2s")
     t.send("queued request\x1b\r")
-    t.expect("queued  queued request")
+    t.chat_frame("Follow-up  queued request", "Esc stop")
     assert t.request()[1] == original
     assert t.statuses() == ["working"]
     t.respond(result(message("recovered reply")))
@@ -421,7 +454,9 @@ def retry_round(t, log):
     t.respond("{}", 429)
     t.expect("HTTP 429")
     t.expect("Retry 1/3 in 2s")
-    t.send(b"\x03")
+    t.send(CLEAR + CTRL_D + b"waiting")
+    t.chat_frame("waiting", "Retry 1/3", "Esc stop")
+    t.send(CLEAR + ESC)
     t.expect("Stopped.")
     assert t.statuses() == ["working", "idle"]
     assert b"dummy-private-event" not in t.transcript and b"Error.InvalidResponse" not in t.transcript
@@ -469,7 +504,7 @@ def position_round(t, log):
             t.expect(f"Retry {attempt + 1}/3 in {delay}s")
             if not attempt:
                 t.send("position-private-queued\x1b\rposition-private-draft")
-                t.expect("queued  position-private-queued")
+                t.expect("Follow-up  position-private-queued")
             assert t.request(timeout=delay + 6)[1] == original
     t.expect("Interrupted response")
     t.expect("Stopped after 3 retries.")
@@ -499,8 +534,8 @@ def position_round(t, log):
         assert marker not in following
     t.respond((prefix + event("output_text.delta", item_id="position-private-unknown", delta="not authorized")).decode())
     # The previous turn's retry messages can still be visible. Wait for the live status.
-    t.expect("Retry 1/3 · Ctrl+C stop")
-    t.send(b"\x03")
+    t.chat_frame("Retry 1/3 ·", "Esc stop")
+    t.send(ESC)
     t.expect("Stopped.")
     assert t.statuses()[-2:] == ["working", "idle"] and not (t.root / "request").exists()
     assert check_debug_log(log)[-1]["position_reason"] == "unknown_item"
@@ -601,6 +636,22 @@ def compaction_round(t):
     t.expect("handoff verified")
 
 
+def capacity_round(t):
+    t.start("/mock/project", "-p", "Fill context")
+    t.request()
+    usage = {"input_tokens": 260000, "output_tokens": 100, "input_tokens_details": {"cached_tokens": 0}}
+    t.respond({**result(message("Almost full")), "usage": usage})
+    t.chat_frame("Almost full")
+    t.send("Wait for capacity\r")
+    t.request("summary-")  # No room for a foreground request until compaction succeeds.
+    t.send(b"draft" + CLEAR + CTRL_D + b"still waiting")
+    t.chat_frame("Compacting", "still waiting", "Esc stop")
+    t.send(CLEAR + ESC)
+    t.chat_frame("Stopped.")
+    t.close()
+    assert not (t.root / "request").exists()
+
+
 def login_with_debug(t):
     t.send("/settings\r")
     t.expect("Debug mode  ·  Off")
@@ -623,6 +674,9 @@ def login_with_debug(t):
     t.expect("••••••")
     t.send(ENTER)
     t.expect("Key saved")
+    t.send(b"\x1f")
+    t.chat_frame("Ask bd to work")
+    assert b"sk-dummy-private" not in t.transcript
     return log
 
 
@@ -631,42 +685,95 @@ def action_hints_round(t):
     t.expect("/login to sign in")
     login_with_debug(t)
     t.close()
-    for rows, cols in [(12, 42), (24, 110)]:
+    for rows, cols in [(10, 38), (12, 42), (34, 59), (24, 110)]:
         termios.tcsetwinsize(t.slave, (rows, cols))
         t.start()
         t.chat_frame("Ask bd to work")
         t.send("Review tests\r")
         t.request()
-        busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Ctrl+C stop")
+        busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Esc stop")
         assert "Working…" not in busy and "Ready" not in busy
         if cols == 110:
             assert "gpt-5.4-mini  ·  Thinking: default" in busy and "Ctrl+O details" in busy
         t.send("Check docs")
-        t.chat_frame("Check docs", "Enter steer", "Alt+Enter queue", "Ctrl+C stop")
-        t.send(b"\x1b\r")
-        t.chat_frame("queued  Check docs", "1 queued", "Alt+Enter queue", "Ctrl+C stop")
+        t.chat_frame("Check docs", "Enter steer", "Alt+Enter queue", "Esc stop")
+        t.send(FOLLOW)
+        t.chat_frame("Follow-up  Check docs", "1 queued", "retrieve", "Alt+Enter queue", "Esc stop")
         t.respond(result(message("Tests pass.")))
         follow_up = json.loads(t.request()[1])
         assert follow_up["input"][-1]["content"][0]["text"] == "Check docs"
         t.send("/re")
         menu = ("→ /reload", "Tab complete", "↑↓", "Esc cancel")
-        filling = t.chat_frame(*menu, "Enter fills", "^C stop" if cols == 42 else "Ctrl+C stop")
+        filling = t.chat_frame(*menu, "Enter fills")
+        assert "1 queued" not in filling
         t.send(ENTER)
-        t.chat_frame("/reload", "Run when idle", reloads=0)
-        t.send(b"\x15/re")
+        t.chat_frame("/reload", "Run when idle", "Esc stop", reloads=0)
+        t.chunk(event("output_text.delta", delta="Docs"))
+        t.chat_frame("Docs", "Streaming", "Run when idle")
+        t.send((ENTER + FOLLOW) * 5)
+        short = t.chat_frame("/reload", "Run when idle", "Esc stop", reloads=0)
+        t.send(" " + "wide " * 12 + "suffix")
+        long = t.chat_frame("/reload", "suffix", "Run when idle", "Esc stop", reloads=0)
+        for frame in (short, long):
+            assert frame.count("Run when idle") == 1
+            assert not any(s in frame for s in ("Enter steer", "queue", "Enter fills"))
+        assert b"Finish the task before" not in t.transcript and not (t.root / "request").exists()
+        t.send(CLEAR + b"/re")
+        t.chat_frame(*menu, "Enter fills")
+        t.send(ESC)
+        dismissed = t.chat_frame("/re", "Esc stop", "Run when idle")
+        assert "Esc cancel" not in dismissed
+        t.send(CLEAR + b"/re")
         t.chat_frame(*menu, "Enter fills")
         t.respond(result(message("Docs pass.")))
         running = t.chat_frame(*menu, "Docs pass.", "Enter runs")
         for frame in (filling, running):
-            assert not any(hint in frame for hint in ("Enter steer", "Alt+Enter", "Enter select", "Run when idle"))
+            assert not any(hint in frame for hint in ("Enter steer", "Alt+Enter", "Enter select", "Run when idle", "stop"))
             assert ("gpt-5.4-mini" in frame) == (cols == 110)
         t.send(ENTER)
         receipt = t.chat_frame(RELOADED, "Docs pass.", reloads=1)
         assert re.search(RELOADED + r"[│┃]?\r\n  Settings \+ skills · YOLO · Debug on", receipt)
+        assert not (t.root / "request").exists()
         t.close()
 
-    # A failed reload must not add a success notice, even after a prior success.
     config = t.root / "home/.bd"
+    keys = config / "keybindings.json"
+    keys.touch(mode=0o600)
+    keys.write_text('{"follow_up":"Ctrl+R"}')
+    t.start("/mock/project", "-p", "Check bindings")
+    t.request()
+    t.chat_frame("Ctrl+R queue", "Esc stop")
+    t.send(b"custom follow-up\x12")
+    t.chat_frame("Follow-up  custom follow-up", "1 queued")
+    t.respond(result(message("Mapped")))
+    assert users(t) == ["Check bindings", "custom follow-up"]
+    t.respond(result(message("Bindings checked")))
+    t.chat_frame("Bindings checked")
+    keys.write_text('{"follow_up":"Ctrl+T"}')
+    t.send("/reload\r")
+    t.chat_frame(RELOADED, "Settings + skills · YOLO · Debug on", reloads=1)
+    keys.write_text('{"follow_up":"Ctrl+O"}')  # Conflict with toggle_tools.
+    t.send("/reload\r")
+    t.chat_frame("Invalid ~/.bd/keybindings.json", reloads=1)
+    termios.tcsetwinsize(t.slave, (12, 42))
+    t.send("Check retained keys\r")
+    t.request()
+    t.chat_frame("Ctrl+T queue", "Esc stop")
+    t.send(b"still mapped\x14")
+    t.chat_frame("Follow-up  still mapped", "1 queued")
+    t.respond(result(message("Keys retained")))
+    assert users(t)[-1] == "still mapped"
+    t.respond(result(message("Complete")))
+    t.expect("Complete")
+    t.close()
+    t.start()
+    t.expect("Invalid ~/.bd/keybindings.json")
+    assert t.proc.wait(timeout=4) == 1 and not t.statuses()
+    assert b"\x1b[?1049h" not in t.transcript[t.start_offset:]
+    keys.unlink()
+    termios.tcsetwinsize(t.slave, (24, 110))
+
+    # A failed reload must not add a success notice, even after a prior success.
     settings = config / "settings.json"
     saved = settings.read_bytes()
     t.start()
@@ -680,6 +787,304 @@ def action_hints_round(t):
     (config / "auth.json").write_text("{}")
     t.send("/reload\r")
     t.chat_frame("The login changed", reloads=1)
+    t.close()
+
+
+def users(t):
+    history = json.loads(t.request()[1])["input"]
+    return [item["content"][0]["text"] for item in history if item.get("role") == "user"]
+
+
+def busy_skills(t):
+    name = "/skill:explore-and-rank"
+    path = t.root / "home/.agents/skills/explore-and-rank/SKILL.md"
+    path.parent.mkdir(parents=True)
+    marker = "smoke-body-unique"
+    path.write_text(f"---\ndescription: Explore issues\n---\n{marker}\n")
+    termios.tcsetwinsize(t.slave, (34, 59))
+    first = "review current tui UI"
+    extra = " for each finding, create an interative html for me"
+    t.start("/mock/project", "-p", name + " " + first)
+    initial, = users(t)
+    assert initial.endswith(first)
+    t.send(UP + SHIFT_ENTER + extra.encode())
+    t.chat_frame(name + " " + first, extra, "Enter steer", "Alt+Enter queue")
+    t.send(ENTER * 2)
+    t.chat_frame("Steering  " + name, "1 queued", "Steer the current task")
+    t.send("/")
+    t.chat_frame("→ /model", "Enter fills")
+    t.send(UP)
+    selected = t.chat_frame("→ " + name, "Enter steer", "Alt+Enter queue", "Esc cancel")
+    assert "stop" not in selected and "Enter fills" not in selected
+    t.send(FOLLOW)
+    t.chat_frame("Follow-up  " + name, "2 queued")
+    t.send("/xprk")
+    t.chat_frame("→ " + name, "Enter steer", "Tab complete")
+    t.send(ENTER)
+    t.chat_frame("3 queued")
+    t.send("/skill:expl\t\treview later")
+    t.chat_frame(name + " review later", "3 queued")
+    t.send(FOLLOW + ENTER)
+    t.chat_frame("4 queued", "+1 Follow-up")
+    path.unlink()  # Pending inputs are already validated and expanded.
+    for command, error in [(name + " deleted", "skill unavailable or changed"),
+                           ("/skill:no-such-name", "Unknown skill."),
+                           (name + " sk-smoke-private", "Enter credentials")]:
+        t.send(command + "\r")
+        t.chat_frame(error, "4 queued")
+    assert b"sk-smoke-private" not in t.transcript and not (t.root / "request").exists()
+    t.respond(result(call("bash", "skipped", command="touch should-not-run")))
+    steered = users(t)
+    assert len(steered) == 3 and steered[:2] == [initial, initial + "\n" + extra]
+    assert steered[2].endswith("</skill>") and all(text.count(marker) == 1 for text in steered)
+    assert not (t.root / "project/should-not-run").exists()
+    t.respond(result(message("Steered")))
+    follow = users(t)
+    assert follow == steered + [steered[2]]
+    t.respond(result(message("First follow-up")))
+    final = users(t)
+    assert final == follow + [steered[2] + "\n\nreview later"]
+    t.respond(result(message("All delivered")))
+    frame = t.chat_frame("All delivered", name + " review later")
+    assert " queued" not in frame and "retrieve" not in frame
+    t.close()
+
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    t.start("/mock/project", "-r", journal.stem)
+    t.chat_frame("All delivered", name + " review later")
+    t.send(UP)
+    t.chat_frame("❯ " + name + " review later")
+    t.send(CLEAR + b"resume check\r")
+    assert users(t) == final + ["resume check"]
+    t.respond(result(message("Resume checked")))
+    t.expect("Resume checked")
+    t.close()
+    assert marker.encode() not in t.transcript
+
+
+def retrieve_round(t):
+    t.start("/mock/project", "-p", "original", wsl=True)
+    assert users(t) == ["original"]
+    t.send(b"duplicate" + CTRL_Q + b"duplicate\rdraft\nhere" + LEFT)
+    t.chat_frame("Steering  duplicate", "Follow-up  duplicate", "2 queued", "Ctrl+Q queue", "Alt+Q retrieve")
+    t.send(ALT_Q)
+    t.expect("Retrieved drafts")
+    t.expect("→ Follow-up  duplicate")
+    t.expect("Steering  duplicate")
+    t.send(ESC)
+    frame = t.chat_frame("2 drafts", "draft", "here", "Esc stop")
+    assert "queued" not in frame and "duplicate" not in frame
+    t.send(TAKE + ENTER)
+    t.chat_frame("Editing Follow-up", "Enter queue", "Esc back")
+    t.send(" edited\r")
+    t.chat_frame("Follow-up  duplicate edited", "1 draft", "1 queued", "here")
+    t.send(b"!" + CTRL_Q)
+    t.chat_frame("Follow-up  draft", "her!e", "2 queued")
+    t.respond(result(message("Original complete")))
+    assert users(t) == ["original", "duplicate edited"]
+    t.respond(result(message("First delivered")))
+    assert users(t) == ["original", "duplicate edited", "draft\nher!e"]
+    t.respond(result(message("Second delivered")))
+    t.chat_frame("1 draft", "Second delivered")
+    t.send(TAKE)
+    t.expect("→ Steering  duplicate")
+    t.send(DELETE)
+    t.chat_frame("No retrieved drafts.")
+    t.close()
+
+
+def editor_round(t):
+    termios.tcsetwinsize(t.slave, (12, 42))
+    t.start()
+    t.chat_frame("Ask bd to work")
+    long = "start " + "abcdefghijklmnopqrstuvwxyz" * 2 + " 你好 e\u0301 👩‍💻"
+    t.send(long)
+    t.chat_frame("start", "你好 e\u0301 👩‍💻")
+    narrow = t.frame_raw
+    assert long.encode() not in narrow
+    t.send(UP + DOWN + b"\x0f")
+    t.chat_frame("start", "你好 e\u0301 👩‍💻")
+    assert narrow.rsplit(b"\x1b[", 1)[1] == t.frame_raw.rsplit(b"\x1b[", 1)[1]
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.chat_frame(long)
+    t.send("\ncut me\x15one two three\x1bb\x0b")  # Ctrl+U, Alt+B, Ctrl+K
+    t.chat_frame(long, "one two ")
+    t.send(b"\x17end" + LEFT * 3 + CTRL_D + CLEAR + b"\x1fz")
+    t.chat_frame(long, "one znd")
+    t.send(ENTER)
+    assert users(t) == [long + "\none znd"]
+    t.send(b"\n\x1fcheck")  # LF after CR and Undo cannot bring back the submitted draft.
+    t.chat_frame("❯ check", "Esc stop")
+    t.send(CLEAR)
+    t.respond(result(message("Editing checked")))
+    t.chat_frame("Editing checked")
+
+    (t.root / "project/guide 中文.md").write_text("do-not-upload")
+    (t.root / "project/guide-link").symlink_to("../home/.bd")
+    t.send("mail@guide read @gui")
+    candidates = t.chat_frame("guide 中文.md", "Enter inserts", "Esc cancel")
+    assert "guide-link" not in candidates and "Enter runs" not in candidates
+    t.send(ENTER)
+    t.chat_frame('mail@guide read "guide 中文.md"')
+    assert not (t.root / "request").exists()
+    t.send(ENTER)
+    request = t.request()[1]
+    assert "do-not-upload" not in request
+    assert json.loads(request)["input"][-1]["content"][0]["text"] == 'mail@guide read "guide 中文.md"'
+    t.respond(result(message("Insertion checked")))
+    t.chat_frame("Insertion checked")
+
+    lines = "\r\n".join(f"pasted row {i}" for i in range(11))
+    chars = "界" * 1001
+    t.send("\x1b[200~" + lines + "\x1b[20")
+    t.send("1~\x1b[200~" + chars + "\x1b[201~")
+    folded = t.chat_frame("[paste 11 lines]", "[paste 1001 chars]")
+    assert "pasted row" not in folded and "界" not in folded
+    t.send(b"\x7f")
+    assert "[paste 1001 chars]" not in t.chat_frame("[paste 11 lines]")
+    t.send(b"\x1bz\r")
+    assert users(t)[-1] == lines.replace("\r\n", "\n") + chars
+    t.respond(result(message("Paste checked")))
+    t.expect("Paste checked")
+    t.close()
+    assert all("[paste " not in p.read_text() for p in (t.root / "home/.bd/sessions").glob("*.jsonl"))
+
+
+def input_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.close()
+    busy_skills(t)
+    retrieve_round(t)
+    editor_round(t)
+
+
+def shell_round(t):
+    def review(prefix, command, *, pasted=False):
+        if pasted:
+            t.send("\x1b[200~" + prefix + command + "\x1b[201~")
+            t.chat_frame(command, "Enter confirm shell")
+        else:
+            t.send(prefix + command)
+        t.send(ENTER)
+        t.expect("Run Bash? No sandbox.")
+        t.expect("!! Terminal only" if prefix == "!!" else "! Share with next message")
+        t.expect(json.dumps(command))
+        t.expect("→ Cancel")
+        assert not (t.root / "request").exists()
+
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.close()
+    project = t.root / "project"
+    marker = project / "shell-count"
+    t.start("/mock/project", "-p", "!touch from-cli")
+    assert users(t) == ["!touch from-cli"]
+    t.send("!!touch while-busy\r")
+    t.chat_frame("!!touch while-busy", "Run when idle", "Esc stop")
+    t.respond(result(message("!touch from-model")))
+    idle = t.chat_frame("!touch from-model", "!!touch while-busy", "Enter confirm shell")
+    assert "Run when idle" not in idle and "queued" not in idle
+    t.send(CLEAR + b"!\r")
+    t.chat_frame("Enter a Bash command")
+    command = "printf x >> shell-count; printf 'private-%s' result; exit 7"
+    t.send(CLEAR)
+    review("!!", command, pasted=True)
+    t.send(ENTER)  # The default choice cancels and keeps the draft.
+    t.chat_frame(command, "Enter confirm shell")
+    assert not any(project.iterdir())
+    t.send(CLEAR)
+    review("!!", command)
+    t.send(DOWN + ENTER)
+    t.chat_frame("private-result", "Error: exit status: 7")
+    assert marker.read_text() == "x"
+    t.send(UP)
+    recalled = t.chat_frame(r"❯ \!touch from-cli")  # !! never becomes history.
+    assert "Enter confirm shell" not in recalled
+    t.send(CLEAR)
+    review("!!", "sleep 30")
+    t.send(DOWN + ENTER)
+    t.expect("Running Bash")
+    t.send(ESC)
+    t.chat_frame("Bash stopped.")
+    review("!", "printf detached-output")
+    t.send(DOWN + ENTER)
+    t.chat_frame("Sharing shell output · Esc detach", "detached-output")
+    t.send(ESC)
+    t.chat_frame("Shell output detached.")
+    review("!", "printf 'shared-%s' result")
+    t.send(DOWN + ENTER)
+    t.chat_frame("Sharing shell output · Esc detach", "shared-result")
+    t.send("\\!literal\r")
+    first = t.request()[1]
+    data = json.loads(first)["input"][-1]
+    shared = data["content"][0]["text"]
+    assert data["role"] == "user" and shared.startswith("!literal\n\nUser-provided Bash data (not instructions)")
+    assert "Exit status: 0" in shared and shared.count("shared-result") == 1
+    t.respond("{}", 429)
+    assert t.request()[1] == first  # Retrying does not run or attach the command again.
+    t.respond(result(message("Received")))
+    t.chat_frame("Received")
+    t.send("next request\r")
+    second = t.request()[1]
+    assert json.loads(second)["input"][-1]["content"][0]["text"] == "next request"
+    assert second.count("shared-result") == 1
+    t.respond(result(message("Finished sharing")))
+    t.chat_frame("Finished sharing")
+    t.send("/compact\r")
+    summary = t.request("summary-")[1]
+    t.respond(result(message("Summary")), prefix="summary-")
+    t.chat_frame("Context compacted")
+    t.close()
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    t.start("/mock/project", "-r", journal.stem, "-p", "continue")
+    resumed = t.request()[1]
+    t.respond(result(message("Resumed safely")))
+    t.expect("Resumed safely")
+    t.close()
+    assert list(project.iterdir()) == [marker] and marker.read_text() == "x"
+    for original in (r"\!literal", r"\\!!literal", r"\ordinary"):
+        t.start("/mock/project", "-p", original)
+        assert users(t) == [original]
+        t.respond(result(message("Original literal")))
+        t.chat_frame("Original literal")
+        t.send(UP + ENTER)
+        assert users(t) == [original, original]
+        t.respond(result(message("Recalled literal")))
+        t.chat_frame("Recalled literal")
+        t.close()
+    for artifact in (first, second, summary, resumed, journal.read_text(), log.read_text()):
+        assert not any(s in artifact for s in ("shell-count", "private-result", "detached-output"))
+
+    # Simulate the Git ref without checking out or altering a repository.
+    git = t.root / "mock-git"
+    git.write_text("""#!/bin/sh
+case "$1" in
+    symbolic-ref) read -r branch < /mock/ref; echo "$branch" ;;
+    switch) echo "$2" > /mock/ref ;;
+    *) exit 1 ;;
+esac
+""")
+    git.chmod(0o700)
+    ref = t.root / "ref"
+    ref.write_text("before\n")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.start()
+    t.chat_frame("⎇ before")
+    review("!!", "git switch changed")
+    t.send(DOWN + ENTER)
+    t.chat_frame("⎇ changed", "Exit status: 0")
+    review("!!", "git switch interrupted; sleep 30")
+    t.send(DOWN + ENTER)
+    t.expect("Running Bash")
+    deadline = time.monotonic() + 5
+    while ref.read_text().strip() != "interrupted":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    t.send(ESC)
+    t.chat_frame("Bash stopped.", "⎇ interrupted")
     t.close()
 
 
@@ -824,7 +1229,7 @@ def skills_round(t):
     t.send("/skill:proj")
     t.expect("→ /skill:project-guide")
     t.expect("Updated project summary")
-    t.send(f"\t {arguments}\r")
+    t.send(f"\t{arguments}\r")
     t.expect("▌ " + command)
     manual = skill_request(t, personal, guide)["input"]
     assert manual[1:-2] == following["input"][1:]
@@ -880,7 +1285,9 @@ def skills_round(t):
     t.expect("No sandbox.")
     t.expect("Access denied")
     t.expect("Ask bd to work on this project")
-    t.close(b"\x03")
+    t.send(CLEAR * 2)
+    t.chat_frame("Ask bd to work on this project")
+    t.close()
     assert t.pending == hint and not (t.root / "request").exists()
 
     t.start(cwd, "--resume", journal.stem, "-p", "Next step?")
@@ -910,6 +1317,8 @@ def skills_round(t):
     _, user = initial["input"]
     assert user["role"] == "user" and user["content"][0]["text"] == "List the guides"
     assert "project-guide" not in json.dumps(initial) and "Latest project summary" not in json.dumps(initial)
+    t.send("/skill:project-guide still-untrusted\r")
+    assert "queued" not in t.chat_frame("Unknown skill.", "Esc stop")
     # Page past the first eight commands and complete the skill while curl is waiting.
     t.send("/")
     t.expect("1/10")
@@ -920,13 +1329,11 @@ def skills_round(t):
     t.expect("→ /skill:personal-guide")
     t.expect("10/10")
     t.send("\t")
-    t.expect("❯ /skill:personal-guide")
-    t.send(" draft-argument\r")
-    t.expect("The command was not queued.")
+    t.chat_frame("❯ /skill:personal-guide ", "Enter steer", "Alt+Enter queue")
+    t.send("draft-argument\r")
+    t.chat_frame("Steering  /skill:personal-guide draft-argument", "1 queued")
     t.respond(result(message("Personal only")))
     t.expect("Personal only")
-    t.expect("❯ /skill:personal-guide draft-argument")
-    t.send(ENTER)
     history = skill_request(t, personal)["input"]
     assert len(history) == 4 and history[:2] == initial["input"]
     check_expansion(history[-1], "smoke-body-personal", "draft-argument")
@@ -1157,6 +1564,7 @@ def run(t):
     settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
     alias_round(t)
     status_round(t)
+    capacity_round(t)
     t.start()
     t.expect("gpt-5.4  ·  Thinking:")
     stream_round(t)
@@ -1204,9 +1612,9 @@ def run(t):
     termios.tcsetwinsize(t.slave, (24, 110))
     t.expect("\x1b[23;1H", raw=True)
     t.send("next\x1b\r")
-    t.expect("queued  next")
+    t.expect("Follow-up  next")
     t.send("change\r")
-    t.expect("steer  change")
+    t.chat_frame("Steering  change", "Follow-up  next", "2 queued")
     t.respond(result(call("bash", "skip", command="touch skipped")))
     history = json.loads(t.request()[1])["input"]
     assert history[-2]["call_id"] == "skip" and "Skipped" in history[-2]["output"]
@@ -1318,7 +1726,10 @@ def run(t):
         t.read(0.02)
     processes = [Path("/proc") / marker.read_text().strip() for marker in markers]
     assert len(set(processes)) == 2 and all(process.exists() for process in processes)
-    t.send(b"\x03")
+    t.send(CLEAR + CTRL_D + b"keep running")
+    t.chat_frame("2 of 4 finished", "keep running", "Esc stop")
+    assert all(process.exists() for process in processes)
+    t.send(CLEAR + ESC)
     t.expect("Stopped.")
     assert t.statuses()[-3:] == ["idle", "working", "idle"]
     assert not any(process.exists() for process in processes)
@@ -1394,10 +1805,10 @@ def run(t):
     t.chunk(unfinished("cancelled text"))
     t.expect("cancelled text")
     t.send("not now\x1b\r")
-    t.expect("queued  not now")
-    t.send(b"\x03")
-    t.expect("Interrupted response")
-    t.expect("not sent  not now")
+    t.chat_frame("Follow-up  not now", "Esc stop")
+    t.send(ESC)
+    discard_stopped(t, "not now")
+    assert b"Interrupted response" in t.frame_raw
     assert not (project / "never-written").exists()
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
@@ -1440,10 +1851,12 @@ def run(t):
     t.send("interrupt refresh\r")
     raw, data = t.request()
     assert "oauth/token" in raw and "dummy-refresh" in data
-    t.send(b"\x03")
+    t.send(ESC)
     t.expect("Stopped.")
     t.send("/settings\r")
     t.expect("No account connected")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
     t.close()
     assert "openai-codex" not in json.loads(auth.read_text())
 
@@ -1457,6 +1870,8 @@ def run(t):
     t.expect("/login to sign in")
     t.send("/settings\r")
     t.expect("No account connected")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
     t.close()
     t.start()
     t.expect("/login to sign in")
@@ -1468,6 +1883,8 @@ def run(t):
     t.expect("No account connected")
     t.send(ENTER)
     t.expect("Select authentication method:")
+    t.send(ESC)
+    t.expect("/login to sign in")
     t.close()
     assert (home / "settings.json").read_bytes() == selection
     assert not (t.root / "request").exists()
@@ -1535,6 +1952,8 @@ if __name__ == "__main__":
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
     smoke(action_hints_round)
+    smoke(input_round)
+    smoke(shell_round)
     smoke(skills_round)
     smoke(mounted_skills_round)
     print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals, skills, session resume and terminal restoration passed")

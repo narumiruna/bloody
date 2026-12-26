@@ -43,7 +43,7 @@ test "program status waits for the whole queue and retains the final result unti
         assert program_status(app) == .Error
         submit(mut app, "retry", false)
         assert program_status(app) == .Working
-        on_key(mut app, .Interrupt)
+        on_key(mut app, .Escape)
         assert program_status(app) == .Idle
     }
 }

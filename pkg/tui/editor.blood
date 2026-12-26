@@ -5,16 +5,19 @@ pub struct Editor {
     // Count bytes from the end so a prefilled editor starts at the end.
     priv trailing: u64 = 0
     priv column: Option<u64> = .None
+    priv folds: Vec<Fold> = []
+    priv undo: Undo = Undo {}
 }
 
 pub fn Editor.new() -> Editor { Editor {} }
 
-priv fn cursor(e: Editor) -> u64 {
+/// Byte offset in the full draft, including any collapsed pastes.
+pub fn Editor.position(e: Editor) -> u64 {
     if e.trailing > e.text.len() { return e.text.len() }
     e.text.floor_char_boundary(e.text.len() - e.trailing)
 }
 
-priv fn Editor.splice(mut e: Editor, start: u64, end: u64, insert: str) {
+priv fn splice(mut e: Editor, start: u64, end: u64, insert: str) {
     if start == e.text.len() {
         e.text.push(insert)
         e.trailing = 0
@@ -24,76 +27,101 @@ priv fn Editor.splice(mut e: Editor, start: u64, end: u64, insert: str) {
     text.push(insert)
     let pos = text.len()
     text.push(e.text[end..e.text.len()])
-    // Joining the sides can create one cluster spanning the edit (e.g. a ZWJ).
-    if pos > 0 && pos < text.len() {
-        pos = std.text.next_grapheme(text, std.text.prev_grapheme(text, pos))
-    }
     e.text = move text
     e.trailing = e.text.len() - pos
 }
 
-priv fn line_at_cursor(e: Editor, lines: [str]) -> (u64, u64) {
-    let at = cursor(e)
-    let start: u64 = 0
-    let i: u64 = 0
-    while i + 1 < lines.len() && at > start + lines[i].len() {
-        start += lines[i].len() + 1
-        i += 1
+@derive(Copy)
+priv enum Change { Atomic, Typing, Paste }
+
+priv fn Editor.change(mut e: Editor, start: u64, end: u64, insert: str, hidden: bool, mode: Change = .Atomic) {
+    if start == end && insert.is_empty() { return }
+    if !hidden {
+        remember(mut e, start, end, insert.len(), mode is .Typing)
+        shift_folds(mut e, start, end, insert.len(), if mode is .Paste { folded(start, insert) } else { .None })
     }
-    (i, start)
+    splice(mut e, start, end, insert)
+    // Joining the sides can create one cluster spanning the edit (e.g. a ZWJ).
+    let pos = e.position()
+    if pos > 0 && pos < e.text.len() {
+        e.trailing = e.text.len() - glyph(e, e.previous(pos), std.u64.MAX).end
+    }
 }
 
-// Preserve the desired display column across short lines. At the outer
-// edges let the caller decide whether to navigate message history.
-pub fn Editor.move_line(mut e: Editor, up: bool) -> bool {
-    if !e.text.contains("\n") { return false }
-    let lines = e.text.split("\n")
-    let (i, start) = line_at_cursor(e, lines)
-    if (up && i == 0) || (!up && i + 1 == lines.len()) { return false }
-    let column = e.column ?? std.text.str_width(single_line(e.text[start..cursor(e)]))
-    if up {
-        i -= 1
-        start -= lines[i].len() + 1
-    } else {
-        start += lines[i].len() + 1
-        i += 1
-    }
-    let line = lines[i]
-    let pos: u64 = 0
-    let left = column
-    while pos < line.len() {
-        let cluster = std.text.cluster_in(line, pos, line.len())
-        let width = std.text.str_width(single_line(line[pos..cluster.end]))
-        if width > left { break }
-        left -= width
-        pos = cluster.end
-    }
-    e.trailing = e.text.len() - (start + pos)
-    e.column = .Some(column)
-    true
-}
-
-pub fn Editor.apply(mut e: Editor, key: Key) {
-    let at = cursor(e)
+/// Replace a half-open byte range as one undoable edit. Keep the suffix intact.
+pub fn Editor.replace_range(mut e: Editor, start: u64, end: u64, text: str) {
+    if start > end || end > e.text.len() || !e.text.is_char_boundary(start) || !e.text.is_char_boundary(end) { return }
     e.column = .None
+    e.undo.typing = false
+    e.change(start, end, text, false)
+}
+
+priv fn Editor.previous(e: Editor, at: u64) -> u64 {
+    let i = fold_index(e, at)
+    if i == 0 { return std.text.prev_grapheme(e.text, at) }
+    let f = e.folds[i - 1]
+    if f.end == at { return f.start }
+    f.end + std.text.prev_grapheme(e.text[f.end..at], at - f.end)
+}
+
+// Home/End follow hard breaks only. Word movement skips whitespace and then
+// consumes one word, one punctuation/wide grapheme, or one collapsed block.
+priv fn Editor.boundary(e: Editor, left: bool, word: bool) -> u64 {
+    let at = e.position()
+    let in_word = false
+    while (left && at > 0) || (!left && at < e.text.len()) {
+        let start = if left { e.previous(at) } else { at }
+        let g = glyph(e, start, std.u64.MAX)
+        if word {
+            if in_word && g.kind != .Word { break }
+            in_word = g.kind == .Word
+        } else if g.kind == .Break { break }
+        at = if left { start } else { g.end }
+        if word && g.kind == .Other { break }
+    }
+    at
+}
+
+priv fn Editor.insert(mut e: Editor, text: str, hidden: bool, mode: Change) {
+    let at = e.position()
+    if text.contains("\r") {
+        let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        e.change(at, at, normalized, hidden, if mode is .Paste { .Paste } else { .Atomic })
+    } else { e.change(at, at, text, hidden, mode) }
+}
+
+priv fn Editor.edit(mut e: Editor, key: Key, hidden: bool) {
+    let at = e.position()
+    e.column = .None
+    if !(key is .Text(_)) { e.undo.typing = false }
     match key {
-        .Text(s) => {
-            if s.contains("\r") { e.splice(at, at, s.replace("\r\n", "\n").replace("\r", "\n")) }
-            else { e.splice(at, at, s) }
-        }
-        .Backspace if at > 0 => e.splice(std.text.prev_grapheme(e.text, at), at, "")
-        .Delete if at < e.text.len() => e.splice(at, std.text.next_grapheme(e.text, at), "")
-        .Left if at > 0 => e.trailing = e.text.len() - std.text.prev_grapheme(e.text, at)
-        .Right if at < e.text.len() => e.trailing = e.text.len() - std.text.next_grapheme(e.text, at)
-        .Home => e.trailing = e.text.len()
-        .End => e.trailing = 0
-        .Clear => e = Editor {}
+        .Text(s) => e.insert(s, hidden, if s.contains("\n") { .Atomic } else { .Typing })
+        .Paste(s) => e.insert(s, hidden, .Paste)
+        .Backspace if at > 0 => e.change(e.previous(at), at, "", hidden)
+        .Delete | .RepeatDelete if at < e.text.len() => e.change(at, glyph(e, at, std.u64.MAX).end, "", hidden)
+        .Left if at > 0 => e.trailing = e.text.len() - e.previous(at)
+        .Right if at < e.text.len() => e.trailing = e.text.len() - glyph(e, at, std.u64.MAX).end
+        .WordLeft | .RepeatWordLeft | .Home => e.trailing = e.text.len() - e.boundary(true, !(key is .Home))
+        .WordRight | .RepeatWordRight | .End => e.trailing = e.text.len() - e.boundary(false, !(key is .End))
+        .DeleteWord | .KillStart => e.change(e.boundary(true, key is .DeleteWord), at, "", hidden)
+        .KillEnd => e.change(at, e.boundary(false, false), "", hidden)
+        .Clear => e.change(0, e.text.len(), "", hidden)
+        .Undo if !hidden => restore(mut e)
         _ => {}
     }
 }
 
+pub fn Editor.apply(mut e: Editor, key: Key) { e.edit(key, false) }
+
+/// Use for every key in a credential field. Never retain prior values or folds.
+pub fn Editor.apply_hidden(mut e: Editor, key: Key) {
+    e.undo = Undo {}
+    e.folds = []
+    e.edit(key, true)
+}
+
 pub fn Editor.take(mut e: Editor) -> str {
-    e.trailing = 0
-    e.column = .None
-    std.mem.take(mut e.text)
+    let text = std.mem.take(mut e.text)
+    e = Editor {}
+    text
 }

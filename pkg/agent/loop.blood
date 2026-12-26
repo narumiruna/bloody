@@ -3,19 +3,29 @@ namespace agent
 /// Ask for one step only after the previous one has returned. A correction
 /// takes precedence over calls proposed before the correction arrived.
 pub fn Session.next(mut s: Session) -> Step {
-    if !s.steering.is_empty() {
+    let commands: Map<u64, str> = Map.new()
+    s.next_named(mut commands)
+}
+
+/// Like next, but collect dispatched commands at their actual history indices.
+pub fn Session.next_named(mut s: Session, mut commands: Map<u64, str>) -> Step {
+    if s.has_steering() {
         skip_pending(mut s, "Skipped: the user changed the task.")
-        let corrections = std.mem.take(mut s.steering)
-        for msg in move corrections { s.history.push(.Message(move msg)) }
-        s.needs_reply = true
+        let corrections = take_steers(mut s)
+        for input in move corrections { dispatch(mut s, move input, mut commands) }
     }
     if s.pending.front() is .Some(call) { return .Tool(call.to_owned()) }
     if !s.needs_reply {
-        s.running = false
-        let .Some(msg) = s.followups.pop_front() else { return .Idle }
-        let _ = s.submit_images(move msg.content, move msg.images, false)
+        let .Some(input) = s.inputs.pop_front() else { s.running = false; return .Idle }
+        dispatch(mut s, move input, mut commands)
     }
     .Model
+}
+
+priv fn dispatch(mut s: Session, move input: PendingInput, mut commands: Map<u64, str>) {
+    if move input.command is .Some(command) { commands.insert(s.history.len(), move command) }
+    s.history.push(.Message(move input.message))
+    s.needs_reply = true
 }
 
 /// Look ahead without dequeuing: the owner must submit results in FIFO order.

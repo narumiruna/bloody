@@ -1,0 +1,62 @@
+namespace agent
+
+test "take queued input in submission order without stopping a tool or its pending siblings" {
+    let s = Session.new("instructions")
+    assert s.submit("start", false) == .Start && s.next() is .Model
+    s.reply(calls([call("first"), call("second")]))
+    assert s.next() is .Tool(c) && c.call_id == "first"
+    assert s.submit_named("expanded one", true, .Some("/skill:a")) == .FollowUp
+    assert s.submit("same", false) == .Steer
+    assert s.submit("same", true) == .FollowUp
+    assert s.submit_named("expanded two", false, .Some("/skill:b\nnext")) == .Steer
+    assert s.queued() == 4 && s.steering_count() == 2
+    assert s.queued_input(4).is_none()
+    let taken = s.take_queued()
+    assert taken.len() == 4 && s.queued() == 0 && !s.has_steering()
+    assert taken[0].follow && taken[0].text == "/skill:a"
+    assert !taken[1].follow && taken[1].text == "same"
+    assert taken[2].follow && taken[2].text == "same"
+    assert !taken[3].follow && taken[3].text == "/skill:b\nnext"
+    assert s.take_queued().is_empty() && s.busy() && s.history.len() == 4
+    s.result("finished")
+    assert s.next() is .Tool(c) && c.call_id == "second"
+    s.result("also finished")
+    assert s.next() is .Model && s.history.len() == 6
+    s.reply(done())
+    assert s.next() is .Idle
+}
+
+test "named deliveries preserve submission order in previews and dispatch order in history" {
+    let s = Session.new("instructions")
+    let commands: Map<u64, str> = Map.new()
+    assert s.submit("start", false) == .Start && s.next() is .Model
+    assert s.submit_named("same", true, .Some("/skill:first")) == .FollowUp
+    assert s.submit_named("same", false, .Some("/skill:now")) == .Steer
+    let image = ai.Image { format: .Png, data: [1, 2, 3] }
+    assert s.submit_images("later", [image], true) == .FollowUp
+    assert s.submit("same", false) == .Steer
+    assert s.queued_input(1) is .Some(input) && input.text == "/skill:now" && !input.follow
+    s.reply(calls([call("skip")]))
+    assert s.next_named(mut commands) is .Model
+    assert s.history[3] is .Output { call_id: "skip", .. }
+    assert commands.len() == 1 && commands.get_view(4) == .Some("/skill:now")
+    assert s.history[5] is .Message(m) && m.content == "same"
+    assert s.queued() == 2 && s.steering_count() == 0
+    assert s.queued_input(0) is .Some(input) && input.follow && input.text == "/skill:first"
+    s.reply(done())
+    assert s.next_named(mut commands) is .Model && commands.get_view(7) == .Some("/skill:first")
+    s.reply(done())
+    assert s.next_named(mut commands) is .Model && s.queued() == 0
+    assert s.history[9] is .Message(m) && m.content == "later" && m.images[0].data.len() == 3
+    s.reply(done())
+    assert s.next_named(mut commands) is .Idle && commands.len() == 2
+}
+
+test "stop reports original labels, never expanded inputs" {
+    let s = Session.new("instructions")
+    let _ = s.submit("start", false)
+    let _ = s.submit_named("expanded", true, .Some("/skill:later"))
+    let _ = s.submit_named("expanded", false, .Some("/skill:now"))
+    assert s.stop() == ["/skill:now", "/skill:later"]
+    assert s.take_queued().is_empty() && s.steering_count() == 0 && s.next() is .Idle
+}

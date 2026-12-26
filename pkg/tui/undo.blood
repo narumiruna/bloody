@@ -1,0 +1,62 @@
+namespace tui
+
+// Store inverse edits, not a full draft per keystroke. Large inserts cost only
+// two offsets; the budget limits retained deletions and fold metadata.
+priv const UNDO_BYTES: u64 = 2 * 1024 * 1024
+priv const UNDO_LIMIT: u64 = 100
+
+priv struct Edit {
+    start: u64
+    end: u64
+    removed: str
+    caret: u64
+    folds: Vec<Fold>
+}
+
+priv struct Undo {
+    edits: Vec<Edit> = []
+    bytes: u64 = 0
+    typing: bool = false
+}
+
+priv fn Edit.cost(edit: Edit) -> u64 { edit.removed.len() + 32 * edit.folds.len() }
+
+priv fn remember(mut e: Editor, start: u64, end: u64, size: u64, typing: bool) {
+    if typing && e.undo.typing {
+        let last = e.undo.edits.len() - 1
+        if e.undo.edits[last].end == start {
+            e.undo.edits[last].end += size
+            return
+        }
+    }
+    let cost = end - start + 32 * e.folds.len()
+    if cost > UNDO_BYTES { e.undo = Undo {}; return }
+    let bytes = e.undo.bytes + cost
+    let count = e.undo.edits.len() + 1
+    if bytes > UNDO_BYTES || count > UNDO_LIMIT {
+        // Evict the oldest prefix in one pass, even for a large deletion.
+        e.undo.edits.retain { edit =>
+            if bytes <= UNDO_BYTES && count <= UNDO_LIMIT { true }
+            else {
+                bytes -= edit.cost()
+                count -= 1
+                false
+            }
+        }
+    }
+    let edit = Edit {
+        start, end: start + size, removed: e.text[start..end].clone(),
+        caret: e.position(), folds: e.folds.clone()
+    }
+    e.undo.edits.push(move edit)
+    e.undo.bytes = bytes
+    e.undo.typing = typing
+}
+
+priv fn restore(mut e: Editor) {
+    let edit = e.undo.edits.pop() ?? return
+    e.undo.bytes -= edit.cost()
+    splice(mut e, edit.start, edit.end, edit.removed)
+    e.trailing = e.text.len() - edit.caret
+    e.folds = move edit.folds
+}

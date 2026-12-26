@@ -1,0 +1,32 @@
+namespace bd
+
+test "external editor prefers VISUAL and passes arguments without shell expansion" {
+    assert editor_argv("  vi\t -f  ", "nano") == ["vi", "-f"]
+    assert editor_argv(" \t", "vim -u $$HOME ; *") == ["vim", "-u", "$$HOME", ";", "*"]
+    assert editor_argv("", "").is_empty()
+}
+
+test "external editor reads only the original private file with bounded UTF-8 content" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("draft")?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert edited_text(path, file, 0) == .Some("")
+        let raw = "  草稿\r\nnew\rline \n"
+        std.sys.Fs.write_all(file, raw)?
+        assert edited_text(path, file, raw.len()) == .Some("  草稿\nnew\nline \n")
+        assert edited_text(path, file, raw.len() - 1).is_none()
+        let link = dir.join("link")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(link))?
+        assert edited_text(path, file, raw.len()).is_none()
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.rename(path, link)?
+        std.sys.Fs.symlink(link, path)?
+        assert edited_text(path, file, raw.len()).is_none()
+        assert edited_text(link, file, raw.len()).is_some()
+        std.sys.Fs.write_all(file, [255])?
+        assert edited_text(link, file, raw.len() + 1).is_none()
+    }
+}

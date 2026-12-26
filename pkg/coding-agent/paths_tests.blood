@@ -1,0 +1,82 @@
+namespace coding_agent
+
+priv fn search_paths(mut scan: PathScan, folder: str, config: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let paths: Vec<str> = []
+    scan.start(folder, config)
+    while scan.poll(mut paths) {}
+    paths.sort()
+    move paths
+}
+
+test "path search pins the project, skips protected identities, links and control characters" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("project")?
+        let config = "$root/private"
+        std.sys.Fs.make_dir_all(config)?
+        std.sys.write_text("$config/keybindings.json", "private")?
+        assert protected(std.sys.Fs.lstat("$config/keybindings.json")?, protected_ids(config)?)
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$config/keybindings.json"), std.path.OsPath.from_str("$root/hard"))?
+        std.sys.Fs.symlink(config, "$root/alias")?
+        std.sys.Fs.symlink(tmp.path(), "$root/outside")?
+        for dir in [".git", ".bd", "src/.git", "src/目錄"] {
+            std.sys.Fs.make_dir_all("$root/$dir")?
+            std.sys.write_text("$root/$dir/file name", "body")?
+        }
+        std.sys.write_text("$root/bad\x1bname", "body")?
+        let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let scan = PathScan.new(project)
+        defer scan.close()
+        assert search_paths(mut scan, "", config) == ["src/", "src/目錄/", "src/目錄/file name"]
+        for dir in ["private/", "alias/", "outside/", "src/.git/", "../", "src/../", "/", "src//", ".bd/"] {
+            assert search_paths(mut scan, dir, config).is_empty()
+        }
+        if std.os.current_euid() is .Some(uid) && uid != 0 {
+            let denied = std.sys.Fs.open("$root/src", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move denied)
+            let raw = denied.borrow().raw_fd()
+            std.os.fchmod(raw, 0)?
+            defer { let _ = try std.os.fchmod(raw, 0o700) }
+            assert search_paths(mut scan, "src/", config).is_empty()
+        }
+        std.sys.Fs.rename(root, "$root-old")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/replacement", "other project")?
+        assert search_paths(mut scan, "src/", "$root-old/private") == ["src/目錄/", "src/目錄/file name"]
+    }
+}
+
+test "path search yields in a large directory and can cancel or expire between pages" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let config = "$root/.bd"
+        std.sys.Fs.make_dir_all("$root/large")?
+        for i in 0..300 { std.sys.write_text("$root/large/$i", "")? }
+        std.sys.Fs.create_dir("$root/other")?
+        std.sys.write_text("$root/other/final", "")?
+        let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let scan = PathScan.new(project)
+        defer scan.close()
+        let paths: Vec<str> = []
+        scan.start("large/", config)
+        assert scan.poll(mut paths) && paths.len() <= 256
+        scan.cancel()
+        paths.clear()
+        assert !scan.poll(mut paths) && paths.is_empty()
+        scan.start("large/", config)
+        scan.deadline = std.sys.Clock.now()
+        assert !scan.poll(mut paths) && paths.is_empty()
+        assert search_paths(mut scan, "other/", config) == ["other/final"]
+        assert search_paths(mut scan, "large/", config).len() == 300
+        scan.start("large/", config)
+        assert scan.poll(mut paths)
+        std.sys.Fs.rename("$root/large", "$root/.bd")?
+        paths.clear()
+        assert !scan.poll(mut paths) && paths.is_empty()
+    }
+}

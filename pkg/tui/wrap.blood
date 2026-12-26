@@ -1,0 +1,123 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv enum Kind { Break, Space, Word, Other }
+
+@derive(Copy)
+priv struct Glyph { end: u64, width: u64, kind: Kind }
+
+// One editing unit. Measure controls as rendered; never walk into a fold.
+priv fn glyph(e: Editor, at: u64, cells: u64) -> Glyph {
+    let limit = e.text.len()
+    let i = fold_index(e, at)
+    if i < e.folds.len() {
+        let f = e.folds[i]
+        if f.start == at {
+            return Glyph { end: f.end, width: std.text.str_width(caption(f, cells)), kind: .Other }
+        }
+        limit = f.start
+    }
+    let cluster = std.text.cluster_bounded(e.text, at, limit)
+    let c = std.text.decode_char(e.text, at).c
+    let kind = if c == 10 || c == 13 { Kind.Break }
+        else if std.text.is_whitespace(c) { Kind.Space }
+        else if cluster.width == 1 && (std.text.is_alphanumeric(c) || c == 95) { Kind.Word }
+        else { Kind.Other }
+    let width = if cluster.width == 0 || c < 32 || (c >= 127 && c <= 159) {
+        std.text.str_width(single_line(e.text[at..cluster.end]))
+    } else { cluster.width }
+    Glyph { end: cluster.end, width, kind }
+}
+
+@derive(Copy)
+priv struct Row { start: u64, end: u64 }
+
+priv struct Layout {
+    rows: Vec<Row> = []
+    active: u64 = 0
+    cells: u64
+}
+
+priv fn layout(e: Editor, cols: u64, framed: bool) -> Layout {
+    let indent: u64 = if framed { 4 } else { 2 }
+    loop {
+        let cells = room(cols) - std.num.min(room(cols), indent)
+        let rows = measure(e, cells)
+        // A multi-digit overflow count must not cover the text it describes.
+        let needed = (if framed { 2 } else { 1 }) + "${rows.rows.len() - 1}".len()
+        if needed <= indent || cells == 0 { return move rows }
+        indent = needed
+    }
+}
+
+priv fn measure(e: Editor, cells: u64) -> Layout {
+    let layout = Layout { cells }
+    let caret = e.position()
+    let at: u64 = 0
+    loop {
+        let start = at
+        let end = at
+        let left = cells
+        let word = start
+        while at < e.text.len() {
+            let g = glyph(e, at, cells)
+            if g.kind == .Break { at = g.end; break }
+            if g.width > left && at > start {
+                // A separating space after a full row is itself a break, not
+                // a new row containing only that space. Keep it in the draft.
+                if g.kind == .Space && g.end == at + 1 && e.text.byte(at) == 32 && g.end < e.text.len() && e.text.byte(g.end) != 10 {
+                    at = g.end
+                } else if g.kind == .Word && word > start {
+                    // Move words to a fresh row before splitting long ones.
+                    at = word
+                    end = word
+                }
+                break
+            }
+            left -= std.num.min(left, g.width)
+            at = g.end
+            end = at
+            if g.kind != .Word { word = at }
+        }
+        if start <= caret { layout.active = layout.rows.len() }
+        layout.rows.push(Row { start, end })
+        // A final hard break adds an empty row. An exactly full row does not.
+        if end == e.text.len() { break }
+    }
+    layout
+}
+
+/// Pass the same field width and frame style as multiline_field.
+pub fn Editor.visual_lines(e: Editor, cols: u64, framed: bool) -> u64 {
+    layout(e, cols, framed).rows.len()
+}
+
+/// Keep the desired display column over short rows. Return false only at an
+/// outer edge, where the caller may want to navigate message history.
+pub fn Editor.move_visual(mut e: Editor, key: Key, cols: u64, framed: bool) -> bool {
+    if !(key is .Up || key is .Down) { return false }
+    let up = key is .Up
+    e.undo.typing = false
+    let layout = layout(e, cols, framed)
+    let i = layout.active
+    if (up && i == 0) || (!up && i + 1 == layout.rows.len()) { return false }
+    let column = e.column ?? std.text.str_width(shown(e, layout.rows[i].start, e.position(), layout.cells))
+    let target = if up { i - 1 } else { i + 1 }
+    let row = layout.rows[target]
+    let pos = row.start
+    let left = column
+    while pos < row.end {
+        let g = glyph(e, pos, layout.cells)
+        // The byte at a soft wrap belongs to the following row.
+        if g.width > left || (target + 1 < layout.rows.len() && g.end == layout.rows[target + 1].start) { break }
+        left -= g.width
+        pos = g.end
+    }
+    e.trailing = e.text.len() - pos
+    e.column = .Some(column)
+    true
+}
+
+pub fn Editor.move_line(mut e: Editor, up: bool) -> bool {
+    e.move_visual(if up { .Up } else { .Down }, std.u64.MAX, false)
+}

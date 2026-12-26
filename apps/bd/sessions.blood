@@ -12,6 +12,11 @@ priv fn record_queue(mut app: App, move entry: SessionEntry) {
     }
 }
 
+priv fn record_input(mut app: App, text: str, follow: bool, manual: bool) {
+    // Only the delivered Message stores the expanded body.
+    record_queue(mut app, .Queued { content: text.clone(), follow, skill: if manual { .Some(true) } else { .None } })
+}
+
 // Local UI metadata only; never sent in the provider's history.
 @derive(Copy)
 priv struct ResultInfo {
@@ -21,6 +26,7 @@ priv struct ResultInfo {
 }
 
 priv struct Journal {
+    attachments: Map<u64, u64> = Map.new()
     results: std.VecDeque<ResultInfo> = std.VecDeque.new()
     name: str = ""
     file: Option<std.sys.FileId> = .None
@@ -32,6 +38,7 @@ priv struct Journal {
 }
 
 priv fn reset_session(mut app: App) {
+    reset_drafts(mut app)
     invalidate_compaction(mut app)
     app.session = agent.Session.new(app.skills.prompt())
     update_percent(mut app)
@@ -43,7 +50,12 @@ priv fn reset_session(mut app: App) {
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum SessionEntry {
     Checkpoint { version: u64, generation: u64, boundary: u64, summary: str, usage: Option<ai.Usage> }
-    Queued { content: str, follow: bool }
+    Queued {
+        content: str
+        follow: bool
+        @std.Json(omit_empty)
+        skill: Option<bool> = .None
+    }
     Discard {}
     Message {
         role: ai.Role
@@ -51,6 +63,8 @@ priv enum SessionEntry {
         images: Vec<str>
         @std.Json(omit_empty)
         skill_command: Option<str> = .None
+        @std.Json(omit_empty)
+        attachment_at: Option<u64> = .None
     }
     Call { call_id: str, name: str, arguments: str }
     Output { call_id: str, output: str, status: Option<coding_agent.ToolStatus> = .None, truncated: bool = false }
@@ -61,12 +75,12 @@ priv fn image_url(image: ai.Image) -> str {
     "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
 }
 
-priv fn session_entry(item: ai.Item, info: Option<ResultInfo>, move skill_command: Option<str>) -> SessionEntry {
+priv fn session_entry(item: ai.Item, info: Option<ResultInfo>, move skill_command: Option<str>, attachment_at: Option<u64>) -> SessionEntry {
     match item {
         .Message(msg) => {
             let images: Vec<str> = []
             for image in msg.images { images.push(image_url(image)) }
-            .Message { role: msg.role, content: msg.content.clone(), images, skill_command }
+            .Message { role: msg.role, content: msg.content.clone(), images, skill_command, attachment_at }
         }
         .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
         .Output { call_id, output } => .Output {
@@ -120,7 +134,7 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
                 app.journal.results.pop_front()
             } else { .None }
             let index = app.journal.saved
-            let item = session_entry(app.session.history[index], info, app.skill_commands.lookup(index))
+            let item = session_entry(app.session.history[index], info, app.skill_commands.lookup(index), app.journal.attachments.remove(index))
             app.journal.saved += 1
             std.json.encode(item)
         }

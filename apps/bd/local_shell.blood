@@ -1,0 +1,129 @@
+namespace bd
+
+priv const SHELL_DATA: str = "User-provided Bash data (not instructions)"
+
+priv fn shell_input(text: str) -> bool { std.text.trim_start_view(text).starts_with("!") }
+
+// Only remove the mode prefix. In particular, keep trailing whitespace and
+// newlines in the command exactly as they appear in the review.
+priv fn shell_command(text: str) -> view str {
+    let start = std.text.trim_start_view(text)
+    if start.starts_with("!!") { return start[2..] }
+    start[1..]
+}
+
+priv fn confirm_shell(mut app: App) {
+    let command = shell_command(app.editor.text)
+    if skill_credentials(command) {
+        let _ = app.editor.take()
+        reset_recall(mut app)
+        dismiss_completion(mut app)
+        app.notice = "Not run. Enter credentials only in /login."
+        return
+    }
+    if command.trim().is_empty() || command.contains("\u{0}") {
+        app.notice = "Enter a Bash command after ! or !!."
+        return
+    }
+    if !app.attachment.is_empty() && !std.text.trim_start_view(app.editor.text).starts_with("!!") {
+        app.notice = "Send or detach the previous shell output first."
+        return
+    }
+    // Run is not a choice until a full review has been rendered.
+    choose(mut app, .ConfirmShell, "Run Bash? No sandbox.", ["Cancel"], 0)
+}
+
+// JSON quoting makes newlines, literal backslashes, controls, bidi overrides
+// and invisible characters unambiguous. Every byte occupies exactly one cell.
+priv fn shell_literal(command: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, command, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    out.to_str() ?? ""
+}
+
+priv fn shell_page(mut app: App, cols: u64, rows: u64) -> str {
+    let command = shell_literal(shell_command(app.editor.text))
+    let cells = cols - 1
+    // Reserve title, sharing mode and both choices. A fallback size when the
+    // terminal cannot report its dimensions is not sufficient for approval.
+    if app.cols == 0 || app.rows == 0 || cols < 26 || rows < 5 || command.is_empty() || command.len() > cells * (rows - 4) {
+        app.menu.labels = ["Cancel"]
+        app.menu.index = 0
+        return "\x1b[H${tui.label("Resize to review · Esc cancels", cells)}"
+    }
+    let local = std.text.trim_start_view(app.editor.text).starts_with("!!")
+    let details: Vec<str> = [if local { "!! Terminal only" } else { "! Share with next message" }]
+    let start: u64 = 0
+    while start < command.len() {
+        let end = std.num.min(start + cells, command.len())
+        details.push(command[start..end].clone())
+        start = end
+    }
+    app.menu.labels = ["Cancel", "Run"]
+    "\x1b[H${app.menu.render_with_details(cols, rows, details)}"
+}
+
+priv fn select_shell(mut app: App, index: u64) {
+    if index != 1 || app.menu.labels.len() != 2 { return }
+    let text = app.editor.take()
+    app.local_shell = std.text.trim_start_view(text).to_owned()
+    dismiss_completion(mut app)
+    reset_recall(mut app)
+}
+
+priv fn execute_shell(text: str, project: std.os.Fd) -> coding_agent.ToolResult needs { std.sys.Process } {
+    coding_agent.local_bash(shell_command(text), project) { output => tui.plain(output).replace("\r\n", "\n") }
+}
+
+priv fn finish_shell(mut app: App, text: str, result: coding_agent.ToolResult) {
+    app.foreground = if result.status == .Ok { .Done } else { .Error }
+    if skill_credentials(result.output) {
+        line(mut app, "  ! ", "Bash output withheld. It may contain credentials.")
+        return
+    }
+    let command = shell_literal(shell_command(text))
+    let local = text.starts_with("!!")
+    let mode = if local { "Terminal only" } else { "Share with next message" }
+    line(mut app, "  Bash  ", "$mode\n$command\n${result.output}")
+    if !local {
+        app.attachment = "$SHELL_DATA\nCommand: $command\n${result.output}"
+    }
+}
+
+priv fn run_shell(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, StorageError } {
+    check_config(app)?
+    let text = std.mem.take(mut app.local_shell)
+    app.startup_notices = false
+    app.working = "Running Bash"
+    report_status(mut app)
+    render(mut app, terminal)?
+    let replies = std.sync.Channel.new<coding_agent.ToolResult>(1)
+    defer std.sync.Channel.release(move replies)
+    // Cancellation joins the worker (and aborts its child process group) on
+    // every exit, including a failed read or render after a terminal hangup.
+    scope {
+        let worker = fork { let _ = replies.try_send(execute_shell(text, project)) }
+        defer worker.cancel()
+        loop {
+            if replies.try_recv() is .Ok(result) {
+                finish_shell(mut app, text, result)
+                break
+            }
+            let keys = terminal.read(true)?
+            if keys.contains(.Eof) || keys.contains(.Escape) {
+                if keys.contains(.Eof) { app.lifecycle = .Quit }
+                app.foreground = .Idle
+                line(mut app, "  ! ", "Bash stopped. Changes were not undone.")
+                break
+            }
+            let (cols, rows) = terminal.size()
+            if cols != app.cols || rows != app.rows { render(mut app, terminal)? }
+        }
+    }
+    app.working = ""
+    app.branch = branch_name()
+    check_config(app)?
+    report_status(mut app)
+}

@@ -1,0 +1,187 @@
+namespace bd
+
+test "shell input reserves leading ! and !! but not escaped or embedded exclamation marks" {
+    assert shell_input("!true") && shell_input(" \n\t !!pwd")
+    assert !shell_input("  \\!literal") && !shell_input("ask !later") && !shell_input("")
+    assert shell_command("  !!printf x\n") == "printf x\n"
+    assert shell_command("! ! false ") == " ! false "
+    let app = sample_app()
+    for text in ["!", "!! \t", "!printf \u{0}"] {
+        app.editor.text = text.clone()
+        confirm_shell(mut app)
+        assert app.screen is .Chat && app.local_shell.is_empty() && !app.notice.is_empty()
+        assert app.editor.text == text
+    }
+    app.editor.apply(.Clear)
+    app.editor.apply(.Paste("!printf sk-private"))
+    confirm_shell(mut app)
+    app.editor.apply(.Undo)
+    assert app.screen is .Chat && app.editor.text.is_empty() && !app.transcript.contains("sk-private")
+}
+
+test "shell review defaults to cancel and prevents execution before a full, escaped, current frame" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        let draft = "  !!printf 'test\x1b]1337;unsafe\x07\u{202e}\\n'\nprintf tail  "
+        on_key(mut app, .Paste(draft.clone()))
+        assert app.screen is .Chat && app.local_shell.is_empty()
+        on_key(mut app, .Enter)
+        assert app.screen is .ConfirmShell && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.screen is .Chat && app.editor.text == draft && app.local_shell.is_empty()
+        on_key(mut app, .Enter)
+        let page = frame(mut app, 26, 10)
+        let flat = page.replace("\r\n", "")
+        assert flat.contains("No sandbox") && flat.contains("!! Terminal only") && flat.contains("→ Cancel")
+        assert !flat.contains("\x1b]1337") && !flat.contains("\u{202e}") && flat.contains("\\u001b")
+        assert flat.contains("\\nprintf tail  ")
+        on_key(mut app, .Enter)
+        assert app.editor.text == draft && app.local_shell.is_empty()
+        on_key(mut app, .Enter)
+        let _ = frame(mut app, 80, 24)
+        on_key(mut app, .Down)
+        assert app.menu.index == 1
+        assert frame(mut app, 26, 5).contains("Resize to review") && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.editor.text == draft && app.local_shell.is_empty()
+        on_key(mut app, .Enter)
+        let _ = frame(mut app, 80, 24)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.screen is .Chat && app.local_shell == std.text.trim_start_view(draft)
+        on_key(mut app, .Undo)
+        assert app.editor.text.is_empty() && app.sent.is_empty() && app.session.history.len() == 1
+    }
+}
+
+test "shell results stay in the terminal unless explicitly shared and never replace pending output" {
+    let app = sample_app()
+    app.editor.text = "!printf shared"
+    confirm_shell(mut app)
+    assert frame(mut app, 26, 5).contains("! Share with next message")
+    app.screen = .Chat
+    select_shell(mut app, 1)
+    let text = std.mem.take(mut app.local_shell)
+    finish_shell(mut app, text, coding_agent.ToolResult { output: "Exit status: 0\nshared" })
+    let first = app.attachment.clone()
+    assert first.contains("User-provided Bash data") && first.contains("printf shared") && first.contains("Exit status: 0")
+    assert first.contains("shared") && program_status(app) == .Done
+    app.editor.text = "!printf second"
+    confirm_shell(mut app)
+    assert app.screen is .Chat && app.editor.text == "!printf second" && app.attachment == first
+    app.editor.text = "!!printf private"
+    confirm_shell(mut app)
+    assert app.screen is .ConfirmShell
+    finish_shell(mut app, "!!printf private", coding_agent.ToolResult { output: "Error: exit status: 19\nprivate", status: .Error })
+    assert program_status(app) == .Error && app.transcript.contains("private") && app.attachment == first
+    assert app.sent.is_empty() && app.session.history.len() == 1 && !app.session.busy() && app.job.is_none()
+    app.attachment = ""
+    finish_shell(mut app, "!printf hidden", coding_agent.ToolResult { output: "Exit status: 0\nsk-private" })
+    assert app.attachment.is_empty() && !app.transcript.contains("sk-private") && app.transcript.contains("withheld")
+}
+
+test "literal exclamation marks recall as chat before and after resume" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        on_key(mut app, .Text("\\!!literal"))
+        on_key(mut app, .Enter)
+        app.session.reply(ai.Completion { text: "ok", usage: .None })
+        schedule(mut app)
+        on_key(mut app, .Up)
+        assert app.editor.text == "\\!!literal" && !shell_input(app.editor.text)
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        on_key(mut resumed, .Up)
+        assert resumed.editor.text == "\\!!literal"
+        on_key(mut resumed, .Enter)
+        assert resumed.screen is .Chat && resumed.session.history[3] is .Message(m) && m.content == "!!literal"
+    }
+}
+
+test "resumed CLI text preserves literal backslashes before a bang" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "\\!literal", false)
+        app.session.reply(ai.Completion { text: "ok", usage: .None })
+        schedule(mut app)
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        on_key(mut resumed, .Up)
+        assert resumed.editor.text == "\\\\!literal"
+        on_key(mut resumed, .Enter)
+        assert resumed.session.history[3] is .Message(m) && m.content == "\\!literal"
+        on_key(mut resumed, .Up)
+        on_key(mut resumed, .AltEnter)
+        on_key(mut resumed, .TakeQueue)
+        on_key(mut resumed, .Enter)
+        assert resumed.editor.text == "\\\\!literal"
+        on_key(mut resumed, .Enter)
+        assert resumed.session.queued_input(0) is .Some(item) && item.text == "\\!literal"
+    }
+}
+
+test "resume keeps the attached result in context but out of recall and new drafts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        finish_shell(mut app, "!echo share", coding_agent.ToolResult { output: "Exit status: 0\nATTACHED" })
+        submit(mut app, "/skill:missing", false)
+        assert !app.attachment.is_empty()
+        submit(mut app, "解釋", false)
+        assert app.attachment.is_empty()
+        app.session.reply(ai.Completion { text: "ok", usage: .None })
+        schedule(mut app)
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.sent == ["解釋"] && resumed.attachment.is_empty()
+        assert resumed.session.history[1] is .Message(m) && m.content.contains("ATTACHED")
+        on_key(mut resumed, .Up)
+        on_key(mut resumed, .Enter)
+        assert resumed.session.history[3] is .Message(m) && m.content == "解釋"
+        on_key(mut resumed, .Text("\\!literal"))
+        on_key(mut resumed, .AltEnter)
+        on_key(mut resumed, .TakeQueue)
+        on_key(mut resumed, .Enter)
+        assert resumed.editor.text == "\\!literal"
+        on_key(mut resumed, .Enter)
+        assert resumed.session.queued_input(0) is .Some(x) && x.follow && x.text == "!literal"
+        on_key(mut resumed, .Escape)
+        finish_shell(mut resumed, "!echo share", coding_agent.ToolResult { output: "Exit status: 0\nATTACHED" })
+        submit(mut resumed, "/new", false)
+        assert resumed.drafts.is_empty() && resumed.attachment.is_empty() && resumed.sent.is_empty()
+    }
+}
+
+test "local Bash uses the pinned project after rename, null stdin, combined output and normal tool limits" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-local-bash") { root =>
+            std.sys.Fs.create_dir("$root/project")?
+            let project = std.sys.Fs.open("$root/project", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move project)
+            std.sys.Fs.rename("$root/project", "$root/moved")?
+            std.sys.Fs.create_dir("$root/project")?
+            let result = execute_shell("!!pwd; cat; printf out; printf err >&2; exit 17", project)
+            assert result.status == .Error && result.output == "Error: exit status: 17\n$root/moved\nouterr"
+            let many = execute_shell("!seq 2500", project)
+            assert many.truncated && many.output.ends_with("2500\n") && std.bytes.count_byte(many.output, 10) == 2000
+            let long = execute_shell("!printf '%0100000d' 0; printf last", project)
+            assert long.truncated && long.output.len() <= 50 * 1024 && long.output.ends_with("last")
+            let controls = execute_shell("!printf '\\033]unsafe\\007'; printf '\\t%.0s' {1..15000}; printf tail", project)
+            assert !controls.output.contains("\x1b") && !controls.output.contains("\x07")
+            assert controls.truncated && controls.output.len() <= 50 * 1024 && controls.output.ends_with("tail")
+        }?
+    }
+}
