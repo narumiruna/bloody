@@ -30,18 +30,17 @@ priv fn skill_path(path: str) -> bool {
     true
 }
 
-// Fs.Stat omits the owner. Use argv, never a shell, and match device/inode
-// as well as UID so a replacement cannot supply another file's ownership.
-priv fn owned_link(link: str, entry: std.sys.Stat, dir: std.sys.Stat) -> bool needs { std.sys.Process } {
+// Fs.Stat omits the owner. Verify both the link and its actual destination
+// against the snapshots from the descriptor-relative walk.
+priv fn owned_link(link: str, entry: std.sys.Stat, dir: std.sys.Stat) -> bool needs { std.os.Libc } {
     let uid = std.os.current_euid() ?? return false
-    let cmd = std.sys.argv_command(["/usr/bin/stat", "--format=%u:%d:%i", "--", link.clone(), "$link/."])
-    cmd.stdout = .Capture
-    cmd.timeout_ns = 500_000_000
-    let out = std.sys.Process.run(cmd) ?? return false
-    out.stdout == "$uid:${entry.dev}:${entry.inode}\n$uid:${dir.dev}:${dir.inode}\n"
+    let source = std.os.lstat(link) ?? return false
+    let target = std.os.lstat("$link/.") ?? return false
+    std.sys.stat_uid(source) == uid && std.sys.stat_uid(target) == uid &&
+        std.sys.stat_meta(source) == entry && std.sys.stat_meta(target) == dir
 }
 
-priv fn skill_root(mut pins: SkillPins, base: str, personal: bool, ids: [std.sys.FileId]) -> Option<SkillRoot> needs { std.sys.Fs, std.sys.Process } {
+priv fn skill_root(mut pins: SkillPins, base: str, personal: bool, ids: [std.sys.FileId]) -> Option<SkillRoot> needs { std.sys.Fs, std.os.Libc } {
     let path = std.path.join(base, ".agents/skills")
     if !skill_path(path) { return .None }
     let entry = std.sys.Fs.lstat(path) ?? return .None
@@ -70,7 +69,7 @@ priv fn skill_root(mut pins: SkillPins, base: str, personal: bool, ids: [std.sys
 
 // Discovery only probes directory metadata. Do not list project contents
 // until the user has decided which exact roots this process may index.
-pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: str) -> Vec<SkillRoot> needs { std.sys.Fs, std.sys.Process } {
+pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: str) -> Vec<SkillRoot> needs { std.sys.Fs, std.os.Libc } {
     let old = std.mem.replace(mut pins, SkillPins.new())
     defer old.close()
     let ids = protected_ids(config_dir) ?? return []

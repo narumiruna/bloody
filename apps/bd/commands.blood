@@ -122,7 +122,14 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     app.screen = .Chat
     let index = app.menu.index
     match screen {
-        .TrustSkills => decide_skills(mut app, index == 1)
+        .TrustSkills => {
+            if index == 0 || app.trust_next == .Some(0) { app.trust_decision = .Some(index == 1) }
+            else {
+                app.screen = .TrustSkills
+                app.menu.index = 0
+                if app.trust_next.take() is .Some(next) { app.trust_offset = next }
+            }
+        }
         .Resumes => resume_chat(mut app, index)
         .Login => begin_login(mut app, index)
         .Models => {

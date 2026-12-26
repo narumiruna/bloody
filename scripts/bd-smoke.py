@@ -460,8 +460,16 @@ def skills_round(t):
     t.expect("Access denied")
     t.close()
 
-    # Neither initial prompt may wait for a trust decision.
+    # Initial prompts must not wait for trust, even on the first key after /reload.
     before = len(t.transcript)
+    t.start(cwd, "-p", "/reload")
+    t.expect("Settings reloaded")
+    t.send("After startup reload\r")
+    _, user = skill_request(t, personal)["input"]
+    assert user["content"][0]["text"] == "After startup reload"
+    t.respond(result(message("Reload complete")))
+    t.expect("Reload complete")
+    t.close()
     t.start(cwd, "-p", "List the guides")
     initial = skill_request(t, personal)
     _, user = initial["input"]
@@ -482,8 +490,8 @@ def skills_round(t):
     assert b"smoke-body-updated" not in t.transcript and b"smoke-body-hidden" not in t.transcript
     assert b"smoke-body-latest" not in t.transcript
     entries = check_debug_log(log)
-    # Three reads and a reply, explicit turn, resumed denials and reply, then two -p turns.
-    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [1, 1, 1, 0, 0, 2, 0, 0, 0]
+    # Three reads and a reply, explicit turn, resumed denials and reply, then three -p runs.
+    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [1, 1, 1, 0, 0, 2, 0, 0, 0, 0]
     debug = log.read_text()
     for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):
         assert marker not in debug

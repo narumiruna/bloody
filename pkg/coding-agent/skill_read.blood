@@ -1,11 +1,17 @@
 namespace coding_agent
 
+pub struct SkillRead {
+    priv entry: Skill
+    priv denied: Vec<std.sys.FileId>
+}
+
 // Copy only the matching entry into the worker. A relative project read
 // never acquires an external base, and no write or edit can use this route.
-pub fn Skills.for_read(skills: Skills, call: ai.Call, approval: Approval) -> Option<Skill> {
+pub fn Skills.for_read(skills: Skills, call: ai.Call, approval: Approval) -> Option<SkillRead> {
     if call.name != "read" || skills.items.is_empty() { return .None }
     let args = arguments(call, approval) ?? return .None
     let path = args.get_view("path") ?? return .None
+    if excluded(skills, path) { return .None }
     let best: Option<Skill> = .None
     let length: u64 = 0
     for skill in skills.items {
@@ -15,7 +21,10 @@ pub fn Skills.for_read(skills: Skills, call: ai.Call, approval: Approval) -> Opt
             best = .Some(skill.clone())
         }
     }
-    move best
+    let .Some(entry) = move best else { return .None }
+    let denied: Vec<std.sys.FileId> = []
+    for root in skills.declined { denied.push(root.id) }
+    .Some(SkillRead { entry, denied })
 }
 
 priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -29,12 +38,14 @@ priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs 
     move dir
 }
 
-priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str, mut image: Option<ai.Image>, mut truncated: bool)
+priv fn read_skill(grant: SkillRead, args: Map<str, str>, config_dir: str, mut image: Option<ai.Image>, mut truncated: bool)
     -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skill = grant.entry
     let path = args.get_view("path") ?? return INVALID
     let base = std.path.parent(skill.location) ?? return INVALID
     if !skill_path(path) || !std.path.is_under_in(.Posix, path, base) { return INVALID }
     let ids = protected_ids(config_dir)?
+    for id in grant.denied { ids.push(id) }
     let dir = skill_directory(skill, ids)?
     defer std.sys.Fs.close_quiet(move dir)
     let parent = std.path.parent(path) ?? return INVALID
@@ -49,6 +60,7 @@ pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> R
     for skill in skills.items {
         if skill.name != name { continue }
         let ids = protected_ids(config_dir) ?? return .Err(SKILL_CHANGED)
+        for root in skills.declined { ids.push(root.id) }
         let dir = skill_directory(skill, ids) ?? return .Err(SKILL_CHANGED)
         defer std.sys.Fs.close_quiet(move dir)
         let fd = std.sys.Fs.open("${fd_path(dir)}/SKILL.md", .ReadNonBlockNoFollow) ?? return .Err(SKILL_CHANGED)

@@ -6,7 +6,7 @@ priv fn fixture(folder: str, meta: str, body: str = "BODY_MARKER") needs { std.s
 }
 
 test "the portable Blood skills load from a nested Git checkout with no changes to the examples" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-example") { home =>
             let pins = SkillPins.new()
             defer pins.close()
@@ -30,7 +30,7 @@ test "the portable Blood skills load from a nested Git checkout with no changes 
 }
 
 test "Git boundary, nearest first, lexical collisions, malformed YAML and manual-only skills" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-index") { home =>
             let pins = SkillPins.new()
             defer pins.close()
@@ -83,7 +83,7 @@ priv fn skill_call(skills: Skills, home: str, name: str, args: str) -> str needs
 }
 
 test "only indexed files and bundled references get an extra read grant, never writes, links or stale content" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-scope") { home =>
             let pins = SkillPins.new()
             defer pins.close()
@@ -125,8 +125,49 @@ test "only indexed files and bundled references get an extra read grant, never w
     }
 }
 
+test "a declined project nested in a personal skill gets neither a catalog entry nor an attachment grant" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-overlap") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let repo = "$home/.agents/skills/repo"
+            let project = "$repo/.agents/skills"
+            let config = "$home/.bd"
+            fixture(repo, "description: Personal")?
+            fixture("$project/hidden", "description: Declined")?
+            std.sys.Fs.create_dir("$repo/.git")?
+            std.sys.Fs.create_dir("$repo/src")?
+            std.sys.Fs.create_dir("$home/project")?
+            let roots = pins.discover("$repo/src", home, config)
+            assert roots.len() == 2 && roots[0].path == project && roots[1].personal
+            let skills = load_skills(roots.slice(1, 2), config, roots.slice(0, 1))
+            assert skills.items.len() == 1 && skills.prompt().contains("Personal")
+            assert !skills.prompt().contains("Declined") && skills.expand("hidden", "", config).is_err()
+            let request = call("read", "{\"path\":\"$project/hidden/SKILL.md\"}")
+            assert skills.for_read(request, .Yolo).is_none()
+            assert skill_call(skills, home, "read", "{\"path\":\"$repo/SKILL.md\"}")?.contains("BODY_MARKER")
+            std.sys.Fs.rename(project, "$repo/moved")?
+            assert skill_call(skills, home, "read", "{\"path\":\"$repo/moved/hidden/SKILL.md\"}")?.starts_with("Error:")
+        }?
+    }
+}
+
+test "the skill scan stops during enumeration and rejects a partial directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-budget") { path =>
+            let dir = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move dir)
+            for name in ["z", "a", "b"] { std.sys.Fs.create_dir("$path/$name")? }
+            let remaining: u64 = 2
+            assert skill_entries(dir, mut remaining).is_none() && remaining == 0
+            remaining = 3
+            assert skill_entries(dir, mut remaining) is .Some(entries) && entries.len() == 3 && remaining == 0
+        }?
+    }
+}
+
 test "personal entry symlink is checked, then its real directory is used for every read" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-personal") { home =>
             let pins = SkillPins.new()
             defer pins.close()
@@ -156,7 +197,7 @@ test "personal entry symlink is checked, then its real directory is used for eve
 }
 
 test "the catalog budget counts escaped bytes, keeps complete entries and reports skipped files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-catalog") { home =>
             let pins = SkillPins.new()
             defer pins.close()

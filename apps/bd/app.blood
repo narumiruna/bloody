@@ -14,6 +14,9 @@ priv struct App {
     skill_roots: Vec<coding_agent.SkillRoot> = []
     pending_roots: Vec<coding_agent.SkillRoot> = []
     rescan_skills: bool = false
+    trust_offset: u64 = 0
+    trust_next: Option<u64> = .None
+    trust_decision: Option<bool> = .None
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     compact: Compaction = Compaction {}
     session_ids: std.uuid.Sequence = std.uuid.Sequence {}
