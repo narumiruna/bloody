@@ -999,7 +999,8 @@ def shell_round(t):
     t.chat_frame("private-result", "Error: exit status: 7")
     assert marker.read_text() == "x"
     t.send(UP)
-    t.chat_frame("❯ !touch from-cli")  # !! never becomes history.
+    recalled = t.chat_frame(r"❯ \!touch from-cli")  # !! never becomes history.
+    assert "Enter confirm shell" not in recalled
     t.send(CLEAR)
     review("!!", "sleep 30")
     t.send(DOWN + ENTER)
