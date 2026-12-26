@@ -20,14 +20,12 @@ priv fn parse_event(mut stream: Stream, name: str, data: str) fails { Error } {
 
 priv fn feed_event(mut stream: Stream, name: str, data: str) fails { Error } {
     if stream.position_reason.is_none() {
-        parse_event(mut stream, name, data) catch {
-            Error.InvalidResponse if stream.position_reason.is_some() => return
-            _ => ?
-        }
-        return
+        let .Err(error) = try parse_event(mut stream, name, data) else { return }
+        if stream.position_reason.is_none() { fail error }
     }
-    // The reply is already invalid. Check later events in isolation only for
-    // provider stops: no text, calls or completion can reenter the stream.
+    // The reply is already invalid. A provider stop can appear later in this
+    // same snapshot or in another event. Isolate the check so no text, calls
+    // or completion can reenter the rejected stream.
     let probe = Stream {}
     let .Err(stop) = try parse_event(mut probe, name, data) else { return }
     if stop is .Refused | .ResponseFailed || (stop is .Incomplete && probe.stage == .ProviderIncomplete) {

@@ -84,24 +84,25 @@ test "ambiguous text cannot authorize a call even if the final snapshot fits the
     }
 }
 
+priv fn expect_stop(raw: str, expected: Error, issue: StreamIssue) needs { std.sys.Process } {
+    assert (try parse_stream(raw)) is .Err(e) && e == expected
+    let events = Events { stream: Stream { previewing: true } }
+    assert (try split_stream(mut events, raw)) is .Err(e) && e == expected
+    assert events.stream.result.is_none() && events.stream.preview.is_empty() && events.stream.position_reason.is_none()
+    let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
+    let dropped = try stream_curl(disconnect, raw) { _ => assert false }
+    assert dropped is .Err(f) && f.error == .TransportFailed && f.issue == .Some(issue) && f.position_reason.is_none()
+}
+
 test "ambiguous positions cannot turn a provider decision into a retryable failure" {
     let start = "${open_message(0, "m")}${open_message(1, "n")}"
     let refusal = sse(r#"{"type":"response.content_part.done","part":{"type":"refusal","refusal":"No"}}"#)
     let incomplete = sse(r#"{"type":"response.content_part.added","part":{"type":"output_text","status":"incomplete"}}"#)
     let cancelled = sse(r#"{"type":"response.output_text.done","status":"cancelled"}"#)
-    let fixtures: Vec<(str, Error, StreamIssue, StreamIssue)> = [
-        (refusal, .Refused, .Text, .Refusal),
-        (incomplete, .Incomplete, .ProviderIncomplete, .ProviderIncomplete),
-        (cancelled, .Incomplete, .ProviderIncomplete, .ProviderIncomplete)
-    ]
     provide { std.sys.SystemProcess } {
-        let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
-        for (decision, expected, stage, issue) in fixtures {
-            let raw = "$start$decision"
-            reject_stream(raw, expected, stage)
-            let dropped = try stream_curl(disconnect, raw) { _ => assert false }
-            assert dropped is .Err(f) && f.error == .TransportFailed && f.issue == .Some(issue) && f.position_reason.is_none()
-        }
+        expect_stop("$start$refusal", .Refused, .Refusal)
+        expect_stop("$start$incomplete", .Incomplete, .ProviderIncomplete)
+        expect_stop("$start$cancelled", .Incomplete, .ProviderIncomplete)
     }
 }
 
@@ -121,15 +122,20 @@ test "a position failure blocks further output but not a subsequent provider sto
         (sse(r#"{"type":"response.content_part.done","part":{"type":"refusal"}}"#), .Refused, .Refusal)
     ]
     provide { std.sys.SystemProcess } {
-        let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
-        for (stop, expected, issue) in fixtures {
-            let stopped = "$bad$late$stop"
-            assert (try parse_stream(stopped)) is .Err(e) && e == expected
-            let split = Events { stream: Stream { previewing: true } }
-            assert (try split_stream(mut split, stopped)) is .Err(e) && e == expected
-            assert split.stream.preview.is_empty() && split.stream.result.is_none()
-            let dropped = try stream_curl(disconnect, stopped) { _ => assert false }
-            assert dropped is .Err(f) && f.error == .TransportFailed && f.issue == .Some(issue) && f.position_reason.is_none()
+        for (stop, expected, issue) in fixtures { expect_stop("$bad$late$stop", expected, issue) }
+    }
+}
+
+test "an invalid annotation cannot hide a provider stop later in the same terminal event" {
+    let annotation = sse(r#"{"type":"response.output_text.annotation.added","output_index":0,"content_index":1}"#)
+    let fixtures: Vec<(str, Error, StreamIssue)> = [
+        (r#"{"type":"message","content":[{"type":"refusal","refusal":"No"}]}"#, .Refused, .Refusal),
+        (r#"{"type":"message","status":"incomplete"}"#, .Incomplete, .ProviderIncomplete),
+        (r#"{"type":"message","status":"cancelled"}"#, .Incomplete, .ProviderIncomplete)
+    ]
+    provide { std.sys.SystemProcess } {
+        for (item, expected, issue) in fixtures {
+            expect_stop("$annotation${terminal(completed("$OK_MESSAGE,$item"))}", expected, issue)
         }
     }
 }
