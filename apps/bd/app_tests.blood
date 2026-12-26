@@ -1,6 +1,6 @@
 namespace bd
 
-priv fn request_error(error: ai.Error) -> Reply { .Error(ai.StreamFailure { error }) }
+priv fn request_error(error: ai.Error) -> Reply { .Error(ai.StreamDiagnostic { error }) }
 
 test "a rolled-back preference does not claim the new value is active" {
     assert storage_message(.SettingsNotSynced).contains("restored the previous settings")

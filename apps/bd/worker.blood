@@ -11,7 +11,7 @@ priv enum Reply {
     Tool(coding_agent.ToolResult)
     Login(Result<ai.Credential, ai.Error>)
     Storage(StorageError)
-    Error(ai.StreamFailure)
+    Error(ai.StreamDiagnostic)
 }
 
 priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
@@ -24,7 +24,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
             let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            let result = try ai.respond_stream_detailed(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
+            let result = try ai.respond_stream_with_diagnostics(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
                 buffer_text(pending, delta)
             }
             match move result {
@@ -54,7 +54,9 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             if retries > 0 {
                 reason.push(if retries == 1 { " Stopped after 1 retry." } else { " Stopped after $retries retries." })
             }
-            if retry_delay(failure, 0) > 0 { reason.push(" Try again later.") }
+            if retries == MAX_RETRIES && failure.error is .InvalidResponse {
+                reason.push(" Reply validation failed. Completed tool actions were not rolled back. Check existing results before retrying.")
+            } else if retry_delay(failure, 0) > 0 { reason.push(" Try again later.") }
             stop(mut app, reason)
             .Provider(failure.error)
         }

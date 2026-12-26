@@ -1,13 +1,13 @@
 namespace bd
 
 test "model retries are bounded and distinguish a broken stream from a provider decision" {
-    let transient: Vec<ai.StreamFailure> = [
-        ai.StreamFailure { error: .Timeout }, ai.StreamFailure { error: .TransportFailed },
-        ai.StreamFailure { error: .Http { status: 408 } }, ai.StreamFailure { error: .Http { status: 429 } },
-        ai.StreamFailure { error: .Http { status: 503 } },
-        ai.StreamFailure { error: .InvalidResponse, issue: .Some(.FinalOutput) },
-        ai.StreamFailure { error: .InvalidResponse, issue: .Some(.TextMismatch) },
-        ai.StreamFailure { error: .Incomplete, issue: .Some(.UnexpectedEnd) }
+    let transient: Vec<ai.StreamDiagnostic> = [
+        ai.StreamDiagnostic { error: .Timeout }, ai.StreamDiagnostic { error: .TransportFailed },
+        ai.StreamDiagnostic { error: .Http { status: 408 } }, ai.StreamDiagnostic { error: .Http { status: 429 } },
+        ai.StreamDiagnostic { error: .Http { status: 503 } },
+        ai.StreamDiagnostic { error: .InvalidResponse, issue: .Some(.FinalOutput) },
+        ai.StreamDiagnostic { error: .InvalidResponse, issue: .Some(.TextMismatch) },
+        ai.StreamDiagnostic { error: .Incomplete, issue: .Some(.UnexpectedEnd) }
     ]
     for failure in transient {
         assert retry_delay(failure, 0) == 2 && retry_delay(failure, 1) == 4
@@ -19,15 +19,43 @@ test "model retries are bounded and distinguish a broken stream from a provider 
         .InvalidResponse, .Incomplete, .ResponseFailed, .Refused
     ]
     for error in terminal {
-        assert retry_delay(ai.StreamFailure { error }, 0) == 0
+        assert retry_delay(ai.StreamDiagnostic { error }, 0) == 0
         assert !explain(error).contains("Error.")
     }
     for issue in [ai.StreamIssue.Refusal, .ProviderIncomplete] {
-        assert retry_delay(ai.StreamFailure { error: .TransportFailed, issue: .Some(issue) }, 0) == 0
-        assert retry_delay(ai.StreamFailure { error: .Timeout, issue: .Some(issue) }, 0) == 0
+        assert retry_delay(ai.StreamDiagnostic { error: .TransportFailed, issue: .Some(issue) }, 0) == 0
+        assert retry_delay(ai.StreamDiagnostic { error: .Timeout, issue: .Some(issue) }, 0) == 0
     }
     for issue in [ai.StreamIssue.History, .HttpStatus] {
-        assert retry_delay(ai.StreamFailure { error: .InvalidResponse, issue: .Some(issue) }, 0) == 0
+        assert retry_delay(ai.StreamDiagnostic { error: .InvalidResponse, issue: .Some(issue) }, 0) == 0
+    }
+}
+
+test "position diagnostics are optional and limited to model validation failures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "private question", false)
+        let failure = ai.StreamDiagnostic {
+            error: .InvalidResponse, issue: .Some(.TextPosition), position_reason: .Some(.NoUniqueMessage)
+        }
+        let trace = Trace { operation: .Model, retry_after_ms: .Some(retry_delay(failure, 0) * 1000) }
+        let reply = Reply.Error(failure)
+        trace_reply(mut trace, reply)
+        let retry = debug_line(app, .Finish { trace, outcome: .Provider(failure.error) })
+        assert retry.retry_after_ms == .Some(2000) && retry.position_reason == .Some(.NoUniqueMessage)
+        trace.retry_after_ms = .None
+        let outcome = receive(mut app, move reply, MAX_RETRIES)
+        assert app.transcript.contains("Reply validation failed") && app.transcript.contains("not rolled back")
+        assert app.transcript.contains("Check existing results") && !app.transcript.contains("Try again later")
+        let entry = debug_line(app, .Finish { trace, outcome })
+        assert entry.error == "invalid_response" && entry.issue == .Some(.TextPosition) && entry.retry_after_ms.is_none()
+        let json = std.json.encode(entry)
+        assert json.contains(r#""position_reason":"no_unique_message""#) && !json.contains("private")
+        trace.position_reason = .None
+        assert !std.json.encode(debug_line(app, .Finish { trace, outcome })).contains("position_reason")
+        let compact = Trace { operation: .Compact(.Manual) }
+        let summary = debug_line(app, .Finish { trace: compact, outcome })
+        assert summary.error == "invalid_response" && summary.issue.is_none() && summary.position_reason.is_none()
     }
 }
 
@@ -38,7 +66,7 @@ test "text failures identify the failed check without logging the reply or queue
         submit(mut app, "private steer", false)
         preview_reply(mut app, "private preview")
         let trace = Trace { operation: .Model }
-        let reply = Reply.Error(ai.StreamFailure { error: .InvalidResponse, issue: .Some(.TextMismatch) })
+        let reply = Reply.Error(ai.StreamDiagnostic { error: .InvalidResponse, issue: .Some(.TextMismatch) })
         trace_reply(mut trace, reply)
         let outcome = receive(mut app, move reply, 3)
         assert app.transcript.contains("reply text changed") && app.transcript.contains("not sent  private steer")
@@ -53,7 +81,7 @@ test "the final error names the failed validation step, stops the turn and logs 
         submit(mut app, "private question", false)
         submit(mut app, "private follow-up", true)
         let trace = Trace { operation: .Model }
-        let reply = Reply.Error(ai.StreamFailure { error: .InvalidResponse, issue: .Some(.ToolCall) })
+        let reply = Reply.Error(ai.StreamDiagnostic { error: .InvalidResponse, issue: .Some(.ToolCall) })
         trace_reply(mut trace, reply)
         let outcome = receive(mut app, move reply, 3)
         assert app.transcript.contains("could not verify a tool call") && app.transcript.contains("Stopped after 3 retries")
