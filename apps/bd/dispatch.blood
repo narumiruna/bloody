@@ -30,6 +30,14 @@ priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: st
                 if e.kind != .NotFound { return .None }
                 let parent = std.sys.Fs.stat_fd(dir) ?? return .None
                 let id = parent.file_id() ?? return .None
+                // Without an inode, do not guess how a filesystem handles
+                // Unicode, trailing dots/spaces or generated DOS short names.
+                for j in i..parts.len() {
+                    let part = parts[j]
+                    if !std.text.is_ascii(part) || part.ends_with(".") || part.ends_with(" ") || part.contains("~") {
+                        return .None
+                    }
+                }
                 let suffix = std.text.join(parts.slice(i, parts.len()), "/")
                 return .Some(MutationTarget { id, suffix: std.text.ascii_lower_str(suffix) })
             }
@@ -49,9 +57,6 @@ priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: st
 priv fn conflicts(paths: [MutationTarget], target: MutationTarget) -> bool {
     for path in paths {
         if path.id != target.id { continue }
-        // Missing names have no inode. Use folded ASCII keys and serialize
-        // uncertain Unicode equivalences under the same directory.
-        if !std.text.is_ascii(path.suffix) || !std.text.is_ascii(target.suffix) { return true }
         if path.suffix == target.suffix || std.path.is_under_in(.Posix, path.suffix, target.suffix) ||
             std.path.is_under_in(.Posix, target.suffix, path.suffix) { return true }
     }

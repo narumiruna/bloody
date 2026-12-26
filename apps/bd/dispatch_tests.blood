@@ -75,12 +75,16 @@ test "absolute paths and file versus directory targets block conflicting mutatio
     }
 }
 
-test "missing filenames that can alias on case-insensitive filesystems are never dispatched together" {
+test "missing paths with ambiguous spellings are never dispatched together" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-case") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
-            for (a, b) in [("Report.txt", "report.txt"), ("Dir/Note", "dir/note"), ("Straße", "STRASSE")] {
+            for (a, b) in [
+                ("Report.txt", "report.txt"), ("Dir/Note", "dir/note"), ("Straße", "STRASSE"),
+                ("report.", "report"), ("dir/note", "dir.../note"), ("report ", "report"),
+                ("Long report.txt", "LONGRE~1.TXT")
+            ] {
                 let app = sample_app()
                 submit(mut app, "tools", false)
                 let edit = ai.Call { call_id: "a", name: "edit", arguments: "{\"path\":\"$a\",\"old_text\":\"a\",\"new_text\":\"b\"}" }
