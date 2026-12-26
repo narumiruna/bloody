@@ -87,22 +87,33 @@ priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
     row
 }
 
-priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str) -> Outcome {
+priv fn preview_tools(mut app: App) {
+    let .Some(first) = app.active else { return }
+    if app.siblings.is_empty() {
+        app.transcript.preview_activity(activity_row(first, true), first.literal)
+        return
+    }
+    let details = if first.skip { "Skipping: ${first.literal}" } else { first.literal.clone() }
+    for i in 0..app.siblings.len() {
+        if app.siblings.get(i) is .Some(a) {
+            details.push(if a.skip { "\n  … Skipping: " } else { "\n  … " })
+            details.push(a.literal)
+        }
+    }
+    let row = tui.ToolRow { label: "${app.siblings.len() + 1} tools · Ctrl+O details" }
+    app.transcript.preview_activity(move row, details)
+}
+
+priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, status: coding_agent.ToolStatus = .Ok,
+    truncated: bool = false) -> Outcome {
     let row = activity_row(a, false)
     let result: Outcome = .Ok
-    if output == agent.INTERRUPTED { row.status = .Interrupted; result = .Cancelled }
-    else if (row.bash && output.starts_with("Skipped by model: ")) || output == "Skipped: the user changed the task." ||
-            output == SKIP_FAILED || output == SKIP_BUDGET {
-        row.status = .Skipped
-        result = .Skipped
-    } else if output.starts_with("Error:") {
-        row.status = .Failed
-        result = .ToolError
-    } else if output.contains("\n[output truncated: middle omitted]\n") {
+    if status == .Interrupted { row.status = .Interrupted; result = .Cancelled }
+    else if status == .Skipped { row.status = .Skipped; result = .Skipped }
+    else if status == .Error { row.status = .Failed; result = .ToolError }
+    else if truncated {
         row.status = .Warning
-        row.note = "output truncated"
-    } else if output.starts_with("Warning:") {
-        row.status = .Warning
+        if a.tool != "Read" { row.note = "output truncated" }
     }
     if row.note.is_empty() && row.status != .Success && row.status != .Interrupted {
         let first = output[0..output.find("\n") ?? output.len()]
@@ -129,7 +140,8 @@ priv fn show_undispatched(mut app: App, before: u64) {
     for i in before..history.len() {
         if at >= first || !(history[i] is .Output { .. }) { break }
         if history[at] is .Call(call) && history[i] is .Output { output, .. } {
-            completed(mut app.transcript, activity(call, app.settings.approval), output)
+            let status: coding_agent.ToolStatus = if output == agent.INTERRUPTED { .Interrupted } else { .Skipped }
+            completed(mut app.transcript, activity(call, app.settings.approval), output, status)
         }
         at += 1
     }

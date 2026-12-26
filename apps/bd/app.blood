@@ -23,6 +23,8 @@ priv struct App {
     session_ids: std.uuid.Sequence = std.uuid.Sequence {}
     journal: Journal = Journal {}
     screen: Screen = .Chat
+    foreground: Foreground = .Idle
+    reported: Option<ProgramStatus> = .None
     editor: tui.Editor = tui.Editor.new()
     sent: Vec<str> = []
     history_offset: u64 = 0
@@ -45,8 +47,9 @@ priv struct App {
     cols: u64 = 0
     rows: u64 = 0
     suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
-    batch: Option<Batch> = .None
+    action_failed: bool = false
     active: Option<Activity> = .None
+    siblings: std.VecDeque<Activity> = std.VecDeque.new()
     turn_start: Option<u64> = .None
     elapsed: u64 = 0
     last_tick: u64 = 0
@@ -76,9 +79,8 @@ priv fn line(mut app: App, label: str, text: str) {
     app.transcript.dismiss_preview()
     if label == "› " { app.transcript.push_prompt(text) }
     else { app.transcript.push(label, text) }
-    if app.active is .Some(display) {
-        app.transcript.preview_activity(activity_row(display, true), display.literal)
-    } else if !app.streaming.is_empty() {
+    if app.active.is_some() { preview_tools(mut app) }
+    else if !app.streaming.is_empty() {
         app.transcript.append_preview(ASSISTANT, app.streaming)
     }
 }
@@ -89,12 +91,17 @@ priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, 
     app.menu = tui.Menu { title: title.clone(), labels, index }
 }
 
-priv fn stop(mut app: App, reason: str) {
+@derive(Copy)
+priv enum StopCause { Failed, Cancelled }
+
+priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
+    app.foreground = if cause is .Cancelled { .Idle } else { .Error }
     app.compact.waiting = false
     app.turn_start = .None
     app.elapsed = 0
-    app.batch = .None
+    app.action_failed = false
     app.active = .None
+    app.siblings = std.VecDeque.new()
     app.transcript.follow()
     app.transcript.dismiss_preview()
     if !app.streaming.is_empty() {

@@ -12,7 +12,16 @@ priv fn record_queue(mut app: App, move entry: SessionEntry) {
     }
 }
 
+// Local UI metadata only; never sent in the provider's history.
+@derive(Copy)
+priv struct ResultInfo {
+    at: u64
+    status: coding_agent.ToolStatus
+    truncated: bool
+}
+
 priv struct Journal {
+    results: std.VecDeque<ResultInfo> = std.VecDeque.new()
     name: str = ""
     file: Option<std.sys.FileId> = .None
     saved: u64 = 0
@@ -43,7 +52,7 @@ priv enum SessionEntry {
         skill_command: Option<str> = .None
     }
     Call { call_id: str, name: str, arguments: str }
-    Output { call_id: str, output: str }
+    Output { call_id: str, output: str, status: Option<coding_agent.ToolStatus> = .None, truncated: bool = false }
     ImageOutput { call_id: str, output: str, image: str }
 }
 
@@ -51,7 +60,7 @@ priv fn image_url(image: ai.Image) -> str {
     "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
 }
 
-priv fn session_entry(item: ai.Item, move skill_command: Option<str>) -> SessionEntry {
+priv fn session_entry(item: ai.Item, info: Option<ResultInfo>, move skill_command: Option<str>) -> SessionEntry {
     match item {
         .Message(msg) => {
             let images: Vec<str> = []
@@ -59,7 +68,11 @@ priv fn session_entry(item: ai.Item, move skill_command: Option<str>) -> Session
             .Message { role: msg.role, content: msg.content.clone(), images, skill_command }
         }
         .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
-        .Output { call_id, output } => .Output { call_id: call_id.clone(), output: output.clone() }
+        .Output { call_id, output } => .Output {
+            call_id: call_id.clone(), output: output.clone()
+            status: if info is .Some(i) { .Some(i.status) } else { .None }
+            truncated: if info is .Some(i) { i.truncated } else { false }
+        }
         .ImageOutput { call_id, output, image } => .ImageOutput {
             call_id: call_id.clone(), output: output.clone(), image: image_url(image)
         }
@@ -102,8 +115,11 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
             i += 1
             std.json.encode(events[i - 1].entry)
         } else {
+            let info: Option<ResultInfo> = if app.journal.results.front() is .Some(r) && r.at == app.journal.saved {
+                app.journal.results.pop_front()
+            } else { .None }
             let index = app.journal.saved
-            let item = session_entry(app.session.history[index], app.skill_commands.lookup(index))
+            let item = session_entry(app.session.history[index], info, app.skill_commands.lookup(index))
             app.journal.saved += 1
             std.json.encode(item)
         }

@@ -77,9 +77,8 @@ priv fn skill_call(skills: Skills, home: str, name: str, args: str) -> str needs
     let project = std.sys.Fs.open("$home/project", .Read)?
     defer std.sys.Fs.close_quiet(move project)
     let request = call(name, args)
-    let image: Option<ai.Image> = .None
-    let truncated = false
-    Approval.Yolo.execute_with_status(request, project, "$home/.bd", mut image, mut truncated, skills.for_read(request, .Yolo))
+    let result = Approval.Yolo.run(request, project, "$home/.bd", skills.for_read(request, .Yolo))
+    text_output(result.status, move result.output)
 }
 
 test "only indexed files and bundled references get an extra read grant, never writes, links or stale content" {

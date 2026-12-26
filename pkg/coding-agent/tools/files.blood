@@ -22,48 +22,42 @@ priv fn protected(stat: std.sys.Stat, ids: [std.sys.FileId]) -> bool {
     false
 }
 
-priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str, mut image: Option<ai.Image>, mut truncated: bool) -> str
+priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) -> ToolResult
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = args.get("path") ?? return INVALID
+    let path = args.get("path") ?? return failed(INVALID.clone())
     if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.ends_with("/") || path.ends_with("/.") {
-        return "Error: invalid file path."
+        return failed("Error: invalid file path.")
     }
-    if path.split_views("/").contains("..") { return "Error: use a path without '..'." }
+    if path.split_views("/").contains("..") { return failed("Error: use a path without '..'.") }
     // The name is for policy checks only. All I/O starts from the session's pinned directory.
     let root = std.sys.Fs.read_link(anchor)?
     let full = std.path.normalize(std.path.join(root, path))
     let config = std.sys.Fs.resolve(config_dir)?
     let ids = protected_ids(config_dir)?
     if !std.path.is_under_in(.Posix, full, root) || full == config || std.path.is_under_in(.Posix, full, config) {
-        return "Error: path outside the project or in the protected bd directory."
+        return failed("Error: path outside the project or in the protected bd directory.")
     }
 
-    let relative = std.path.relative(root, full)
-    let dir = walk_dir(anchor, std.path.parent(relative) ?? ".", ids, name == "write")?
-    defer std.sys.Fs.close_quiet(move dir)
-    let leaf = std.path.file_name(relative) ?? return INVALID
-    let file = "/proc/self/fd/${dir.borrow().raw_fd()}/$leaf"
-    apply_file(name, args, file, ids, mut image, mut truncated)?
-}
-
-// Walk one component at a time from an open directory. Never re-resolve an
-// earlier component after checking it, even for read-only skill directories.
-priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], create: bool = false) -> std.os.Fd
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // On Linux, use the open directory to look up just one component at a time.
+    // A symlink swapped in for an earlier component cannot redirect later operations.
+    let parts = std.path.relative(root, full).split("/")
     let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
-    errdefer std.sys.Fs.close_quiet(move dir)
-    if protected(std.sys.Fs.stat_fd(dir)?, ids) { fail std.sys.io(.Denied, anchor) }
-    for part in relative.split_views("/") {
-        if part == "." || part.is_empty() { continue }
-        if part == ".." { fail std.sys.io(.Denied, relative) }
-        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/$part"
-        if create && !std.sys.Fs.exists(parent)? { std.sys.Fs.create_dir(parent)? }
+    defer std.sys.Fs.close_quiet(move dir)
+    if protected(std.sys.Fs.stat_fd(dir)?, ids) { return failed(NOT_REGULAR.clone()) }
+    for i in 0..parts.len() - 1 {
+        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[i]}"
+        if name == "write" && !std.sys.Fs.exists(parent)? {
+            if std.tasks.scope_cancelled() { return interrupted() }
+            // A sibling write can create the same directory first. Always check the opened fd.
+            if (try std.sys.Fs.create_dir(parent)) is .Err(e) && e.kind != .Exists { fail e }
+        }
         let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
         std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
         let stat = std.sys.Fs.stat_fd(dir)?
-        if stat.kind != .Dir || protected(stat, ids) { fail std.sys.io(.Denied, parent) }
+        if stat.kind != .Dir || protected(stat, ids) { return failed(NOT_REGULAR.clone()) }
     }
-    move dir
+    let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
+    apply_file(name, args, file, ids)?
 }
 
 priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
@@ -74,113 +68,47 @@ priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
     .None
 }
 
-priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], mut image: Option<ai.Image>, mut truncated: bool,
-    expected: Option<std.sys.Stat> = .None) -> str
+priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], expected: Option<std.sys.Stat> = .None) -> ToolResult
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if name != "write" || std.sys.Fs.exists(file)? {
         let stat = std.sys.Fs.lstat(file)?
-        if stat.kind != .File || stat.nlink != 1 || protected(stat, ids) { return NOT_REGULAR }
+        if stat.kind != .File || stat.nlink != 1 || protected(stat, ids) { return failed(NOT_REGULAR.clone()) }
     }
     if name == "write" {
-        let content = args.get_view("content") ?? return INVALID
+        let content = args.get_view("content") ?? return failed(INVALID.clone())
+        if std.tasks.scope_cancelled() { return interrupted() }
         std.sys.write_text(file, content)?
-        return "Wrote ${content.len()} bytes."
+        return ToolResult { output: "Wrote ${content.len()} bytes." }
     }
     let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let snapshot = std.sys.Fs.stat_fd(fd)?
-    if snapshot.kind != .File || snapshot.nlink != 1 || protected(snapshot, ids) { return NOT_REGULAR }
-    if expected.is_some() && expected != .Some(snapshot) { return SKILL_CHANGED }
-    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?
-    if expected.is_some() && std.sys.Fs.stat_fd(fd)? != snapshot { return SKILL_CHANGED }
-    if image_format(bytes) is .Some(format) {
-        if name != "read" { return "Error: expected UTF-8 text." }
-        // Reserve space for base64 expansion and history in the 8 MiB request.
-        if (bytes.len() + 2) / 3 * 4 > 4608 * 1024 { return "Error: image exceeds 4.5 MiB after base64 encoding." }
-        image = .Some(ai.Image { format, data: std.bytes.Bytes.into_vec(move bytes) })
-        let path = args.get_view("path") ?? return INVALID
-        return "Read image file $path [${format.mime()}]"
-    }
-    let text = bytes.to_str() ?? return "Error: expected UTF-8 text or a supported image."
+    if snapshot.kind != .File || snapshot.nlink != 1 || protected(snapshot, ids) { return failed(NOT_REGULAR.clone()) }
+    if expected.is_some() && expected != .Some(snapshot) { return failed(SKILL_CHANGED.clone()) }
     if name == "read" {
-        let prefix = if text.starts_with("Error:") { "File contents:\n" } else { "" }
-        if args.contains("offset") || args.contains("limit") || text.len() + prefix.len() > OUTPUT_LIMIT {
-            let offset = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return INVALID
-            let limit = if args.get_view("limit") is .Some(raw) { std.num.parse_u64(raw) ?? return INVALID } else { FILE_LIMIT }
-            return read_lines(text, offset, limit, mut truncated)
-        }
-        // Keep a successful read distinct from a tool error in the terminal.
-        if !prefix.is_empty() { return "$prefix$text" }
-        return move text
+        let result = read_file(fd, snapshot.len, args)?
+        if std.sys.Fs.stat_fd(fd)? != snapshot { return failed(CHANGED.clone()) }
+        return move result
     }
+    if snapshot.len > FILE_LIMIT { return failed("Error: edit requires a UTF-8 file of at most 8 MiB.") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?
+    if image_format(bytes).is_some() { return failed("Error: expected UTF-8 text.") }
+    let text = std.bytes.Bytes.into_str(move bytes) ?? return failed("Error: expected UTF-8 text.")
     edit_file(file, text, args, snapshot)?
 }
 
-// Scan byte boundaries without allocating a list of lines. Keep original line endings.
-priv fn read_lines(text: str, offset: u64, limit: u64, mut truncated: bool) -> str {
-    truncated = false
-    let total: u64 = 0
-    let pos: u64 = 0
-    let start: u64 = 0
-    let end: u64 = 0
-    let last: u64 = 0
-    while pos < text.len() {
-        total += 1
-        if total == offset { start = pos }
-        pos = match text.find_sub_in(pos, text.len(), "\n") {
-            .Some(at) => at + 1
-            .None => text.len()
-        }
-        if total >= offset && total - offset < limit { end = pos; last = total }
-    }
-    if offset > total { return "No lines at offset $offset ($total lines total)." }
-    let header = "Lines $offset–$last of $total\n"
-    if header.len() + end - start <= OUTPUT_LIMIT { return "$header${text[start..end]}" }
-
-    // Only overflow needs a second pass. Reserve room for the longest possible
-    // page header before choosing a complete line boundary.
-    let reserve = page_header(offset, last, total).len()
-    let stop = text.floor_char_boundary(start + OUTPUT_LIMIT - reserve)
-    pos = start
-    let next = offset
-    while text.find_sub_in(pos, stop, "\n") is .Some(at) {
-        pos = at + 1
-        next += 1
-    }
-    if pos > start {
-        truncated = true
-        return "${page_header(offset, next - 1, total)}${text[start..pos]}"
-    }
-    // A line offset cannot address the middle of a line. Show both ends of
-    // this line only, and never suggest retrying the same offset.
-    let first_end = match text.find_sub_in(start, end, "\n") {
-        .Some(at) => at + 1
-        .None => end
-    }
-    let note = if offset < last { " Continue with offset=${offset + 1}." } else { "" }
-    let compact = "Warning: line $offset of $total.$note\n"
-    if compact.len() + first_end - start <= OUTPUT_LIMIT {
-        truncated = first_end < end
-        return "$compact${text[start..first_end]}"
-    }
-    let warning = "Warning: line $offset of $total truncated (256 KiB limit).$note\n"
-    let preview = bounded(text[start..first_end].clone(), mut truncated, OUTPUT_LIMIT - warning.len())
-    "$warning$preview"
-}
-
-priv fn page_header(offset: u64, last: u64, total: u64) -> str {
-    "Warning: output truncated (256 KiB). Continue with offset=${last + 1}.\nLines $offset–$last of $total\n"
-}
-
-priv fn edit_file(file: str, text: str, args: Map<str, str>, snapshot: std.sys.Stat) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn edit_file(file: str, text: str, args: Map<str, str>, snapshot: std.sys.Stat) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
     let edits: Vec<Change> = if args.get_view("edits") is .Some(raw) {
-        std.json.decode<Vec<Change>>(raw) ?? return INVALID
+        std.json.decode<Vec<Change>>(raw) ?? return failed(INVALID.clone())
     } else {
-        [Change { old_text: args.get("old_text") ?? return INVALID, new_text: args.get("new_text") ?? return INVALID }]
+        [Change { old_text: args.get("old_text") ?? return failed(INVALID.clone()), new_text: args.get("new_text") ?? return failed(INVALID.clone()) }]
     }
-    if edits.is_empty() { return "Error: edits must contain at least one replacement.\nNo changes were written." }
+    if edits.is_empty() { return failed("Error: edits must contain at least one replacement.\nNo changes were written.") }
     let spans: Vec<Span> = []
-    if validate_edits(text, edits, mut spans) is .Some(error) { return error }
+    if validate_edits(text, edits, mut spans) is .Some(error) {
+        if std.tasks.scope_cancelled() { return interrupted() }
+        return failed(move error)
+    }
     let replacement = std.bytes.Bytes.new()
     let pos: u64 = 0
     for span in spans {
@@ -189,7 +117,7 @@ priv fn edit_file(file: str, text: str, args: Map<str, str>, snapshot: std.sys.S
         pos = span.end
     }
     replacement.push_str_range(text, pos, text.len() - pos)
-    if replacement.len() > FILE_LIMIT { return "Error: edit would exceed 8 MiB.\nNo changes were written." }
+    if replacement.len() > FILE_LIMIT { return failed("Error: edit would exceed 8 MiB.\nNo changes were written.") }
     let staged = std.sys.AtomicFile.create(file, (snapshot.mode & 0o777).to_u32())?
     let current = try {
         staged.write_all(replacement)?
@@ -200,10 +128,14 @@ priv fn edit_file(file: str, text: str, args: Map<str, str>, snapshot: std.sys.S
             fail e
         }
     }
+    if std.tasks.scope_cancelled() {
+        std.sys.AtomicFile.abort(move staged)
+        return interrupted()
+    }
     if current != snapshot {
         std.sys.AtomicFile.abort(move staged)
-        return "Error: file changed since it was read. Read it again before editing.\nNo changes were written."
+        return failed("Error: file changed since it was read. Read it again before editing.\nNo changes were written.")
     }
     std.sys.AtomicFile.commit(move staged)?
-    if edits.len() == 1 { "Edited one match." } else { "Edited ${edits.len()} matches." }
+    ToolResult { output: if edits.len() == 1 { "Edited one match." } else { "Edited ${edits.len()} matches." } }
 }

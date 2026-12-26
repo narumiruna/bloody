@@ -1,0 +1,106 @@
+namespace bd
+
+test "OSC 7501 reports replace the entire root record only on transitions" {
+    let app = sample_app()
+    let states: Vec<(ProgramStatus, str)> = [
+        (.Idle, "idle"), (.Auth, "blocked:kind=auth"), (.Working, "working"),
+        (.Done, "done"), (.Error, "error"), (.Idle, "idle")
+    ]
+    for (state, fields) in states {
+        let report = status_report(mut app, state)
+        assert report == "\x1b]7501;state=$fields:app=bd\x1b\\" && report.len() < 4096
+        assert status_report(mut app, state).is_empty()
+    }
+}
+
+test "program status waits for the whole queue and retains the final result until input" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        assert program_status(app) == .Idle
+        submit(mut app, "first", false)
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. }) && program_status(app) == .Working
+        submit(mut app, "steer", false)
+        submit(mut app, "follow-up", true)
+        for _ in 0..2 {
+            receive(mut app, .Model(ai.Completion { text: "reply", usage: .None }))
+            assert program_status(app) == .Working
+            schedule(mut app)
+            assert app.job.take() is .Some(.Model { .. }) && program_status(app) == .Working
+        }
+        receive(mut app, .Model(ai.Completion { text: "finished", usage: .None }))
+        schedule(mut app)
+        assert app.job.is_none() && program_status(app) == .Done
+        schedule(mut app)
+        assert program_status(app) == .Done
+        on_key(mut app, .Text("continue"))
+        assert program_status(app) == .Idle
+        on_key(mut app, .Enter)
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        receive(mut app, .Error(.Http { status: 403 }))
+        schedule(mut app)
+        assert program_status(app) == .Error
+        submit(mut app, "retry", false)
+        assert program_status(app) == .Working
+        on_key(mut app, .Interrupt)
+        assert program_status(app) == .Idle
+    }
+}
+
+test "program status stays working as a group of tools returns each result" {
+    provide { std.sys.Host } {
+        let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let app = sample_app()
+        submit(mut app, "read files", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        let calls: Vec<ai.Call> = []
+        for id in ["a", "b"] {
+            calls.push(ai.Call { name: "read", call_id: id.clone(), arguments: r#"{"path":"file"}"# })
+        }
+        receive(mut app, .Model(ai.Completion { text: "", calls, usage: .None }))
+        schedule(mut app)
+        let .Some(first) = app.job.take() else { assert false; return }
+        let group = dispatch(app.session, move first, project)
+        assert group.len() == 2
+        for _ in group {
+            receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: missing", status: .Error }))
+            assert program_status(app) == .Working
+        }
+        schedule(mut app)
+        assert app.job is .Some(.Model { .. }) && program_status(app) == .Working
+    }
+}
+
+test "program status only blocks for interactive login and never includes credentials" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        app.binding = .None
+        submit(mut app, "unsigned", false)
+        assert program_status(app) == .Idle
+        submit(mut app, "/settings", false)
+        assert program_status(app) == .Idle
+        on_key(mut app, .Enter)
+        assert app.screen is .Login && program_status(app) == .Auth
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Text("invalid-secret"))
+        assert app.screen is .ApiKey && program_status(app) == .Auth
+        on_key(mut app, .Enter)
+        assert program_status(app) == .Error
+        submit(mut app, "/login", false)
+        on_key(mut app, .Enter)
+        assert app.screen is .Callback && program_status(app) == .Auth
+        on_key(mut app, .Escape)
+        assert program_status(app) == .Idle
+        submit(mut app, "/login", false)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Text("redirect"))
+        on_key(mut app, .Enter)
+        assert program_status(app) == .Working
+        on_key(mut app, .Eof)
+        assert app.quit && program_status(app) == .Idle
+    }
+}

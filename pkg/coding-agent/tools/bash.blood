@@ -5,22 +5,24 @@ priv fn bash_error(kind: std.sys.IoKind) -> str {
     else { "Error: bash process I/O failed." }
 }
 
-priv fn bash_output(header: str, out: [u8], mut truncated: bool) -> str {
-    bounded("$header\n${std.text.from_utf8_lossy(out)}", mut truncated)
+priv fn bash_output(header: str, out: [u8], status: ToolStatus) -> ToolResult {
+    bounded("$header\n${std.text.from_utf8_lossy(out)}", status)
 }
 
-priv fn bash(command: str, root: str, timeout_ns: u64, mut truncated: bool) -> str needs { std.sys.Process } {
-    if command.is_empty() || command.contains("\u{0}") { return INVALID }
+priv fn bash(command: str, root: str, timeout_ns: u64) -> ToolResult needs { std.sys.Process } {
+    if command.is_empty() || command.contains("\u{0}") { return failed(INVALID.clone()) }
     let cmd = std.sys.argv_command(["/bin/bash", "-c", "--", command.clone()])
     cmd.cwd = root.clone()
     cmd.timeout_ns = timeout_ns
     let options = std.sys.SpawnOptions.piped() // Own process group; abort kills the group and reaps the child.
     options.stdin = .Null
     options.stderr = .MergeStdout
-    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return bash_error(e.kind) }
+    if std.tasks.scope_cancelled() { return interrupted() }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return failed(bash_error(e.kind)) }
     let out = std.bytes.Bytes.new()
     try {
         while child.read_stdout_some(mut out)? > 0 {
+            if std.tasks.scope_cancelled() { child.abort(); return interrupted() }
             // Drain both streams to completion. Compact in batches, keeping
             // enough on either side for bounded() to trim at UTF-8 boundaries.
             if out.len() > 2 * OUTPUT_LIMIT {
@@ -32,15 +34,15 @@ priv fn bash(command: str, root: str, timeout_ns: u64, mut truncated: bool) -> s
     } catch {
         e => {
             child.abort()
-            return bash_output(bash_error(e.kind), out, mut truncated)
+            return bash_output(bash_error(e.kind), out, .Error)
         }
     }
-    let status = try { child.wait()? } catch { e => return bash_output(bash_error(e.kind), out, mut truncated) }
+    let status = try { child.wait()? } catch { e => return bash_output(bash_error(e.kind), out, .Error) }
     let header = match status {
         .Code(0) => "Exit status: 0"
         .Code(code) => "Error: exit status: $code"
         .Signal(number) => "Error: killed by signal $number"
         .Unknown => "Error: unknown exit status"
     }
-    bash_output(header, out, mut truncated)
+    bash_output(header, out, if status is .Code(0) { .Ok } else { .Error })
 }

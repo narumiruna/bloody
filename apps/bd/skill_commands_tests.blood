@@ -54,7 +54,7 @@ test "skill completion keeps built-ins first, clips long labels and includes man
         defer std.r#test.TempDir.close_quiet(move home)
         let app = skill_command_app(home.path())?
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels.slice(0, 8) == ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/compact", "/new"]
+        assert app.suggestions.labels.slice(0, 8) == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"]
         on_key(mut app, .Text("skill:"))
         assert app.suggestions.labels.len() == 2
         on_key(mut app, .Text("check-w"))
@@ -157,7 +157,7 @@ test "the model receives one expansion; the picker, transcript and recall restor
         std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "---\ndescription: New index\n---\nREPLACED_BODY\n")?
         let roots = pins.discover(app.cwd, app.home, app.dir)
         app.skills = coding_agent.load_skills(roots, app.dir)
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         assert app.screen is .Resumes && app.menu.labels[0].contains("/skill:check task-list") && !app.menu.labels[0].contains("PACKAGE_BODY")
         on_key(mut app, .Enter)
         assert app.session.next() is .Idle && app.session.queued() == 0 && app.job.is_none()

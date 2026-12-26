@@ -24,6 +24,25 @@ pub fn SkillPins.close(move pins: SkillPins) needs { std.sys.Fs } {
 
 priv fn fd_path(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
 
+// Walk one component at a time from an open directory. Never re-resolve an
+// earlier component after checking it, even for read-only skill directories.
+priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId]) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    if protected(std.sys.Fs.stat_fd(dir)?, ids) { fail std.sys.io(.Denied, anchor) }
+    for part in relative.split_views("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." { fail std.sys.io(.Denied, relative) }
+        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/$part"
+        let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
+        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
+        let stat = std.sys.Fs.stat_fd(dir)?
+        if stat.kind != .Dir || protected(stat, ids) { fail std.sys.io(.Denied, parent) }
+    }
+    move dir
+}
+
 priv fn skill_path(path: str) -> bool {
     if !path.starts_with("/") || path.len() >= 4096 || std.path.normalize(path) != path { return false }
     for c in path.chars() { if c < 32 || c == 127 { return false } }

@@ -29,21 +29,21 @@ priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs 
     move dir
 }
 
-priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str, mut image: Option<ai.Image>, mut truncated: bool)
-    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = args.get_view("path") ?? return INVALID
-    let base = std.path.parent(skill.location) ?? return INVALID
-    if !skill_path(path) || !std.path.is_under_in(.Posix, path, base) || excluded(skill.source, path) { return INVALID }
+priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str)
+    -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = args.get_view("path") ?? return failed(INVALID.clone())
+    let base = std.path.parent(skill.location) ?? return failed(INVALID.clone())
+    if !skill_path(path) || !std.path.is_under_in(.Posix, path, base) || excluded(skill.source, path) { return failed(INVALID.clone()) }
     let ids = protected_ids(config_dir)?
     for root in skill.source.blocked { ids.push(root.id) }
     let dir = skill_directory(skill, ids)?
     defer std.sys.Fs.close_quiet(move dir)
-    let parent = std.path.parent(path) ?? return INVALID
+    let parent = std.path.parent(path) ?? return failed(INVALID.clone())
     let folder = walk_dir(fd_path(dir), std.path.relative(base, parent), ids)?
     defer std.sys.Fs.close_quiet(move folder)
-    let leaf = std.path.file_name(path) ?? return INVALID
+    let leaf = std.path.file_name(path) ?? return failed(INVALID.clone())
     let expected: Option<std.sys.Stat> = if path == skill.location { .Some(skill.file) } else { .None }
-    apply_file("read", args, "${fd_path(folder)}/$leaf", ids, mut image, mut truncated, expected)?
+    apply_file("read", args, "${fd_path(folder)}/$leaf", ids, expected)?
 }
 
 pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> Result<str, str> needs { std.sys.Fs } {

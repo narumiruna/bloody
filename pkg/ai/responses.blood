@@ -206,22 +206,9 @@ pub fn tool_tokens(tools: [Tool]) -> u64 {
 // Use exactly the transport serializer, including curl escaping. Reserve header
 // room here; request() checks the actual authenticated config again before POST.
 pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false, multiple_calls: bool = false) -> bool {
-    request_room(model, input, tools, effort, disable_tools, multiple_calls).is_some()
-}
-
-/// Bytes available after framing and the same header reserve used by fits().
-pub fn request_room(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false, multiple_calls: bool = false) -> Option<u64> {
     let req = Request { url: "", headers: [], body: "" }
-    let (prepared, _, _) = prepare(model, input, tools, false, effort, disable_tools, multiple_calls, move req) ?? return .None
-    let used = curl_config(prepared).len() + 16384
-    if used > LIMIT { .None } else { .Some(LIMIT - used) }
-}
-
-/// Conservative cost to replace a reserved text output. Image bytes are base64;
-/// the extra space covers the two content parts and data URL framing.
-pub fn output_cost(text: str, image_bytes: u64) -> u64 {
-    let bytes = quote(std.json.encode(text)).len()
-    if image_bytes == 0 { bytes } else { bytes + 256 + (image_bytes + 2) / 3 * 4 }
+    let (prepared, _, _) = prepare(model, input, tools, false, effort, disable_tools, multiple_calls, move req) ?? return false
+    curl_config(prepared).len() + 16384 <= LIMIT
 }
 
 priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, multiple_calls: bool, move req: Request, stream: bool = false)

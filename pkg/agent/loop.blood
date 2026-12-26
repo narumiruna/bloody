@@ -18,6 +18,11 @@ pub fn Session.next(mut s: Session) -> Step {
     .Model
 }
 
+/// Look ahead without dequeuing: the owner must submit results in FIFO order.
+pub fn Session.pending_call(s: Session, index: u64) -> Option<view ai.Call> {
+    s.pending.get(index)
+}
+
 pub fn Session.reply(mut s: Session, move reply: ai.Completion) {
     if !reply.text.is_empty() { message(mut s, .Assistant, move reply.text) }
     s.needs_reply = !reply.calls.is_empty()

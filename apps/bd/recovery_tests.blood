@@ -4,7 +4,7 @@ priv fn reopen(dir: str) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Cloc
     let app = sample_app()
     app.dir = dir.clone()
     app.config_path = dir.clone()
-    submit(mut app, "/resumes", false)
+    submit(mut app, "/resume", false)
     on_key(mut app, .Enter)
     move app
 }
@@ -26,7 +26,7 @@ test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
             assert app.job.take() is .Some(.Tool { .. })
             app.working = "Running read"
             if between {
-                receive(mut app, .Tool { output: "done" })
+                receive(mut app, .Tool(coding_agent.ToolResult { output: "done" }))
                 on_key(mut app, .Eof)
             } else {
                 let keyboard = tui.Keyboard.new()

@@ -103,14 +103,14 @@ test "session journal rejects symlink directories without stopping chat" {
     }
 }
 
-test "/resumes restores idle history and appends only new messages" {
+test "/resume restores idle history and appends only new messages" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
         app.dir = open_dir(home.path())?
         app.config_path = app.dir.clone()
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         assert app.screen is .Chat && app.transcript.contains("No previous")
         submit(mut app, "第一行\nsecond", false)
         let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
@@ -127,7 +127,7 @@ test "/resumes restores idle history and appends only new messages" {
         assert app.screen is .Resumes && app.menu.labels[0].contains("第一行")
         on_key(mut app, .Escape)
         assert app.session.history.len() == 1
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         on_key(mut app, .Enter)
         assert app.screen is .Chat && !app.session.busy() && app.session.next() is .Idle
         assert app.transcript.contains("finished") && app.sent == ["第一行\nsecond"]
@@ -139,7 +139,7 @@ test "/resumes restores idle history and appends only new messages" {
     }
 }
 
-test "/resumes lists UUIDv7 and legacy journals and appends to the selected legacy file" {
+test "/resume lists UUIDv7 and legacy journals and appends to the selected legacy file" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -162,7 +162,7 @@ test "/resumes lists UUIDv7 and legacy journals and appends to the selected lega
         let original = "$developer\n$user\n"
         write_private("$root/$legacy", original)?
         let file = std.sys.Fs.lstat("$root/$legacy")?.file_id()
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         assert app.screen is .Resumes && app.menu.labels.len() == 2
         if app.menu.labels[0].contains("Recent chat") { on_key(mut app, .Down) }
         assert app.menu.labels[app.menu.index].contains("Legacy chat")
@@ -180,7 +180,7 @@ test "/resumes lists UUIDv7 and legacy journals and appends to the selected lega
     }
 }
 
-test "/resumes keeps the current conversation if a journal changed or is incomplete" {
+test "/resume keeps the current conversation if a journal changed or is incomplete" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -194,12 +194,12 @@ test "/resumes keeps the current conversation if a journal changed or is incompl
         submit(mut app, "/new", false)
         submit(mut app, "current", false)
         stop(mut app, "stop")
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         assert app.screen is .Resumes
         std.sys.write_text(path, "partial")?
         on_key(mut app, .Enter)
         assert app.transcript.contains("Cannot resume") && app.sent == ["current"]
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         on_key(mut app, .Enter)
         assert app.session.history[1] is .Message(msg) && msg.content == "current"
     }
@@ -226,7 +226,7 @@ test "resumed oversized image history stops before transport without replaying t
         let resumed = sample_app()
         resumed.dir = app.dir.clone()
         resumed.config_path = app.dir.clone()
-        submit(mut resumed, "/resumes", false)
+        submit(mut resumed, "/resume", false)
         on_key(mut resumed, .Enter)
         assert resumed.journal.name == name && resumed.session.next() is .Idle
         submit(mut resumed, "continue", false)
@@ -262,7 +262,7 @@ test "resumed inspection ranges use the recorded schema and preserve failures an
         assert app.session.next() is .Idle
         save_session(mut app)
         submit(mut app, "/new", false)
-        submit(mut app, "/resumes", false)
+        submit(mut app, "/resume", false)
         on_key(mut app, .Enter)
         let folded = frame(mut app, 80, 24)
         assert folded.contains("2 Bash calls · 1 read, 1 listing") && folded.contains("! Read missing: Error: not found")
