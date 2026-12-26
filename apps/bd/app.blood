@@ -39,6 +39,7 @@ priv struct App {
     suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
     action_failed: bool = false
     active: Option<Activity> = .None
+    siblings: std.VecDeque<Activity> = std.VecDeque.new()
     turn_start: Option<u64> = .None
     elapsed: u64 = 0
     last_tick: u64 = 0
@@ -68,9 +69,8 @@ priv fn line(mut app: App, label: str, text: str) {
     app.transcript.dismiss_preview()
     if label == "› " { app.transcript.push_prompt(text) }
     else { app.transcript.push(label, text) }
-    if app.active is .Some(display) {
-        app.transcript.preview_activity(activity_row(display, true), display.literal)
-    } else if !app.streaming.is_empty() {
+    if app.active.is_some() { preview_tools(mut app) }
+    else if !app.streaming.is_empty() {
         app.transcript.append_preview(ASSISTANT, app.streaming)
     }
 }
@@ -91,6 +91,7 @@ priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
     app.elapsed = 0
     app.action_failed = false
     app.active = .None
+    app.siblings = std.VecDeque.new()
     app.transcript.follow()
     app.transcript.dismiss_preview()
     if !app.streaming.is_empty() {

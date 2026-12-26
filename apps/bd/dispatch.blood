@@ -4,19 +4,53 @@ namespace bd
 // Each group is also a cancellation, steering and failure-policy boundary.
 priv const GROUP_LIMIT: u64 = 4
 
-priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: str) -> Option<str> {
+// A bind mount can expose the same file or parent under a different name.
+// For a new file, compare the suffix below the deepest existing directory.
+priv struct MutationTarget {
+    id: std.sys.FileId
+    suffix: str
+}
+
+priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: str, project: std.os.Fd)
+    -> Option<MutationTarget> needs { std.sys.Fs } {
     if root.is_empty() || (call.name != "write" && call.name != "edit") { return .None }
     let args = coding_agent.arguments(call, approval) ?? return .None
     let path = args.get("path") ?? return .None
     if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.split_views("/").contains("..") { return .None }
     let full = std.path.normalize(std.path.join(root, path))
     if !std.path.is_under_in(.Posix, full, root) { return .None }
-    .Some(move full)
+    let parts = std.path.relative(root, full).split("/")
+    let dir = std.sys.Fs.open("${directory_path(project)}/.", .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move dir)
+    for i in 0..parts.len() {
+        let entry = "${directory_path(dir)}/${parts[i]}"
+        let stat = match try std.sys.Fs.lstat(entry) {
+            .Ok(found) => found
+            .Err(e) => {
+                if e.kind != .NotFound { return .None }
+                let parent = std.sys.Fs.stat_fd(dir) ?? return .None
+                let id = parent.file_id() ?? return .None
+                let suffix = std.text.join(parts.slice(i, parts.len()), "/")
+                return .Some(MutationTarget { id, suffix })
+            }
+        }
+        if i + 1 == parts.len() {
+            if stat.kind != .File { return .None }
+            let id = stat.file_id() ?? return .None
+            return .Some(MutationTarget { id, suffix: "" })
+        }
+        if stat.kind != .Dir { return .None }
+        let next = std.sys.Fs.open(entry, .ReadNonBlockNoFollow) ?? return .None
+        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
+    }
+    .None
 }
 
-priv fn conflicts(paths: [str], target: str) -> bool {
+priv fn conflicts(paths: [MutationTarget], target: MutationTarget) -> bool {
     for path in paths {
-        if path == target || std.path.is_under_in(.Posix, path, target) || std.path.is_under_in(.Posix, target, path) { return true }
+        if path.id != target.id { continue }
+        if path.suffix == target.suffix || std.path.is_under_in(.Posix, path.suffix, target.suffix) ||
+            std.path.is_under_in(.Posix, target.suffix, path.suffix) { return true }
     }
     false
 }
@@ -27,11 +61,11 @@ priv fn dispatch(session: agent.Session, move first: Job, project: std.os.Fd) ->
     let jobs: Vec<Job> = [move first]
     let .Tool { call, approval } = jobs[0] else { return move jobs }
     let kind = call.name.clone()
-    let paths: Vec<str> = []
+    let paths: Vec<MutationTarget> = []
     let root = ""
     if kind != "read" && kind != "bash" {
         root = std.sys.Fs.read_link(directory_path(project)) ?? return move jobs
-        let path = mutation_target(call, approval, root) ?? return move jobs
+        let path = mutation_target(call, approval, root, project) ?? return move jobs
         paths.push(move path)
     }
     while jobs.len() < GROUP_LIMIT {
@@ -39,7 +73,7 @@ priv fn dispatch(session: agent.Session, move first: Job, project: std.os.Fd) ->
         if paths.is_empty() {
             if next.name != kind { break }
         } else {
-            let target = mutation_target(next, approval, root) ?? break
+            let target = mutation_target(next, approval, root, project) ?? break
             if conflicts(paths, target) { break }
             paths.push(move target)
         }
@@ -49,15 +83,21 @@ priv fn dispatch(session: agent.Session, move first: Job, project: std.os.Fd) ->
 }
 
 priv struct Finished {
+    index: u64
     reply: Reply
     duration_ms: u64
 }
 
-priv fn work_group(jobs: [Job], project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>) -> Vec<Finished>
+priv fn work_group(jobs: [Job], project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, replies: std.sync.Channel<Finished>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    std.tasks.for_n_bounded(jobs.len(), GROUP_LIMIT) { i =>
+    let _ = std.tasks.for_n_bounded(jobs.len(), GROUP_LIMIT) { i =>
         let start = std.sys.Clock.now()
         let reply = work(jobs[i], project, dir, pending)
-        Finished { reply, duration_ms: (std.sys.Clock.now() - start) / 1_000_000 }
+        let item = Finished { index: i, reply, duration_ms: (std.sys.Clock.now() - start) / 1_000_000 }
+        replies.try_send(move item).is_ok()
     }
+}
+
+priv fn collect_replies(replies: std.sync.Channel<Finished>, mut done: Map<u64, Finished>) {
+    while replies.try_recv() is .Ok(item) { done.insert(item.index, move item) }
 }

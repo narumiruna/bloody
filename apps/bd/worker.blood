@@ -146,9 +146,8 @@ priv fn schedule(mut app: App) {
         }
         .Tool(call) => {
             let approval = app.settings.approval
-            let display = activity(call, approval)
-            app.transcript.preview_activity(activity_row(display, true), display.literal)
-            app.active = .Some(move display)
+            app.active = .Some(activity(call, approval))
+            preview_tools(mut app)
             app.job = .Some(.Tool { call, approval })
         }
     }

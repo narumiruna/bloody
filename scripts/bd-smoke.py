@@ -55,6 +55,9 @@ class Terminal:
         if cwd == "/mock/parent/project":
             auth = self.root / "home/.bd"
             mounts = ["--ro-bind", auth, cwd + "/alias", "--ro-bind", auth / "auth.json", cwd + "/alias-file"]
+        if cwd == "/mock/aliases":
+            src = self.root / "aliases/src"
+            mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
         self.proc = subprocess.Popen(
             [
                 "bwrap", "--unshare-net", "--die-with-parent", "--clearenv",
@@ -231,6 +234,27 @@ def unfinished(text):
     return (event("output_text.delta", delta=text, output_index=0)
             + event("output_item.added", output_index=1, item=item)
             + event("function_call_arguments.done", output_index=1, arguments=item["arguments"]))
+
+
+def alias_round(t):
+    src = t.root / "aliases/src"
+    src.mkdir(parents=True)
+    (src / "file").write_text("original")
+    t.start("/mock/aliases", "-p", "check aliases")
+    t.request()
+    # The failed edit must stop the write before dispatch, even for a missing subtree.
+    for i, (path, alias) in enumerate([("file", "single"), ("file", "mirror/file"),
+                                       ("new/child", "mirror/new/child")]):
+        t.respond(result(
+            call("edit", f"fail{i}", path="src/" + path, old_text="absent", new_text="edited"),
+            call("write", f"alias{i}", path=alias, content="overwrite"),
+        ))
+        edit, write = json.loads(t.request()[1])["input"][-2:]
+        assert edit["output"].startswith("Error:") and write["output"].startswith("Skipped:"), (edit, write)
+    assert (src / "file").read_text() == "original" and not (src / "new").exists()
+    t.respond(result(message("alias checks complete")))
+    t.expect("alias checks complete")
+    t.close()
 
 
 def status_round(t):
@@ -475,6 +499,7 @@ def run(t):
     assert log.read_bytes() == before_restart
     # Removing debug restores the previous format and must never enable logging.
     settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
+    alias_round(t)
     status_round(t)
     t.start()
     t.expect("gpt-5.4  ·  Thinking:")
@@ -611,10 +636,21 @@ def run(t):
     ]
     assert not (project / "denied").exists()
 
-    # Stop a whole Bash group and verify both spawned processes have been reaped.
+    # Cancel while two siblings are done, including one after a still-running call.
     markers = [project / "pid1", project / "pid2"]
-    t.respond(result(*(call("bash", marker.name, reason="Wait", risk="medium", approved=True,
-                            command=f"echo $$ > {marker.name}; exec sleep 30") for marker in markers)))
+    sleepers = [call("bash", marker.name, reason="Wait", risk="medium", approved=True,
+                     command=f"echo $$ > {marker.name}; exec sleep 30") for marker in markers]
+    t.respond(result(
+        call("bash", "skip-live", reason="Not needed", risk="low", approved=False, command="touch not-needed"),
+        sleepers[0],
+        call("bash", "kept", reason="Finish early", risk="low", approved=True, command="echo preserved"),
+        sleepers[1],
+    ))
+    t.expect("2 of 4 finished")
+    t.send(b"\x0f")
+    for text in ("touch not-needed", "pid1; exec sleep 30", "echo preserved", "pid2; exec sleep 30"):
+        t.expect(text)
+    t.send(b"\x0f")
     for _ in range(300):
         if all(marker.exists() and marker.stat().st_size for marker in markers):
             break
@@ -625,7 +661,16 @@ def run(t):
     t.expect("Stopped.")
     assert t.statuses()[-3:] == ["idle", "working", "idle"]
     assert not any(process.exists() for process in processes)
-    assert not (t.root / "request").exists()
+    assert not (t.root / "request").exists() and not (project / "not-needed").exists()
+    entries = [r for r in check_debug_log(log) if r["event"] == "tool.finish"][-4:]
+    assert [r["result"] for r in entries] == ["skipped", "cancelled", "ok", "cancelled"]
+    journal, = (p for p in (home / "sessions").glob("*.jsonl") if '"skip-live"' in p.read_text())
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    outputs = [r for r in rows if r["type"] == "output" and r["call_id"] in {"skip-live", "pid1", "kept", "pid2"}]
+    assert [(r["call_id"], r["status"]) for r in outputs] == [
+        ("skip-live", "skipped"), ("pid1", "interrupted"), ("kept", "ok"), ("pid2", "interrupted"),
+    ]
+    assert outputs[2]["output"] == "Exit status: 0\npreserved\n"
 
     # Another bd instance signs in with a different key for the same provider.
     other = Terminal(t.root)

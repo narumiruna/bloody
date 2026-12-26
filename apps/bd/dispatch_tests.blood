@@ -29,13 +29,16 @@ test "parallel file groups respect normalized targets and categories; ordered re
                     submit(mut app, "later", true)
                     submit(mut app, "stop here", false)
                 }
-                let results = work_group(jobs, project, "$root/.bd", pending)
-                let at: u64 = 0
-                for item in move results {
+                let replies = std.sync.Channel.new<Finished>(jobs.len())
+                defer std.sync.Channel.release(move replies)
+                work_group(jobs, project, "$root/.bd", pending, replies)
+                let done: Map<u64, Finished> = Map.new()
+                collect_replies(replies, mut done)
+                for at in 0..jobs.len() {
+                    let .Some(item) = done.remove(at) else { assert false; return }
                     let .Tool { call, approval } = jobs[at] else { assert false; return }
                     app.active = .Some(activity(call, approval))
                     receive(mut app, move item.reply)
-                    at += 1
                 }
                 assert !app.action_failed
             }
@@ -56,10 +59,60 @@ test "parallel file groups respect normalized targets and categories; ordered re
 }
 
 test "absolute paths and file versus directory targets block conflicting mutations" {
-    let first = ai.Call { name: "write", call_id: "x", arguments: r#"{"path":"/project/a//./f","content":"ok"}"# }
-    let paths: Vec<str> = [mutation_target(first, .Yolo, "/project") ?? ""]
-    assert conflicts(paths, "/project/a/f") && conflicts(paths, "/project/a") && conflicts(paths, "/project/a/f/g")
-    assert !conflicts(paths, "/project/a/file")
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-target") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let first = ai.Call { name: "write", call_id: "x", arguments: "{\"path\":\"$root/a//./f\",\"content\":\"ok\"}" }
+            let .Some(target) = mutation_target(first, .Yolo, root, project) else { assert false; return }
+            let id = target.id
+            let paths = [move target]
+            for suffix in ["a/f", "a", "a/f/g"] {
+                assert conflicts(paths, MutationTarget { id, suffix: suffix.clone() })
+            }
+            assert !conflicts(paths, MutationTarget { id, suffix: "a/file" })
+        }?
+    }
+}
+
+test "exit preserves completed calls and rejects replies published after cancellation" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "read", false)
+        let first = ai.Call { call_id: "a", name: "read", arguments: r#"{"path":"first"}"# }
+        let second = ai.Call { call_id: "b", name: "read", arguments: r#"{"path":"second"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [first, second.clone()] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        app.siblings.push_back(activity(second, .Yolo))
+        app.working = "Running 2 tools"
+        submit(mut app, "later", true)
+        on_key(mut app, .ToggleTools)
+        let live = frame(mut app, 80, 24)
+        assert live.contains("Read   first") && live.contains("Read   second")
+        let replies = std.sync.Channel.new<Finished>(2)
+        defer std.sync.Channel.release(move replies)
+        let kept = Finished { index: 0, duration_ms: 10, reply: .Tool(coding_agent.ToolResult { output: "kept" }) }
+        let late = Finished { index: 1, duration_ms: 20, reply: .Tool(coding_agent.ToolResult { output: "late result" }) }
+        assert replies.try_send(move kept).is_ok()
+        std.sync.Channel.close(replies)
+        assert replies.try_send(move late).is_err()
+        let done: Map<u64, Finished> = Map.new()
+        collect_replies(replies, mut done)
+        let trace = Trace { operation: .Tool(.Read) }
+        finish_jobs(mut app, [trace, trace], mut done)
+        on_key(mut app, .Eof)
+        save_session(mut app)
+        assert app.quit && app.active.is_none() && app.siblings.is_empty()
+        let resumed = reopen(app.dir)
+        assert resumed.session.history[4] is .Output { call_id: "a", output: "kept" }
+        assert resumed.session.history[5] is .Output { call_id: "b", output } && output == agent.INTERRUPTED
+        assert !resumed.transcript.contains("late result") && resumed.transcript.contains("not sent · follow-up  later")
+    }
 }
 
 test "session replay keeps typed read status even for literal failure text" {

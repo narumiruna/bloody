@@ -87,6 +87,23 @@ priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
     row
 }
 
+priv fn preview_tools(mut app: App) {
+    let .Some(first) = app.active else { return }
+    if app.siblings.is_empty() {
+        app.transcript.preview_activity(activity_row(first, true), first.literal)
+        return
+    }
+    let details = if first.skip { "Skipping: ${first.literal}" } else { first.literal.clone() }
+    for i in 0..app.siblings.len() {
+        if app.siblings.get(i) is .Some(a) {
+            details.push(if a.skip { "\n  … Skipping: " } else { "\n  … " })
+            details.push(a.literal)
+        }
+    }
+    let row = tui.ToolRow { label: "${app.siblings.len() + 1} tools · Ctrl+O details" }
+    app.transcript.preview_activity(move row, details)
+}
+
 priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, status: coding_agent.ToolStatus = .Ok,
     truncated: bool = false) -> Outcome {
     let row = activity_row(a, false)
