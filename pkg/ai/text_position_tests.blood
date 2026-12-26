@@ -84,6 +84,27 @@ test "ambiguous text cannot authorize a call even if the final snapshot fits the
     }
 }
 
+test "ambiguous positions cannot turn a provider decision into a retryable failure" {
+    let start = "${open_message(0, "m")}${open_message(1, "n")}"
+    let refusal = sse(r#"{"type":"response.content_part.done","part":{"type":"refusal","refusal":"No"}}"#)
+    let incomplete = sse(r#"{"type":"response.content_part.added","part":{"type":"output_text","status":"incomplete"}}"#)
+    let cancelled = sse(r#"{"type":"response.output_text.done","status":"cancelled"}"#)
+    let fixtures: Vec<(str, Error, StreamIssue, StreamIssue)> = [
+        (refusal, .Refused, .Text, .Refusal),
+        (incomplete, .Incomplete, .ProviderIncomplete, .ProviderIncomplete),
+        (cancelled, .Incomplete, .ProviderIncomplete, .ProviderIncomplete)
+    ]
+    provide { std.sys.SystemProcess } {
+        let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
+        for (decision, expected, stage, issue) in fixtures {
+            let raw = "$start$decision"
+            reject_stream(raw, expected, stage)
+            let dropped = try stream_curl(disconnect, raw) { _ => assert false }
+            assert dropped is .Err(f) && f.error == .TransportFailed && f.issue == .Some(issue) && f.position_reason.is_none()
+        }
+    }
+}
+
 test "a text event needs a unique open message even without preceding item snapshots" {
     let a = sse(r#"{"type":"response.output_text.delta","output_index":0,"delta":"A"}"#)
     let b = sse(r#"{"type":"response.output_text.delta","output_index":1,"delta":"B"}"#)

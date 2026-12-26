@@ -274,14 +274,28 @@ priv fn text_position(mut stream: Stream, doc: std.json.Cursor, kind: str) -> Op
 }
 
 priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    // A refusal or provider-declared stop takes precedence over a missing position.
+    // Do not publish any snapshot until the position has also been validated.
+    stream.stage = .Text
+    let snapshot: Option<Part> = match kind {
+        "response.output_text.done" => {
+            let complete = snapshot_complete(mut stream.stage, doc, false)?
+            .Some(Part { text: doc.field("text")?.as_str()?, complete })
+        }
+        "response.content_part.added" | "response.content_part.done" =>
+            .Some(content_part(mut stream.stage, doc.field("part")?, kind == "response.content_part.added")?)
+        _ => .None
+    }
     let .Some(pos) = text_position(mut stream, doc, kind) catch {
         std.json.Bad { .. } => fail position_error(mut stream, .InvalidField)
         reason => fail position_error(mut stream, reason)
     } else { return }
     let output = pos.output
     let cursor = TextCursor { content: pos.content, text_done: kind == "response.output_text.done" }
-    stream.stage = .Text
-    if kind == "response.output_text.delta" {
+    if snapshot is .Some(next) {
+        snapshot_part(mut stream, pos, next)?
+        if kind == "response.content_part.done" { cursor.content += 1 }
+    } else {
         let delta = doc.field("delta")?.as_str()?
         let part = stream.parts.take_or(pos, Part {})
         if part.complete || stream.message_sizes.contains(output) {
@@ -291,14 +305,6 @@ priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails {
         preview_text(mut stream, pos, delta)
         part.text.push(delta)
         stream.parts.insert(pos, move part)
-    } else if cursor.text_done {
-        let complete = snapshot_complete(mut stream.stage, doc, false)?
-        snapshot_part(mut stream, pos, Part { text: doc.field("text")?.as_str()?, complete })?
-    } else {
-        let added = kind == "response.content_part.added"
-        let part = content_part(mut stream.stage, doc.field("part")?, added)?
-        snapshot_part(mut stream, pos, part)?
-        if !added { cursor.content += 1 }
     }
     stream.output = output
     stream.cursors.insert(output, cursor)

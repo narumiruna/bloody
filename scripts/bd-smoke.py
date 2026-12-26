@@ -469,9 +469,18 @@ def position_round(t, log):
     t.expect("Retry 1/3 · Ctrl+C stop")
     t.send(b"\x03")
     t.expect("Stopped.")
-    t.close()
     assert t.statuses()[-2:] == ["working", "idle"] and not (t.root / "request").exists()
     assert check_debug_log(log)[-1]["position_reason"] == "unknown_item"
+
+    # An explicit provider decision stops the turn even when the message is ambiguous.
+    t.send("position-private refusal\r")
+    t.request()
+    refusal = event("content_part.done", part={"type": "refusal", "refusal": "position-private-refusal"})
+    t.respond((opened(0) + opened(1) + refusal).decode())
+    t.expect("The model declined this request")
+    t.close()
+    last = check_debug_log(log)[-1]
+    assert last["error"] == "refused" and "retry_after_ms" not in last and "position_reason" not in last
 
 
 def compaction_round(t):
