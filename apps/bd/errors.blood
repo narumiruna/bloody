@@ -55,7 +55,7 @@ priv fn storage_message(e: StorageError) -> str {
         .ConfigChanged => "The ~/.bd directory changed. Restart bd."
         .InvalidSettings => "Invalid settings. Check ~/.bd/settings.json."
         .ApprovalChanged => "Bash approval changed in another session. Use /reload."
-        .SettingsNotSynced => "bd could not sync ~/.bd. A crash may lose the change."
+        .SettingsNotSynced => "bd could not sync ~/.bd and restored the previous settings."
         .InvalidAuth => "Invalid saved credentials. Check ~/.bd/auth.json."
         .LoginRequired => "Use /login to sign in again."
         .LoginUncertain => "bd could not confirm the saved login. Use /login again."

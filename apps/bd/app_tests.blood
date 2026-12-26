@@ -2,6 +2,10 @@ namespace bd
 
 priv fn request_error(error: ai.Error) -> Reply { .Error(ai.StreamFailure { error }) }
 
+test "a rolled-back preference does not claim the new value is active" {
+    assert storage_message(.SettingsNotSynced).contains("restored the previous settings")
+}
+
 test "OAuth HTTP failures give sign-in guidance rather than model selection" {
     provide { std.sys.MemFs } {
         let statuses: Vec<u64> = [403, 404]
