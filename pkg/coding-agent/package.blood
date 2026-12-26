@@ -1,6 +1,11 @@
 Package {
     name: "coding_agent"
+    ffi: Ffi {}
     caps: [.Fs, .Process, .Clock, .Random]
     test_caps: [.Env]
-    deps: [Dep { name: "ai", caps: [.Clock, .Process, .Random] }, Dep { name: "image", source: .Blood }]
+    deps: [
+        Dep { name: "ai", caps: [.Clock, .Process, .Random] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
 }

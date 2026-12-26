@@ -23,25 +23,64 @@ bd
 
 After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello world"`) to send the first message automatically. The interactive chat stays open for follow-up messages.
 
+## Agent Skills
+
+`bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Allow for this process**. After signing in:
+
+1. Ask “How do I run the Blood workspace tests?” The model sees the names, descriptions and absolute paths of the available skills. It can use `read` to load a matching skill and its references. The first request does not include their bodies.
+2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. Enter sends the instructions without the frontmatter, followed by your request, as one user message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
+
+**Sources and trust.** Inside a Git repository, bd looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks only the starting directory. It asks before indexing these project sources.
+
+If the paths span several screens, select **Next sources** to review each page before allowing access. The default, Esc and Ctrl+C skip them. Review unfamiliar instructions and supporting files first. Trust applies only to the listed roots for this process.
+
+Personal skills in `~/.agents/skills/` load without a prompt unless the same directory is also a project source. Nested sources have separate access boundaries. An enclosing skill cannot traverse the project's `.agents/` directory, including case variants. An enclosing source cannot grant access to a project source that appears during confirmation, is skipped, or is replaced on disk. A skipped directory stays excluded from enclosing sources even after a rename or reload. On Linux this check also covers a checkout accessed through a bind mount. bd does not use Pi's private directories, packages or trust settings.
+
+`-p` and `--prompt` skip project skills rather than wait for input. To enable them for a trusted checkout, put the flag first:
+
+```sh
+bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
+```
+
+Within each source, bd searches recursively and sorts the relative paths of `SKILL.md` files, including the `/` separators. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan. If the working directory moved, bd uses its current location. If bd cannot verify that location, it disables skills. New or replaced project roots need consent. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
+
+**Create a skill.** For example, save this as `~/.agents/skills/check-docs/SKILL.md`:
+
+```markdown
+---
+name: check-docs
+description: Check command examples when editing a README.
+---
+
+Compare each command with the CLI help. Report unsupported options.
+```
+
+The YAML description must be a nonempty string of at most 1,024 characters. The name defaults to the containing directory. Use 1–64 lowercase ASCII letters or digits, with single hyphens between groups. Names cannot contain spaces, even inside YAML quotes. Set `disable-model-invocation: true` to omit the skill from the model's catalog but keep its slash command. This does not restrict file access. Other fields do not grant tool permissions. Skills with invalid metadata, invalid UTF-8 or no instructions are skipped. The limits are 16 KiB for frontmatter, 256 KiB per skill file, 16 directory levels, 8,192 directory entries, 256 skills and 64 KiB of catalog entries.
+
+**Access and privacy.** For an indexed skill outside the starting directory, `read` can also open its file and regular files under its directory, such as `references/recipes.md`. Resolve references relative to the directory containing `SKILL.md`. This exception does not extend `write` or `edit`. bd rejects linked files and directories except for the personal `~/.agents/skills` entry itself: it may link to a directory under your home, outside `~/.bd/`, if you own both the link and the target. A project or home directory can itself be a mount point, but bd skips skill paths that cross another mount below it, including bind mounts of individual files. If a skill changes, use `/reload`.
+
+Discovery and expansion do not run scripts. Skills can still influence the model's tool calls, including unsandboxed Bash. The provider and plaintext conversation journal can receive catalog paths, expanded instructions, arguments and file contents. Keep secrets out of skills and their directories.
+
 ## Full-screen terminal
 
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
-- Use `/reload` while idle to apply model, auto compact, Bash approval and debug changes from `~/.bd/settings.json` without clearing the conversation or input history. If the file is invalid or the provider changed, the current settings stay in effect. Restart `bd` to switch providers.
+- Use `/reload` while idle to refresh skills and apply model, auto compact, Bash approval and debug changes from `~/.bd/settings.json` without clearing the conversation or input history. If the file is invalid or the provider changed, the current settings stay in effect. Restart `bd` to switch providers.
 - Use `/resume` while idle to pick a previous conversation (most recently modified first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Outstanding calls are marked interrupted; they may have had side effects. Unsent steers and follow-ups appear in submission order for review only, never as active work. Truncated JSON records and journals over 64 MiB cannot be resumed.
 - Use `/compact` at an idle prompt to summarize the conversation in the background, even when Auto compact is off. This makes an extra model request that may incur charges. A shorter summary replaces earlier context for future requests without deleting the transcript or input history.
 - Use `/new` at an idle prompt to start a fresh session. It clears the conversation and input history but keeps your sign-in, model and settings. It does not undo file changes.
-- At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Recalling a different entry refreshes slash suggestions even after Esc. Press Enter to send the edited message.
+- At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Restoring a draft refreshes slash suggestions even after Esc. Recalled skill commands stay exact until you edit them. Press Enter to send the edited message.
 - Use the mouse wheel or Page Up and Page Down to scroll the conversation, including tool calls, while a task runs. Scroll to the end to follow new output again. Scrolling and resizing do not pause Bash commands.
 
 ## First session
 
-1. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
+1. If **Trust project skills?** appears, press Enter to **Skip** or review the [skill sources](#agent-skills) and choose **Allow for this process**. Wait for the chat prompt.
+2. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
    - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
-2. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. Use `/thinking` to choose a reasoning effort. The footer shows the active level. `default` leaves effort up to the provider. bd remembers your choice and uses the default when a model lacks that level. `/settings` shows the sign-in method, model, Bash approval mode and debug mode. It opens the same model picker.
-3. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
+3. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. Use `/thinking` to choose a reasoning effort. The footer shows the active level. `default` leaves effort up to the provider. bd remembers your choice and uses the default when a model lacks that level. `/settings` shows the sign-in method, model, Bash approval mode and debug mode. It opens the same model picker.
+4. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
 
 | Key | Behavior |
 | --- | --- |
@@ -71,7 +110,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 In the transcript, `…` marks the current operation. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
 
-Slash commands are local. Use them while idle. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
+Use slash commands while idle. They are local except for `/skill:name`, which sends a message, and `/compact`, which requests a summary. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
 
 ## Model request retries
 
@@ -96,9 +135,9 @@ A saved change applies to the next request without clearing the conversation. Es
 
 bd runs up to four consecutive calls from one model response concurrently: reads together, writes and edits to different paths together, or Bash commands together. It waits between groups and returns results in call order. Changes to the same file run in order, including through bind mounts. For new paths, bd compares the first differing names below the same directory. It serializes changes when the names could share a case-insensitive 8.3 short name or when punctuation or Unicode makes that comparison uncertain. If you stop a group, bd keeps completed results in call order and marks unfinished calls as interrupted. **Bash commands can affect the same files.** bd does not infer shell dependencies; the model should request dependent commands in separate rounds. Each command has its own approval decision. If a write, edit or Bash command fails, bd skips undispatched actions in that response except reads. Already dispatched calls may still change files. Stopping does not roll those changes back.
 
-- `read` streams UTF-8 files, including files larger than 8 MiB. `offset` is the first line (1-based) and `limit` is the maximum number of lines. Both accept positive integers or `null` (default: start of file, through EOF). Ranged reads report the actual range and total line count. If a successful result would start with `Error:`, bd adds `File contents:` before sending it to the model. The plain-text tool APIs apply the same label. `Approval.run` returns the typed result without this label. Each page holds up to 2,000 lines or 50 KiB, whichever comes first. A truncated page gives the next `offset`. If a single line cannot fit, bd shows both ends and points to the next line if requested.
+- `read` can open files inside the starting directory and [indexed skill directories](#agent-skills) without asking. It streams UTF-8 files, including files larger than 8 MiB. `offset` is the first line (1-based) and `limit` is the maximum number of lines. Both accept positive integers or `null` (default: start of file, through EOF). Ranged reads report the actual range and total line count. If a successful result would start with `Error:`, bd adds `File contents:` before sending it to the model. The plain-text tool APIs apply the same label. `Approval.run` returns the typed result without this label. Each page holds up to 2,000 lines or 50 KiB, whichever comes first. A truncated page gives the next `offset`. If a single line cannot fit, bd shows both ends and points to the next line if requested.
 - Image reads ignore line ranges. bd accepts PNG, JPEG, WebP and static GIF files up to 8 MiB and 16 million pixels. Images that fit within 2,000 × 2,000 pixels and 4.5 MiB after base64 encoding keep their original bytes. bd resizes or recompresses larger images without upscaling or changing the source file. It reports an error if the image cannot be converted safely.
-- `write` creates or replaces a file, including missing parent directories. `edit` takes a nonempty `edits` array of `old_text`/`new_text` pairs for one UTF-8 file up to 8 MiB. Each nonempty `old_text` must match exactly once in the original file, without overlapping other matches. bd validates all edits and checks for file changes before publishing one replacement. Avoid editing the file from another process: the check and replacement are not one atomic operation. File tools reject paths outside the starting directory, links, `..`, and the bd configuration directory.
+- `write` creates or replaces a file, including missing parent directories. `edit` takes a nonempty `edits` array of `old_text`/`new_text` pairs for one UTF-8 file up to 8 MiB. Each nonempty `old_text` must match exactly once in the original file, without overlapping other matches. bd validates all edits and checks for file changes before publishing one replacement. Avoid editing the file from another process: the check and replacement are not one atomic operation. Writes and edits stay inside the starting directory. File tools reject links, `..`, and the bd configuration directory.
 - `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 2,000 lines or 50 KiB show the beginning and end. Large output alone does not stop the command.
 
 Before sending a model request, bd checks the full context and the 8 MiB request limit, including history, base64, JSON and curl escaping. If the complete input cannot fit, bd waits for any active compaction or stops with an explanation instead of silently dropping messages or tool results.
@@ -133,4 +172,4 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 ## Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, cancellation and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. It does not verify live OpenAI access.

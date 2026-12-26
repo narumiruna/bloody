@@ -19,9 +19,10 @@ blood build bd.main
 ./bd
 ```
 
-1. Enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
-2. Enter `/model` to choose a model.
-3. Try a task in this repository:
+1. If **Trust project skills?** appears, press **Enter** to skip. Choose **Allow for this process** only if you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources.
+2. At the chat prompt, enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
+3. Enter `/model` to choose a model.
+4. Try a task in this repository:
 
    > Trace `/model` from the command handler to the model picker. Show me the relevant files without changing them.
 
@@ -33,6 +34,7 @@ blood build bd.main
 | --- | --- |
 | Change direction while `bd` works | Type a correction and press **Enter**. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter**. |
+| Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
 | Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
 | Stop the current task and discard queued messages | Press **Ctrl+C**. This does not undo changes. |
 | Continue a previous conversation | Enter `/resume` while idle. |

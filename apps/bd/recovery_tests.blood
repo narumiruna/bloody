@@ -1,6 +1,6 @@
 namespace bd
 
-priv fn reopen(dir: str) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn reopen(dir: str) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let app = sample_app()
     app.dir = dir.clone()
     app.config_path = dir.clone()
@@ -10,7 +10,7 @@ priv fn reopen(dir: str) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Cloc
 }
 
 test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         for between in [false, true] {
             let home = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move home)
@@ -54,7 +54,7 @@ test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
 }
 
 test "unexpected exit with pending tools recovers interleaved submissions only for review" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -83,7 +83,7 @@ test "unexpected exit with pending tools recovers interleaved submissions only f
 }
 
 test "dispatch consumes queued records once and Ctrl+C discards the remainder" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         for cancel in [false, true] {
             let home = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move home)

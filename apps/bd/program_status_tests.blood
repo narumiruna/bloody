@@ -14,7 +14,7 @@ test "OSC 7501 reports replace the entire root record only on transitions" {
 }
 
 test "program status waits for the whole queue and retains the final result until input" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         assert program_status(app) == .Idle
         submit(mut app, "first", false)
@@ -49,7 +49,7 @@ test "program status waits for the whole queue and retains the final result unti
 }
 
 test "program status stays working as a group of tools returns each result" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move project)
         let app = sample_app()
@@ -75,7 +75,7 @@ test "program status stays working as a group of tools returns each result" {
 }
 
 test "program status only blocks for interactive login and never includes credentials" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.binding = .None
         submit(mut app, "unsigned", false)

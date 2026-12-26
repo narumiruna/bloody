@@ -55,7 +55,7 @@ test "legacy settings default to YOLO and invalid explicit approval is never rep
 }
 
 test "approval is available before login and survives a restart, model change and provider switch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let dir = open_dir(home.path())?
@@ -114,7 +114,7 @@ test "debug is optional, strictly boolean and available without a provider" {
 }
 
 test "debug selection persists before login, survives login rollback and never resets the conversation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let dir = open_dir(home.path())?

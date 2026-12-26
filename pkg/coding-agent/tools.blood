@@ -49,7 +49,7 @@ priv fn bash_tool(approval: Approval) -> ai.Tool {
 pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
     let read = ai.Tool {
         name: "read"
-        description: "Read project text (UTF-8) or an image (PNG, JPEG, WebP, static GIF; large images are resized). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. Text is capped at 2,000 lines or 50 KiB. Follow the continuation offset for more lines."
+        description: "Read project or indexed skill files: text (UTF-8) or an image (PNG, JPEG, WebP, static GIF; large images are resized). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. Text is capped at 2,000 lines or 50 KiB. Follow the continuation offset for more lines."
         parameters: ["path", "offset", "limit"]
     }
     read.types.insert("offset", .OptionalPositiveInteger)

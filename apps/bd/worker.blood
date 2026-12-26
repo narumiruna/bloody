@@ -18,7 +18,7 @@ priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
     pending.with { mut text => text.push(delta) }
 }
 
-priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, skill: Option<coding_agent.Skill> = .None) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     match job {
         .Model { model, effort, input, binding, approval } => {
             let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
@@ -32,7 +32,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
                 .Err(e) => .Error(e)
             }
         }
-        .Tool { call, approval } => .Tool(approval.run(call, project, dir))
+        .Tool { call, approval } => .Tool(approval.run_with_skill(call, project, dir, skill))
         .Login { login, callback } => .Login(try ai.finish_login(login, callback))
     }
 }

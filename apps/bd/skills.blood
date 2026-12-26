@@ -1,0 +1,81 @@
+namespace bd
+
+// A reload grants no new project access. Roots that were removed or replaced
+// must not inherit trust just because they have the same path.
+priv fn refresh_skills(mut app: App, mut pins: coding_agent.SkillPins, trust: bool, ask: bool) needs { std.sys.Fs, std.os.Libc } {
+    app.rescan_skills = false
+    app.pending_roots = pins.discover(app.cwd, app.home, app.dir)
+    if !trust && ask {
+        for root in app.pending_roots {
+            if root.personal || app.skill_roots.contains(root) { continue }
+            app.trust_offset = 0
+            app.trust_next = .None
+            choose(mut app, .TrustSkills, "Trust project skills?", ["Skip", "Allow for this process"], 0)
+            return
+        }
+    }
+    decide_skills(mut app, pins, trust)
+}
+
+priv fn chat_key(mut app: App, pins: coding_agent.SkillPins, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    on_key(mut app, key)
+    if app.trust_decision.take() is .Some(allow) { decide_skills(mut app, pins, allow) }
+}
+
+priv fn decide_skills(mut app: App, pins: coding_agent.SkillPins, allow: bool) needs { std.sys.Fs, std.os.Libc } {
+    let roots: Vec<coding_agent.SkillRoot> = []
+    for root in app.pending_roots {
+        if root.personal || allow || app.skill_roots.contains(root) { roots.push(root.clone()) }
+    }
+    app.pending_roots.clear()
+    app.skill_roots = move roots
+    app.skills = pins.load(app.skill_roots, app.dir)
+    let prompt = app.skills.prompt()
+    if !(app.session.history[0] is .Message(m) && m.content == prompt) {
+        invalidate_compaction(mut app)
+        app.session.history[0] = .Message(ai.Message { role: .Developer, content: move prompt })
+        update_percent(mut app)
+    }
+    let warnings = std.mem.take(mut app.skills.warnings)
+    if app.cwd.is_empty() { warnings.push("Cannot verify the working directory. Skills disabled. Use /reload to retry.") }
+    if app.transcript.is_empty() && !warnings.is_empty() { app.startup_notices = true }
+    for warning in warnings { line(mut app, "  ! ", tui.single_line(warning)) }
+}
+
+// Reserve four rows for the picker. Only a rendered final page can grant
+// trust. Wrapping rather than clipping keeps even long paths inspectable.
+priv fn trust_page(mut app: App, cols: u64, rows: u64) -> str {
+    app.trust_next = .None
+    if cols < 26 || rows < 5 { return "\x1b[1;1H${tui.label("Resize to review · Esc skips", cols - 1)}" }
+    let lines: Vec<str> = []
+    for root in app.pending_roots {
+        if root.personal || app.skill_roots.contains(root) { continue }
+        let path = tui.single_line(root.path)
+        let start: u64 = 0
+        let at: u64 = 0
+        let cells: u64 = 0
+        while at < path.len() {
+            let cluster = std.text.cluster_in(path, at, path.len())
+            if cells + cluster.width >= cols {
+                lines.push(path[start..at].clone())
+                start = at
+                cells = 0
+            }
+            cells += cluster.width
+            at = cluster.end
+        }
+        lines.push(path[start..].clone())
+    }
+    let out = "\x1b[1;1H"
+    let end = std.num.min(app.trust_offset + rows - 4, lines.len())
+    for i in app.trust_offset..end { out.push("${lines[i]}\r\n") }
+    if end == lines.len() {
+        app.menu.labels[1] = "Allow for this process"
+        app.trust_next = .Some(0)
+    } else {
+        app.menu.labels[1] = "Next sources"
+        app.trust_next = .Some(end)
+    }
+    out.push(app.menu.render(cols, 4))
+    move out
+}

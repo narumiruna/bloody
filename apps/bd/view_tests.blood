@@ -26,7 +26,7 @@ test "full screen keeps the header and prompt pinned, reflows on resize and hide
 }
 
 test "slash suggestions filter immediately, Tab completes and Enter opens a local picker" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
         assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"]
@@ -55,7 +55,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
 }
 
 test "short terminals show a command before allowing selection" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
         assert frame(mut app, 80, 3).contains("→ /model")
@@ -75,7 +75,7 @@ test "short terminals show a command before allowing selection" {
 }
 
 test "Working stays at the prompt across model and tool steps until idle" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "task", false)
         assert frame(mut app, 80, 24).contains("\x1b[24;1H${DIM}Working…")
@@ -103,7 +103,7 @@ test "Working stays at the prompt across model and tool steps until idle" {
 }
 
 test "Working clears on failure and Ctrl+C" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "first", false)
         app.working = "Thinking"
@@ -127,7 +127,7 @@ test "signing in displays a cancellable wait state without a send prompt" {
 }
 
 test "no command suggestions while busy or in a secret field" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.screen = .Callback
         on_key(mut app, .Text("/mod"))
@@ -171,7 +171,7 @@ test "startup keeps the Bash warning readable on narrow and short terminals" {
     assert frame(mut app, 80, 2).contains("Bash YOLO: no prompt or sandbox. Runs as you outside the project.")
 }
 
-priv fn shell_preview(command: str) -> App {
+priv fn shell_preview(command: str) -> App needs { std.os.Libc } {
     let app = sample_app()
     provide { std.sys.MemFs, std.sys.Clock.Fixed } { submit(mut app, "task", false) }
     schedule(mut app)
@@ -185,7 +185,7 @@ priv fn shell_preview(command: str) -> App {
 }
 
 test "Bash is scheduled without a prompt even before the first measured frame" {
-    let app = shell_preview("echo hello")
+    let app = provide { std.os.Libc } { shell_preview("echo hello") }
     assert app.screen is .Chat && app.job is .Some(.Tool { approval: .Yolo, .. })
     let widths: Vec<u64> = [0, 32, 80]
     for cols in widths {
@@ -195,7 +195,7 @@ test "Bash is scheduled without a prompt even before the first measured frame" {
 }
 
 test "a long Bash preview scrolls and reflows without gating or rescheduling the job" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456END")
         let tail = frame(mut app, 32, 5)
         assert tail.contains("… Bash   echo") && !tail.contains("END") && !tail.contains("Allow once")
@@ -241,7 +241,7 @@ test "mixed history separates replies, resets styling and keeps chat controls pi
 }
 
 test "expanded preview is literal across pages and cancellation replaces it with an interruption" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let command = std.text.repeat(r#"echo \"**文字**\" `date` \u001b\n"#, 5)
         let app = shell_preview(command)
         let .Some(.Tool { call, .. }) = app.job.take() else { assert false; return }
@@ -283,7 +283,7 @@ test "transcript scrollbar tracks wrapped history and disappears when it fits" {
 }
 
 test "Ctrl+O toggles tool results without editing the draft or model history" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = shell_preview("echo hello")
         let _ = app.job.take()
         receive(mut app, .Tool(coding_agent.ToolResult { output: "first\nsecond" }))
@@ -301,7 +301,7 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
 }
 
 test "Shift Enter adds a visible line in the same unsent chat message" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("第一行"))
         on_key(mut app, .ShiftEnter)
@@ -318,7 +318,7 @@ test "Shift Enter adds a visible line in the same unsent chat message" {
 }
 
 test "multiline arrows edit the draft before history and restore its caret" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.sent.push("older")
         on_key(mut app, .Text("界ab\nxyz"))
@@ -333,7 +333,7 @@ test "multiline arrows edit the draft before history and restore its caret" {
 }
 
 test "movement keeps slash selection and picker navigation stays in the picker" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
         on_key(mut app, .PageDown)
@@ -360,7 +360,7 @@ test "movement keeps slash selection and picker navigation stays in the picker" 
 }
 
 test "/thinking saves the selected level and shows the effective effort while working" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -388,11 +388,11 @@ test "/thinking saves the selected level and shows the effective effort while wo
 
 test "review replay across terminal sizes keeps the current operation and failures visible" {
     for light in [false, true] {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } { replay_theme(light) }
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } { replay_theme(light) }
     }
 }
 
-priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } {
+priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, std.os.Libc } {
         let app = sample_app()
         app.light = light
         app.cwd = "/src/bd"
@@ -429,7 +429,7 @@ priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Cl
 }
 
 test "steering keeps the clock while a queued follow-up starts a new turn" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "review", false)
         submit(mut app, "focus on tests", false)
@@ -447,7 +447,7 @@ test "steering keeps the clock while a queued follow-up starts a new turn" {
 }
 
 test "comfortable chrome, compact fallback, history updates and opt-in native file links" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.home = "/home/me"
         app.cwd = "/home/me/src/project"
@@ -474,7 +474,7 @@ test "comfortable chrome, compact fallback, history updates and opt-in native fi
 }
 
 test "turn clock survives job transitions, respects motion preference and leaves history alone" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "第一行 👩‍💻\nreview", false)
         schedule(mut app)

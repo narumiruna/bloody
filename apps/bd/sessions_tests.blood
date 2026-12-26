@@ -1,7 +1,7 @@
 namespace bd
 
 test "session journal appends model history once and advances UUIDv7 on /new within one millisecond" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -57,7 +57,7 @@ priv layer UnavailableRandom: std.sys.Random {
 }
 
 test "session ID generation failure leaves chat usable without creating a journal" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, UnavailableRandom } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, UnavailableRandom, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -71,7 +71,7 @@ test "session ID generation failure leaves chat usable without creating a journa
 }
 
 test "session journal never overwrites a colliding UUIDv7 file" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -89,7 +89,7 @@ test "session journal never overwrites a colliding UUIDv7 file" {
 }
 
 test "session journal rejects symlink directories without stopping chat" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -104,7 +104,7 @@ test "session journal rejects symlink directories without stopping chat" {
 }
 
 test "/resume restores idle history and appends only new messages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -140,7 +140,7 @@ test "/resume restores idle history and appends only new messages" {
 }
 
 test "/resume lists UUIDv7 and legacy journals and appends to the selected legacy file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -181,7 +181,7 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
 }
 
 test "/resume keeps the current conversation if a journal changed or is incomplete" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -206,7 +206,7 @@ test "/resume keeps the current conversation if a journal changed or is incomple
 }
 
 test "resumed oversized image history stops before transport without replaying tools or rewriting the journal" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -242,7 +242,7 @@ test "resumed oversized image history stops before transport without replaying t
 }
 
 test "resumed inspection ranges use the recorded schema and preserve failures and literal commands" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()

@@ -28,8 +28,18 @@ priv fn start_turn(mut app: App) needs { std.sys.Clock } {
     app.elapsed = 0
 }
 
-priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool) -> Option<tui.Key>
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+// Re-resolve the pinned working directory on every scan. Its original
+// name can refer to a different checkout after a rename.
+priv fn project_location(project: std.os.Fd) -> str needs { std.sys.Fs } {
+    let path = std.sys.Fs.read_link(directory_path(project)) ?? return ""
+    let id = (std.sys.Fs.stat_fd(project) ?? return "").file_id() ?? return ""
+    let current = std.sys.Fs.lstat(path) ?? return ""
+    if current.kind != .Dir || current.file_id() != .Some(id) { return "" }
+    move path
+}
+
+priv fn input(mut app: App, mut pins: coding_agent.SkillPins, project: std.os.Fd, mut terminal: tui.Terminal, busy: bool) -> Option<tui.Key>
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
     let foreground = !app.working.is_empty()
     let keys = loop {
         let events = terminal.read(busy)?
@@ -37,6 +47,8 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool) -> Option<tu
         if cols != app.cols || rows != app.rows {
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
+            // Input collected before a resize referred to the previous page.
+            if app.screen is .TrustSkills && events.contains(.Enter) { return .None }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.turn_start.is_some() {
@@ -55,7 +67,13 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool) -> Option<tu
         if foreground && key is .Interrupt { return .Some(.Interrupt) }
         if foreground && key is .Eof { return .Some(.Eof) }
         let hidden = app.screen is .ApiKey || app.screen is .Callback
-        on_key(mut app, key)
+        chat_key(mut app, pins, key)
+        if app.rescan_skills {
+            app.cwd = project_location(project)
+            refresh_skills(mut app, mut pins, false, true)
+            // Render new trust choices before accepting a selection.
+            if app.screen is .TrustSkills { break }
+        }
         save_session(mut app)
         if app.quit || app.job.is_some() || (foreground && app.working.is_empty()) || (hidden && app.screen is .Chat) { return .None }
     }
@@ -84,9 +102,9 @@ priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>,
     }
 }
 
-priv fn run_attempt(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jobs: [Job],
+priv fn run_attempt(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, project: std.os.Fd, jobs: [Job],
     results: std.sync.Channel<Summary>, mut done: Map<u64, Finished>) -> Option<tui.Key>
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     render(mut app, terminal)?
     let cancel: Option<tui.Key> = .None
@@ -97,8 +115,12 @@ priv fn run_attempt(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd
     let pending = std.sync.Mutex.new<str>("")
     defer { let _ = std.sync.Mutex.into_inner(move pending) }
     let dir = app.dir.clone()
+    let grants: Vec<Option<coding_agent.Skill>> = []
+    for item in jobs {
+        grants.push(if item is .Tool { call, approval } { app.skills.for_read(call, approval) } else { .None })
+    }
     scope {
-        let worker = fork { work_group(jobs, project, dir, pending, replies) }
+        let worker = fork { work_group(jobs, project, dir, pending, replies, grants) }
         defer worker.cancel()
         while !app.quit && !app.working.is_empty() {
             if poll_summary(mut app, results) {
@@ -119,7 +141,7 @@ priv fn run_attempt(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd
                 app.working = "Tools · ${done.len()} of ${jobs.len()} finished"
                 render(mut app, terminal)?
             }
-            cancel = input(mut app, mut terminal, true)?
+            cancel = input(mut app, mut pins, project, mut terminal, true)?
             if cancel.is_some() {
                 // Close before draining: results published during the input poll
                 // still count, but late replies during teardown cannot be accepted.
@@ -134,8 +156,8 @@ priv fn run_attempt(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd
     move cancel
 }
 
-priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
+priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     check_config(app)?
     if app.session.busy() { let _ = tick(mut app) }
@@ -161,7 +183,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, mo
     let retries: u64 = 0
     let cancel = loop {
         let done: Map<u64, Finished> = Map.new()
-        let key = run_attempt(mut app, mut terminal, project, jobs, results, mut done)?
+        let key = run_attempt(mut app, mut pins, mut terminal, project, jobs, results, mut done)?
         if key.is_none() && jobs[0] is .Model { .. } && done.get_view(0) is .Some(item) && item.reply is .Error(failure) {
             let delay = retry_delay(failure, retries)
             if delay > 0 {
@@ -171,7 +193,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, mo
                 trace.retry_after_ms = .Some(delay * 1000)
                 log_event(mut app, .Finish { trace, outcome: .Provider(failure.error) })
                 retries += 1
-                let interrupt = wait_for_retry(mut app, mut terminal, results, failure, retries, delay)?
+                let interrupt = wait_for_retry(mut app, mut pins, project, mut terminal, results, failure, retries, delay)?
                 if interrupt.is_some() { break move interrupt }
                 check_config(app)?
                 app.working = "Thinking · Retry $retries/$MAX_RETRIES"
@@ -205,8 +227,8 @@ priv fn branch_name() -> str needs { std.sys.Process } {
     tui.label(result.stdout.trim(), 32)
 }
 
-priv fn run(mut app: App, prompt: str) needs {
-    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
+priv fn run(mut app: App, prompt: str, trust: bool) needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.Clock, std.tasks.Tasks
 } fails { std.sys.IoError, StorageError } {
     let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
@@ -214,11 +236,20 @@ priv fn run(mut app: App, prompt: str) needs {
     let terminal = tui.Terminal.open()?
     defer terminal.close()
     errdefer write_status(mut app, .Error)
-    app.cwd = std.sys.Fs.resolve(".")?
+    app.cwd = project_location(project)
     app.branch = branch_name()
     if app.detailed_ui { app.transcript.toggle_tools() }
     log_event(mut app, .Startup)
-    if !prompt.is_empty() { submit(mut app, prompt, false) }
+    let pins = coding_agent.SkillPins.new()
+    defer pins.close()
+    refresh_skills(mut app, mut pins, trust, prompt.is_empty())
+    if !prompt.is_empty() {
+        submit(mut app, prompt, false)
+        if app.rescan_skills {
+            app.cwd = project_location(project)
+            refresh_skills(mut app, mut pins, false, false)
+        }
+    }
     while !app.quit {
         // End this scope on session, account or model changes. Cancellation
         // covers both the blocked channel receive and any in-flight HTTP job.
@@ -265,16 +296,16 @@ priv fn run(mut app: App, prompt: str) needs {
                     }
                 }
                 if app.job.take() is .Some(job) {
-                    run_job(mut app, mut terminal, project, move job, results)?
+                    run_job(mut app, mut pins, mut terminal, project, move job, results)?
                 } else {
                     render(mut app, terminal)?
                     if app.compact.active.is_none() {
-                        let _ = input(mut app, mut terminal, false)?
+                        let _ = input(mut app, mut pins, project, mut terminal, false)?
                     } else {
                         // Don't repaint an idle terminal on every background poll.
                         while app.compact.active.is_some() && !app.quit && app.job.is_none() &&
                               (!app.session.busy() || app.compact.waiting) {
-                            let _ = input(mut app, mut terminal, true)?
+                            let _ = input(mut app, mut pins, project, mut terminal, true)?
                             report_status(mut app)
                             if poll_summary(mut app, results) { break }
                         }
@@ -289,13 +320,20 @@ priv fn run(mut app: App, prompt: str) needs {
 priv fn initial_prompt(args: Vec<str>) -> Option<str> {
     if args.is_empty() { return .Some("") }
     if args.len() != 2 || (args[0] != "--prompt" && args[0] != "-p") { return .None }
-    let text = args[1].trim()
+    let text = prompt_text(args[1])
     if text.is_empty() { return .None }
     .Some(move text)
 }
 
+priv fn options(args: Vec<str>) -> Option<(str, bool)> {
+    if args.get_view(0) == .Some("--trust-project-skills") {
+        return .Some((initial_prompt(args.slice(1, args.len())) ?? return .None, true))
+    }
+    .Some((initial_prompt(args) ?? return .None, false))
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             std.sys.Stdio.write_out(r#"Usage: bd [OPTIONS]
@@ -304,16 +342,18 @@ Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in or / to list commands.
 
 Options:
-  -p, --prompt TEXT  Send an initial message and keep the chat open
-  -h, --help         Show this help and exit
+  --trust-project-skills  Enable this project's .agents/skills for this process
+  -p, --prompt TEXT       Send an initial message (personal skills only by default)
+  -h, --help              Show this help and exit
 
 Example:
   bd -p "print hello world"
+  bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
 "#) ?? return 1
             return 0
         }
-        let .Some(prompt) = initial_prompt(args) else {
-            std.sys.Stdio.eprintln("Usage: bd [-p TEXT | --prompt TEXT] (TEXT must not be empty). See bd --help.")
+        let .Some((prompt, trust)) = options(args) else {
+            std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [-p TEXT | --prompt TEXT] (TEXT must not be empty). See bd --help.")
             return 2
         }
         if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
@@ -341,7 +381,7 @@ Example:
             if theme == "mint" { app.accent = "\x1b[38;2;115;217;176m" }
             app.motion = std.sys.Env.var_non_empty("BD_REDUCED_MOTION").is_none() &&
                 std.sys.Env.var_non_empty("TERM") != .Some("dumb")
-            run(mut app, prompt)?
+            run(mut app, prompt, trust)?
             0
         } catch {
             StorageError.StorageBusy => {

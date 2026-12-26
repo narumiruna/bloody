@@ -1,0 +1,261 @@
+namespace bd
+
+priv fn skill_command_app(home: str) -> App needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, StorageError } {
+    let app = sample_app()
+    let pins = coding_agent.SkillPins.new()
+    defer pins.close()
+    app.dir = open_dir(home)?
+    app.config_path = app.dir.clone()
+    app.home = home.clone()
+    app.cwd = "$home/project"
+    std.sys.Fs.make_dir_all(app.cwd)?
+    let root = "$home/.agents/skills"
+    std.sys.Fs.make_dir_all("$root/check")?
+    std.sys.Fs.make_dir_all("$root/check-workspace")?
+    std.sys.write_text("$root/check/SKILL.md", "---\ndescription: Check a package\n---\nPACKAGE_BODY\n")?
+    std.sys.write_text("$root/check-workspace/SKILL.md", "---\ndescription: 檢查工作區\ndisable-model-invocation: true\n---\nMANUAL_BODY\n")?
+    let roots = pins.discover(app.cwd, app.home, app.dir)
+    app.skills = pins.load(roots, app.dir)
+    reset_session(mut app)
+    move app
+}
+
+test "only Enter on Allow adds project commands; Escape and Ctrl+C skip even with Allow highlighted" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let project = "${app.cwd}/.agents/skills/project-only"
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text("$project/SKILL.md", "---\ndescription: Project only\n---\nProject instructions\n")?
+        for key in [tui.Key.Enter, .Escape, .Interrupt] {
+            refresh_skills(mut app, mut pins, false, true)
+            assert app.screen is .TrustSkills && app.menu.index == 0
+            let _ = frame(mut app, 100, 24)
+            if !(key is .Enter) { chat_key(mut app, pins, .Down) }
+            chat_key(mut app, pins, key)
+            assert app.screen is .Chat && !app.quit && app.skills.items.len() == 2
+            assert !app.skills.prompt().contains("project-only")
+        }
+        refresh_skills(mut app, mut pins, false, true)
+        let _ = frame(mut app, 100, 24)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        on_key(mut app, .Text("/skill:project"))
+        assert app.suggestions.labels == ["/skill:project-only"]
+    }
+}
+
+test "skill completion keeps built-ins first, clips long labels and includes manual-only skills" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        on_key(mut app, .Text("/"))
+        assert app.suggestions.labels.slice(0, 8) == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"]
+        on_key(mut app, .Text("skill:"))
+        assert app.suggestions.labels.len() == 2
+        on_key(mut app, .Text("check-w"))
+        assert app.suggestions.labels == ["/skill:check-workspace"]
+        let wide = frame(mut app, 80, 12)
+        assert wide.contains("→ /skill:check-workspace") && wide.contains("檢查工作區") && !wide.contains("Sign in")
+        assert frame(mut app, 12, 2).contains("→ /skill:c…")
+        on_key(mut app, .Escape)
+        assert app.editor.text == "/skill:check-w" && app.suggestions.labels.is_empty()
+        on_key(mut app, .Text("o"))
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/skill:check-workspace" && !app.session.busy()
+        on_key(mut app, .Enter)
+        assert app.sent == ["/skill:check-workspace"] && app.session.history.len() == 2
+        assert app.session.history[0] is .Message(m) && !m.content.contains("檢查工作區")
+        assert app.session.history[1] is .Message(m) && m.role == .User && m.content.contains("MANUAL_BODY") && !m.content.contains("disable-model-invocation")
+        on_key(mut app, .Up)
+        assert app.editor.text == "/skill:check-workspace" && app.suggestions.labels.is_empty()
+        on_key(mut app, .AltEnter)
+        assert app.session.queued() == 0 && app.sent.len() == 1 && app.transcript.contains("Finish the task")
+    }
+}
+
+test "skill commands stay out of secret fields and reject credentials, unavailable files and unknown names locally" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        for screen in [Screen.ApiKey, .Callback] {
+            app.screen = screen
+            on_key(mut app, .Text("/skill:check"))
+            on_key(mut app, .Tab)
+            assert app.suggestions.labels.is_empty() && !frame(mut app, 80, 20).contains("/skill:")
+            on_key(mut app, .Escape)
+            assert app.editor.text.is_empty()
+        }
+        app.binding = .None
+        submit(mut app, "/skill:check", false)
+        assert app.transcript.contains("Use /login")
+        app.binding = .Some(identity(fake_key()))
+        for secret in ["sk-PRIVATE", "notes\n  sk-PRIVATE", "key=sk-PRIVATE", "see http://localhost:1455/auth/callback?code=PRIVATE"] {
+            app.transcript = tui.Transcript.new()
+            submit(mut app, "/skill:check\t$secret", false)
+            assert app.transcript.contains("Enter credentials") && !app.transcript.contains("PRIVATE")
+        }
+        std.sys.Fs.remove("${app.home}/.agents/skills/check/SKILL.md")?
+        let oversized = "---\ndescription: Too large\n---\n${std.text.repeat("x", 300 * 1024)}"
+        std.sys.write_text("${app.home}/.agents/skills/check-workspace/SKILL.md", oversized)?
+        for command in ["/skill:missing", "/skill:check", "/skill:check-workspace"] {
+            app.transcript = tui.Transcript.new()
+            submit(mut app, command, true)
+            assert !app.transcript.is_empty() && !app.transcript.contains("Commands:")
+        }
+        save_session(mut app)
+        assert app.sent.is_empty() && app.skill_commands.len() == 0 && app.session.history.len() == 1
+        assert !app.session.busy() && app.session.queued() == 0 && app.job.is_none() && app.journal.file.is_none()
+    }
+}
+
+// The old tagged decoder must still see the same message and ignore display metadata.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum PreviousSessionMessage {
+    Message { role: ai.Role, content: str, images: Vec<str> }
+}
+
+test "the model receives one expansion; the picker, transcript and recall restore the command without replay" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        app.settings.debug = true
+        let command = "/skill:check task-list  你好\n  ARG_MARKER  \n"
+        assert initial_prompt(["-p", command.clone()]) == .Some(command.clone())
+        on_key(mut app, .Text(command.clone()))
+        assert app.suggestions.labels.is_empty()
+        on_key(mut app, .Enter)
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        assert input.len() == 2
+        let .Message(user) = input[1] else { assert false; return }
+        assert user.role == .User && user.content.contains("check/SKILL.md") && user.content.contains("PACKAGE_BODY")
+        assert user.content.ends_with("task-list  你好\n  ARG_MARKER  \n") && !user.content.contains("description:")
+        assert app.transcript.contains("/skill:check task-list") && !app.transcript.contains("PACKAGE_BODY")
+        let trace = start_trace(mut app, .Model)
+        let outcome = receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        log_event(mut app, .Finish { trace, outcome })
+        schedule(mut app)
+        let log = std.sys.Fs.read_text("${app.dir}/debug.log")?
+        assert log.contains("model.finish") && !log.contains(app.home) && !log.contains("ARG_MARKER") && !log.contains("PACKAGE_BODY")
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.journal.name}"
+        let original = std.sys.Fs.read_text(path)?
+        let lines = original.lines()
+        assert lines.len() == 3 && !lines[0].contains("skill_command") && !lines[2].contains("skill_command")
+        assert std.json.decode<PreviousSessionMessage>(lines[1])? is .Message { role: .User, content, .. } && content == user.content
+        submit(mut app, "/new", false)
+        assert app.skill_commands.len() == 0 && app.session.history[0] is .Message(m) && m.content == app.skills.prompt()
+        std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "---\ndescription: New index\n---\nREPLACED_BODY\n")?
+        let roots = pins.discover(app.cwd, app.home, app.dir)
+        app.skills = pins.load(roots, app.dir)
+        submit(mut app, "/resume", false)
+        assert app.screen is .Resumes && app.menu.labels[0].contains("/skill:check task-list") && !app.menu.labels[0].contains("PACKAGE_BODY")
+        on_key(mut app, .Enter)
+        assert app.session.next() is .Idle && app.session.queued() == 0 && app.job.is_none()
+        assert app.session.history[0] is .Message(m) && m.content.contains("New index")
+        assert app.session.history[1] is .Message(m) && m.content == user.content
+        assert app.transcript.contains("/skill:check task-list") && !app.transcript.contains("PACKAGE_BODY")
+        assert app.sent == [command.clone()] && app.skill_commands.get_view(1) is .Some(saved) && saved == command
+        on_key(mut app, .Up)
+        assert app.editor.text == command
+        save_session(mut app)
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "recalling a deleted skill cannot invoke a surviving prefix match after reload" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        on_key(mut app, .Text("/skill:check"))
+        on_key(mut app, .Enter)
+        assert app.sent == ["/skill:check"]
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        std.sys.Fs.remove("${app.home}/.agents/skills/check/SKILL.md")?
+        write_private("${app.dir}/settings.json", std.json.encode(app.settings))?
+        submit(mut app, "/reload", false)
+        assert app.rescan_skills
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.skills.items.len() == 1 && app.skills.items[0].name == "check-workspace"
+        for key in [tui.Key.Delete, .Text(""), .End] {
+            on_key(mut app, .Up)
+            assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
+            on_key(mut app, key)
+            assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
+            on_key(mut app, .Enter)
+            assert app.transcript.contains("Unknown skill.") && !app.session.busy()
+            assert app.session.history.len() == 3 && app.sent == ["/skill:check"]
+        }
+        on_key(mut app, .Up)
+        on_key(mut app, .Text("-"))
+        assert app.suggestions.labels == ["/skill:check-workspace"]
+        on_key(mut app, .Backspace)
+        assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
+        on_key(mut app, .Text("-w"))
+        assert app.suggestions.labels == ["/skill:check-workspace"]
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/skill:check-workspace"
+    }
+}
+
+test "CRLF separates a startup skill from its arguments once, including after recall" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let args = "Explain\r\n  next  \n"
+        let command = "/skill:check\r\n$args"
+        let .Some(prompt) = initial_prompt(["-p", command.clone()]) else { assert false; return }
+        submit(mut app, prompt, false)
+        let .Message(first) = app.session.history[1] else { assert false; return }
+        let sent = first.content.clone()
+        assert sent.ends_with("</skill>\n\n$args")
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        on_key(mut app, .Up)
+        assert app.editor.text == command
+        on_key(mut app, .Enter)
+        assert app.session.history[3] is .Message(repeated) && repeated.content == sent
+        assert expand_skill(app, "/skill:check\r\n\n more") is .Ok(text) && text.ends_with("</skill>\n\n\n more")
+    }
+}
+
+test "manual command indices exclude queue records and do not change plain message entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        submit(mut app, "first", false)
+        submit(mut app, "correction", false)
+        assert app.session.next() is .Model
+        app.session.reply(ai.Completion { text: "ok", usage: .None })
+        assert app.session.next() is .Idle
+        submit(mut app, "/skill:check\nnext", false)
+        save_session(mut app)
+        let lines = std.sys.Fs.read_text("${app.dir}/sessions/${app.journal.name}")?.lines()
+        assert lines.len() == 6 && !lines[1].contains("skill_command") && !lines[3].contains("skill_command") && lines[5].contains("skill_command")
+        let resumed = reopen(app.dir)
+        assert resumed.sent == ["first", "correction", "/skill:check\nnext"]
+        assert resumed.skill_commands.get_view(4) == .Some("/skill:check\nnext")
+        assert resumed.session.history[4] is .Message(m) && m.content.contains("PACKAGE_BODY") && m.content.contains("next")
+        assert resumed.session.next() is .Idle && resumed.job.is_none()
+    }
+}

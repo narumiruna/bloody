@@ -1,7 +1,10 @@
 namespace bd
 
+priv const SKILL_PREFIX: str = "/skill:"
+priv const CREDENTIAL_WARNING: str = "Not sent. Enter credentials only in /login."
+
 priv fn suggesting(app: App) -> bool {
-    // Keep at least one full command name and the input visible together.
+    // Keep the built-in command names and the input visible together.
     let fits = (app.cols == 0 || app.cols >= 12) && (app.rows == 0 || app.rows >= 2)
     app.screen is .Chat && !app.suggestions.labels.is_empty() && fits
 }
@@ -10,19 +13,71 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
+    // A saved skill is an exact command, even if it is no longer indexed.
+    if app.history_offset > 0 && app.history_offset <= app.sent.len() && app.editor.text.starts_with(SKILL_PREFIX) &&
+        app.editor.text == app.sent[app.sent.len() - app.history_offset] { return }
     for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
+    if !SKILL_PREFIX.starts_with(app.editor.text) && !app.editor.text.starts_with(SKILL_PREFIX) { return }
+    let start = std.num.min(SKILL_PREFIX.len(), app.editor.text.len())
+    let prefix: view str = app.editor.text[start..]
+    for skill in app.skills.items {
+        if !skill.name.starts_with(prefix) { continue }
+        // A fully typed name can also be a prefix of an earlier suggestion.
+        if skill.name == prefix { app.suggestions.index = app.suggestions.labels.len() }
+        app.suggestions.labels.push("$SKILL_PREFIX${skill.name}")
+    }
 }
 
-priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock } {
-    if text.is_empty() { return }
-    app.transcript.follow()
-    if text.starts_with("/") {
-        if app.session.busy() {
-            line(mut app, "  ! ", "Finish the task or press Ctrl+C before using slash commands.")
-            return
+priv fn skill_credentials(args: str) -> bool {
+    if args.contains("http://localhost:1455/") { return true }
+    // Check pasted keys anywhere in the arguments, but not words such as task-list.
+    let start: u64 = 0
+    while start < args.len() {
+        let at = args.find_from("sk-", start) ?? return false
+        if at == 0 { return true }
+        let c = args.byte(at - 1)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return true }
+        start = at + 3
+    }
+    false
+}
+
+// A skill argument may end in Markdown whitespace or a final newline.
+priv fn prompt_text(text: str) -> str {
+    let start = std.text.trim_start_view(text)
+    if start.starts_with(SKILL_PREFIX) { return start.to_owned() }
+    text.trim()
+}
+
+priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let end = text.len()
+    let start = end
+    for pair in std.text.char_indices(text) {
+        let (at, scalar) = pair
+        if std.text.is_whitespace(scalar) {
+            end = at
+            start = at + std.text.scalar_len(text.byte(at))
+            if scalar == '\r' && start < text.len() && text.byte(start) == '\n' { start += 1 }
+            break
         }
+    }
+    let args: view str = text[start..]
+    if skill_credentials(args) { return .Err(CREDENTIAL_WARNING.clone()) }
+    app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
+}
+
+priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if text.is_empty() { return }
+    app.startup_notices = false
+    app.transcript.follow()
+    if text.starts_with("/") && (app.session.busy() || !app.working.is_empty() || app.job.is_some()) {
+        line(mut app, "  ! ", "Finish the task or press Ctrl+C before using slash commands.")
+        return
+    }
+    let manual = text.starts_with(SKILL_PREFIX)
+    if text.starts_with("/") && !manual {
         match text {
             "/compact" => manual_compact(mut app)
             "/new" => {
@@ -37,7 +92,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new  /skill:name")
         }
         return
     }
@@ -46,11 +101,20 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
         return
     }
     if text.starts_with("http://localhost:1455/") || text.starts_with("sk-") {
-        line(mut app, "  ! ", "Not sent. Enter credentials only in /login.")
+        line(mut app, "  ! ", CREDENTIAL_WARNING)
         return
     }
-    let delivery = app.session.submit(text.clone(), follow)
+    let content = if manual {
+        let expanded = expand_skill(app, text)
+        match move expanded {
+            .Ok(message) => move message
+            .Err(error) => return line(mut app, "  ! ", error)
+        }
+    } else { text.clone() }
+    let index = app.session.history.len()
+    let delivery = app.session.submit(move content, follow)
     if delivery == .Start {
+        if manual { app.skill_commands.insert(index, text.clone()) }
         app.foreground = .Idle
         start_turn(mut app)
     } else {
@@ -71,6 +135,14 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     app.screen = .Chat
     let index = app.menu.index
     match screen {
+        .TrustSkills => {
+            if index == 0 || app.trust_next == .Some(0) { app.trust_decision = .Some(index == 1) }
+            else {
+                app.screen = .TrustSkills
+                app.menu.index = 0
+                if app.trust_next.take() is .Some(next) { app.trust_offset = next }
+            }
+        }
         .Resumes => resume_chat(mut app, index)
         .Login => begin_login(mut app, index)
         .Models => {
@@ -116,7 +188,11 @@ priv fn recall(mut app: App, older: bool) {
         }
     }
     let _ = app.editor.take()
-    app.editor.apply(.Text(app.sent[app.sent.len() - app.history_offset].clone()))
+    let saved = app.sent[app.sent.len() - app.history_offset]
+    // Pasting normalizes line endings. Recalling a skill must not change
+    // arguments originally supplied via -p.
+    if saved.starts_with(SKILL_PREFIX) { app.editor.text = saved.clone() }
+    else { app.editor.apply(.Text(saved.clone())) }
 }
 
 priv fn reset_recall(mut app: App) {
@@ -124,7 +200,7 @@ priv fn reset_recall(mut app: App) {
     app.draft = tui.Editor.new()
 }
 
-priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if app.foreground is .Done || app.foreground is .Error { app.foreground = .Idle }
     if key is .Eof {
         if app.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.", .Cancelled) }
@@ -149,6 +225,11 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             app.menu.scroll(up, if wheel { 1 } else { app.menu.page_size(available_rows(rows)) })
         } else if wheel { app.transcript.scroll(up, 3) }
         else { app.transcript.page(up) }
+        return
+    }
+    if app.screen is .TrustSkills && (key is .Escape || key is .Interrupt) {
+        app.menu.index = 0
+        select(mut app)
         return
     }
     if key is .Interrupt {
@@ -198,17 +279,18 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         if key is .Enter || key is .AltEnter {
             reset_recall(mut app)
             app.suggestions.labels.clear()
-            let text = app.editor.take().trim()
-            if app.screen is .Chat { submit(mut app, text, key is .AltEnter) }
-            else { submit_secret(mut app, text) }
+            let text = app.editor.take()
+            if app.screen is .Chat { submit(mut app, prompt_text(text), key is .AltEnter) }
+            else { submit_secret(mut app, text.trim()) }
         } else {
+            // Editor keys insert, remove or move. No-op keys must not
+            // reopen a dismissed completion menu.
+            let before = app.editor.text.len()
             if key is .ShiftEnter {
                 if app.screen != .Chat { return }
                 app.editor.apply(.Text("\n"))
             } else { app.editor.apply(key) }
-            if key is .Text(_) || key is .Backspace || key is .Delete || key is .Clear || key is .ShiftEnter {
-                complete(mut app)
-            }
+            if before != app.editor.text.len() { complete(mut app) }
         }
     } else if key is .Enter {
         select(mut app)
