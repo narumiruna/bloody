@@ -142,7 +142,7 @@ Run `/reload` to apply the whole file. A conflict, invalid key or unknown action
 
 ### Run Bash from chat
 
-**This is not a sandbox.** At an idle chat prompt, type `!printf hello` or `!!printf hello` and press Enter. Review the complete quoted command and the sharing mode. Cancel is selected by default. Select **Run** and press Enter to execute. If the command does not fit, enlarge the window or shorten it. To send text starting with `!`, type `\!` instead. A prompt passed with `-p` does not start Bash.
+**This is not a sandbox.** At an idle chat prompt, type `!printf hello` or `!!printf hello` and press Enter. Review the complete quoted command and the sharing mode. Cancel is selected by default. Select **Run** and press Enter to execute. If the command does not fit, enlarge the window or shorten it. To send text starting with `!`, type `\!` instead. For literal backslashes before that `!`, type one extra backslash: `\\!` sends `\!`. A prompt passed with `-p` does not start Bash or remove an escape.
 
 - `!` attaches the command, status and bounded output as user-provided data to your next message, **not** a separate request. Esc detaches it before you send. Once sent, the data is part of model history and the plaintext journal, and may be summarized. Recalling the prompt does not attach the output again, even after `/resume`.
 - `!!` displays the result only in this terminal. bd excludes it from input history, model requests, summaries, the journal and debug logs.

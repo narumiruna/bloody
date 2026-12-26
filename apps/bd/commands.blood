@@ -233,7 +233,7 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock,
     }
     let before = app.sent.len()
     let queued = follow || app.editing_follow == .Some(true)
-    if prompt.starts_with("\\!") { submit(mut app, prompt[1..].clone(), queued) }
+    if prompt.starts_with("\\") && bang_prefix(prompt) { submit(mut app, prompt[1..].clone(), queued) }
     else { submit(mut app, prompt, queued) }
     if app.editing_follow.is_some() {
         if app.sent.len() > before { finish_draft(mut app, true) }
@@ -242,6 +242,11 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock,
 }
 
 priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    // A held Delete in the drafts picker must not discard another item or
+    // continue deleting from the parked editor once the last item is gone.
+    if key is .RepeatDelete {
+        if !app.repeat_delete || !editing(app) { return }
+    } else { app.repeat_delete = key is .Delete && editing(app) }
     if app.foreground is .Done || app.foreground is .Error { app.foreground = .Idle }
     app.notice = ""
     if key is .Eof {

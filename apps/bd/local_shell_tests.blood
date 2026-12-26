@@ -104,6 +104,32 @@ test "literal exclamation marks recall as chat before and after resume" {
     }
 }
 
+test "resumed CLI text preserves literal backslashes before a bang" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "\\!literal", false)
+        app.session.reply(ai.Completion { text: "ok", usage: .None })
+        schedule(mut app)
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        on_key(mut resumed, .Up)
+        assert resumed.editor.text == "\\\\!literal"
+        on_key(mut resumed, .Enter)
+        assert resumed.session.history[3] is .Message(m) && m.content == "\\!literal"
+        on_key(mut resumed, .Up)
+        on_key(mut resumed, .AltEnter)
+        on_key(mut resumed, .TakeQueue)
+        on_key(mut resumed, .Enter)
+        assert resumed.editor.text == "\\\\!literal"
+        on_key(mut resumed, .Enter)
+        assert resumed.session.queued_input(0) is .Some(item) && item.text == "\\!literal"
+    }
+}
+
 test "resume keeps the attached result in context but out of recall and new drafts" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?

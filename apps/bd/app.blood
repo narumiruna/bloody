@@ -38,6 +38,7 @@ priv struct App {
     parked: tui.Editor = tui.Editor.new()
     editing_follow: Option<bool> = .None
     draft_index: u64 = 0
+    repeat_delete: bool = false
     sent: Vec<str> = []
     history_offset: u64 = 0
     draft: tui.Editor = tui.Editor.new()

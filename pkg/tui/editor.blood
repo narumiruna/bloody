@@ -98,7 +98,7 @@ priv fn Editor.edit(mut e: Editor, key: Key, hidden: bool) {
         .Text(s) => e.insert(s, hidden, if s.contains("\n") { .Atomic } else { .Typing })
         .Paste(s) => e.insert(s, hidden, .Paste)
         .Backspace if at > 0 => e.change(e.previous(at), at, "", hidden)
-        .Delete if at < e.text.len() => e.change(at, glyph(e, at, std.u64.MAX).end, "", hidden)
+        .Delete | .RepeatDelete if at < e.text.len() => e.change(at, glyph(e, at, std.u64.MAX).end, "", hidden)
         .Left if at > 0 => e.trailing = e.text.len() - e.previous(at)
         .Right if at < e.text.len() => e.trailing = e.text.len() - glyph(e, at, std.u64.MAX).end
         .WordLeft | .RepeatWordLeft | .Home => e.trailing = e.text.len() - e.boundary(true, !(key is .Home))

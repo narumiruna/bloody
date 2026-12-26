@@ -11,9 +11,16 @@ priv fn reset_drafts(mut app: App) {
     dismiss_completion(mut app)
 }
 
-// History and pending inputs contain the sent text, not the chat escape.
+// Chat reserves one backslash before a run of backslashes ending in !.
+// Add it for recall and remove it for submission, never for CLI input.
+priv fn bang_prefix(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == '\\' { i += 1 }
+    i < text.len() && text.byte(i) == '!'
+}
+
 priv fn chat_literal(move text: str) -> str {
-    if text.starts_with("!") { return "\\$text" }
+    if bang_prefix(text) { return "\\$text" }
     move text
 }
 

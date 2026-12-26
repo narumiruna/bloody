@@ -2,7 +2,7 @@ namespace tui
 
 @derive(Eq)
 pub enum Key {
-    Text(str), Paste(str), Backspace, Delete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
+    Text(str), Paste(str), Backspace, Delete, RepeatDelete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
     Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, CtrlD, CtrlQ, Eof,
     TakeQueue, External, Undo, WordLeft, WordRight, RepeatWordLeft, RepeatWordRight,
     DeleteWord, KillEnd, KillStart, Shortcut(str)
@@ -88,7 +88,7 @@ priv fn extended_key(code: str) -> Option<Key> {
     }
     if !modify && final == "~" && mod_key == 0 {
         return match key {
-            "3" => .Some(.Delete)
+            "3" => if event == "2" { .Some(.RepeatDelete) } else { .Some(.Delete) }
             "5" => .Some(.PageUp)
             "6" => .Some(.PageDown)
             _ => .None

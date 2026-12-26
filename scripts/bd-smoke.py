@@ -1043,6 +1043,16 @@ def shell_round(t):
     t.expect("Resumed safely")
     t.close()
     assert list(project.iterdir()) == [marker] and marker.read_text() == "x"
+    for original in (r"\!literal", r"\\!!literal", r"\ordinary"):
+        t.start("/mock/project", "-p", original)
+        assert users(t) == [original]
+        t.respond(result(message("Original literal")))
+        t.chat_frame("Original literal")
+        t.send(UP + ENTER)
+        assert users(t) == [original, original]
+        t.respond(result(message("Recalled literal")))
+        t.chat_frame("Recalled literal")
+        t.close()
     for artifact in (first, second, summary, resumed, journal.read_text(), log.read_text()):
         assert not any(s in artifact for s in ("shell-count", "private-result", "detached-output"))
 
