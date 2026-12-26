@@ -205,7 +205,7 @@ bd runs up to four consecutive calls from one model response concurrently: reads
 
 The 8 MiB request limit includes history, base64 images, tool definitions, headers, JSON and curl escaping. Two 4.5 MiB encoded images can exceed it even when the context meter is low. If the complete input does not fit, bd waits for an active summary or stops. Auto compact never drops tool results to get under this limit.
 
-1. Run `/compact` while idle. This also works after `/resume` or `bd -r <session-id>`. If the next turn or the summary request exceeds the byte budget and a smaller context fits, bd shows **Recover locally?** instead of requesting a model summary.
+1. Run `/compact` while idle. This also works after `/resume` or `bd -r <session-id>`. If the next turn or the summary request exceeds the byte budget and a smaller context fits, bd shows **Recover locally?** instead of requesting a model summary. If another instance is updating the saved login, retry `/compact` when it finishes. bd needs the saved header sizes to check the budget.
 2. Review the number of tool results that future requests will omit. **Cancel** is selected by default. Press Esc to leave the context unchanged, or select **Recover** and press Enter. Local recovery sends no request and runs no tools.
 3. After **Context reduced locally**, send a new message. Restate important constraints and check the original results before asking the model to continue. Recovery does not resume the stopped task or undo changes.
 

@@ -108,7 +108,7 @@ priv fn preflight_error(error: ai.Error) -> str {
     explain(error)
 }
 
-priv fn manual_compact(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
     if app.compact.active.is_some() {
         line(mut app, "  ! ", "Compaction is already in progress.")
         return
@@ -130,7 +130,10 @@ priv fn manual_compact(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
     let tokens = input_tokens(app)
     // A worker can hit the final limit with unusually large headers. Recheck
     // this exact context rather than remembering a failure across turns.
-    let credential = (try borrowed_login(app.dir, model.provider, app.binding)).ok()
+    let login = bound_login(app.dir, model.provider, app.binding) catch {
+        e => return line(mut app, "  ! ", storage_message(e))
+    }
+    let credential = Option.Some(move login)
     try {
         ai.check_fit(model, input, coding_agent.tools(app.settings.approval), effective_thinking(app.settings), .Parallel, credential)?
         queue_summary(mut app, model, input, tokens, true, credential)?
@@ -173,15 +176,22 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     app.job = .Some(.Model { model: model.clone(), effort, input: move input, binding: app.binding, approval: app.settings.approval })
 }
 
-// Background work only borrows an existing login. Only foreground workers
-// may rotate single-use refresh tokens under the exclusive directory lock.
-priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
-    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+// Even an expired login can be measured locally without refreshing it.
+priv fn bound_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let auth = read_auth(directory_path(lock))?
     let saved = auth.remove(provider.id()) ?? fail .LoginRequired
     if binding != .Some(identity(saved)) { fail .LoginChanged }
+    saved
+}
+
+// Background work only borrows an existing login. Only foreground workers
+// may rotate single-use refresh tokens under the exclusive directory lock.
+priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let saved = bound_login(dir, provider, binding)?
     if saved.expired() { fail .LoginRequired }
     saved
 }

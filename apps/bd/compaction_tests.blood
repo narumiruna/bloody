@@ -12,9 +12,19 @@ priv fn handoff_result(ticket: Ticket) -> Summary {
     Summary { ticket: ticket.clone(), response: .Some(ai.Completion { text: "summary only", usage: .None }) }
 }
 
+priv fn compaction_app(home: str) -> App needs { std.sys.Fs } fails { StorageError } {
+    let app = sample_app()
+    app.dir = open_dir(home)?
+    app.config_path = app.dir.clone()
+    save_login(app.dir, app.settings, fake_key())?
+    move app
+}
+
 test "/compact works with auto compact off and only summarizes new history once" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
-        let app = sample_app()
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
         app.settings.compaction_threshold = 0
         submit(mut app, "/compact", false)
         assert app.compact.active.is_none() && app.transcript.contains("Nothing new")
@@ -38,9 +48,11 @@ test "/compact works with auto compact off and only summarizes new history once"
 }
 
 test "a late manual summary cannot replace the status of a newer task or login" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
         for action in ["failure", "new task", "cancel", "/login", "/new"] {
-            let app = sample_app()
+            let app = compaction_app(home.path())?
             submit(mut app, std.text.repeat("goal ", 100), false)
             schedule(mut app)
             let _ = app.job.take()
@@ -244,8 +256,13 @@ test "a bounded local handoff uses recall text and preserves UTF-8, not skill bo
 }
 
 test "token pressure, malformed history and oversized fixed instructions do not offer lossy recovery" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
-        let app = at_capacity(280000)
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        submit(mut app, "goal", false)
+        app.compact.measured = 280000
+        app.compact.measured_at = 2
         stop(mut app, "Stopped")
         submit(mut app, "/compact", false)
         assert app.transcript.contains("token limit") && app.screen is .Chat && recovery_idle(app)
@@ -293,6 +310,39 @@ test "local recovery requires a visible, current offer and a matching login" {
             assert app.session.generation() == 0 && app.session.history.len() == 7
             app.settings.approval = .Yolo
         }
+    }
+}
+
+test "recovery cannot assume small headers while another instance holds the login lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let credential = ai.Credential.ApiKey { key: "sk-${std.text.repeat("x", 128 * 1024)}" }
+        save_login(open_dir(home.path())?, sample_app().settings, credential)?
+        let app = open_recovery_app(home.path())?
+        submit(mut app, "inspect", false)
+        app.session.reply(ai.Completion { text: "", calls: [recovery_read(0)], usage: .None })
+        app.session.image_result("older", ai.Image { format: .Png, data: Vec.filled(256 * 1024, 1) })
+        app.session.reply(ai.Completion { text: "", calls: [recovery_read(1), recovery_read(2)], usage: .None })
+        for i in 0..2 {
+            app.session.image_result("image", ai.Image { format: .Png, data: Vec.filled(3048 * 1024, 1) })
+        }
+        schedule(mut app)
+        assert recovery_idle(app) && app.transcript.contains("8 MiB")
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        submit(mut app, "/compact", false)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.screen is .Chat && app.compact.proposal.is_none() && app.transcript.contains(BUSY_MESSAGE)
+        assert app.session.generation() == 0 && recovery_idle(app)
+        submit(mut app, "/compact", false)
+        let _ = frame(mut app, 80, 20)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.session.checkpoint is .Some(cp) && cp.boundary == 8
+        submit(mut app, "continue", false)
+        schedule(mut app)
+        let .Some(.Model { input, model, effort, approval, .. }) = app.job.take() else { assert false; return }
+        ai.check_fit(model, input, coding_agent.tools(approval), effort, .Parallel, .Some(credential))?
     }
 }
 
