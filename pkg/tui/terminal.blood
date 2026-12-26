@@ -25,6 +25,9 @@ pub fn Terminal.open() -> Terminal needs { std.sys.Stdio, std.sys.Tty, std.sys.P
     Terminal { fd, mode, poll }
 }
 
+/// Check before suspending: a partial input must finish in this decoder.
+pub fn Terminal.incomplete_input(t: Terminal) -> bool { t.keyboard.incomplete() }
+
 /// Restore line input and the primary screen for a foreground application.
 pub fn Terminal.suspend(t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     std.sys.Tty.restore(t.fd, t.mode)?

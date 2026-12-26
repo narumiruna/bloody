@@ -54,6 +54,32 @@ test "chat overrides replace entire alias groups and allow an atomic swap" {
     assert bound_key(app, .Eof) is .Eof
 }
 
+test "word motion repeats cannot submit a completed file when remapped" {
+    provide { std.sys.Host, std.os.Libc } {
+        for input in ["\x1b[1;5D\x1b[1;5:2D", "\x1b[57350;5u\x1b[57350;5:2u"] {
+            let app = sample_app()
+            let keyboard = tui.Keyboard.new()
+            let keys = keyboard.feed(input)
+            assert keys.len() == 2
+            assert bound_key(app, keys[1]) is .WordLeft
+            app.keys = parse_keys(r#"{"submit":"Ctrl+Left","word_left":"Enter"}"#, false)?
+            on_key(mut app, .Text("@doc"))
+            app.suggestions.labels = ["docs.md"]
+            assert app.file_menu && suggesting(app)
+            for key in keys {
+                let mapped = bound_key(app, key)
+                if !(mapped is .Shortcut(_)) { on_key(mut app, mapped) }
+            }
+            assert app.editor.text == "docs.md" && !suggesting(app)
+            assert app.sent.is_empty() && !app.session.busy()
+            app.keys = parse_keys(r#"{"follow_up":"Ctrl+Right","word_right":"Alt+Enter"}"#, false)?
+            for key in keyboard.feed("\x1b[1;5:2C\x1b[57351;5:2u") {
+                assert bound_key(app, key) is .Shortcut(_)
+            }
+        }
+    }
+}
+
 test "chat mappings cannot change hidden fields, confirmations, or selection screens" {
     let app = sample_app()
     app.keys = parse_keys(r#"{"submit":"Ctrl+R","external":"Enter","clear":"Alt+T","toggle_tools":"Ctrl+C"}"#, false)?

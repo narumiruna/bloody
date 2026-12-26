@@ -101,8 +101,8 @@ priv fn Editor.edit(mut e: Editor, key: Key, hidden: bool) {
         .Delete if at < e.text.len() => e.change(at, glyph(e, at, std.u64.MAX).end, "", hidden)
         .Left if at > 0 => e.trailing = e.text.len() - e.previous(at)
         .Right if at < e.text.len() => e.trailing = e.text.len() - glyph(e, at, std.u64.MAX).end
-        .WordLeft | .Home => e.trailing = e.text.len() - e.boundary(true, key is .WordLeft)
-        .WordRight | .End => e.trailing = e.text.len() - e.boundary(false, key is .WordRight)
+        .WordLeft | .RepeatWordLeft | .Home => e.trailing = e.text.len() - e.boundary(true, !(key is .Home))
+        .WordRight | .RepeatWordRight | .End => e.trailing = e.text.len() - e.boundary(false, !(key is .End))
         .DeleteWord | .KillStart => e.change(e.boundary(true, key is .DeleteWord), at, "", hidden)
         .KillEnd => e.change(at, e.boundary(false, false), "", hidden)
         .Clear => e.change(0, e.text.len(), "", hidden)

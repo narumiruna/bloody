@@ -100,6 +100,11 @@ priv fn bound_key(app: App, key: tui.Key) -> tui.Key {
     if !use_chat_keys(app) { return key.clone() }
     // Only chat aliases Ctrl+Q to Alt+Enter. Hidden input accepts Alt+Enter.
     if key is .CtrlQ { return bound_key(app, .AltEnter) }
+    if key is .RepeatWordLeft || key is .RepeatWordRight {
+        let action = bound_key(app, if key is .RepeatWordLeft { tui.Key.WordLeft } else { tui.Key.WordRight })
+        if action is .WordLeft || action is .WordRight { return move action }
+        return .Shortcut("")
+    }
     let replaced = false
     for entry in app.keys.entries {
         if entry.physical == key { return entry.action.clone() }

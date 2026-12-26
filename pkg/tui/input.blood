@@ -4,7 +4,8 @@ namespace tui
 pub enum Key {
     Text(str), Paste(str), Backspace, Delete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
     Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, CtrlD, CtrlQ, Eof,
-    TakeQueue, External, Undo, WordLeft, WordRight, DeleteWord, KillEnd, KillStart, Shortcut(str)
+    TakeQueue, External, Undo, WordLeft, WordRight, RepeatWordLeft, RepeatWordRight,
+    DeleteWord, KillEnd, KillStart, Shortcut(str)
 }
 
 priv const PASTE_END: str = "\x1b[201~"
@@ -21,6 +22,11 @@ pub fn Keyboard.new() -> Keyboard { Keyboard {} }
 
 /// Only an isolated Esc needs a timeout. A partial CSI or paste waits for more bytes.
 pub fn Keyboard.pending_escape(k: Keyboard) -> bool { k.escape == "\x1b" }
+
+/// A terminal handoff would lose a paste, escape sequence or partial UTF-8 scalar.
+pub fn Keyboard.incomplete(k: Keyboard) -> bool {
+    k.paste || !k.escape.is_empty() || !k.buffer.is_empty()
+}
 
 priv fn sequence(code: str) -> Option<Key> {
     // SGR mouse presses end in M; ignore releases, clicks and pointer coordinates.
@@ -40,6 +46,12 @@ priv fn sequence(code: str) -> Option<Key> {
         "\x1b[6~" => .Some(.PageDown)
         _ => extended_key(code)
     }
+}
+
+// Only the caller knows whether a word-motion chord is bound to a command.
+priv fn word_arrow(left: bool, event: str) -> Option<Key> {
+    if event == "2" { return if left { .Some(.RepeatWordLeft) } else { .Some(.RepeatWordRight) } }
+    if left { .Some(.WordLeft) } else { .Some(.WordRight) }
 }
 
 // Kitty encodes modifiers as 1 + flags, optionally followed by an event type.
@@ -62,8 +74,7 @@ priv fn extended_key(code: str) -> Option<Key> {
     let key = fields[0]
     if key == "1" && final != "u" {
         if mod_key == 2 && event == "1" && final == "A" { return .Some(.TakeQueue) }
-        if mod_key == 4 && final == "D" { return .Some(.WordLeft) }
-        if mod_key == 4 && final == "C" { return .Some(.WordRight) }
+        if mod_key == 4 && (final == "D" || final == "C") { return word_arrow(final == "D", event) }
         if mod_key != 0 { return .None }
         return match final {
             "A" => .Some(.Up)
@@ -100,8 +111,7 @@ priv fn extended_key(code: str) -> Option<Key> {
             _ => .None
         }
     }
-    if mod_key == 4 && n == 57350 { return .Some(.WordLeft) }
-    if mod_key == 4 && n == 57351 { return .Some(.WordRight) }
+    if mod_key == 4 && (n == 57350 || n == 57351) { return word_arrow(n == 57350, event) }
     // Accept repeats for navigation, but never replay a command.
     if event != "1" { return .None }
     if mod_key == 1 && n == 13 { return .Some(.ShiftEnter) }

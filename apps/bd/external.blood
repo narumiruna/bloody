@@ -45,6 +45,10 @@ priv fn external_editor(mut app: App, mut terminal: tui.Terminal) -> bool
         app.notice = "Edit only in idle chat"
         return false
     }
+    if terminal.incomplete_input() {
+        app.notice = "Finish input before opening the editor."
+        return false
+    }
     let argv = editor_argv(std.sys.Env.var("VISUAL") ?? "", std.sys.Env.var("EDITOR") ?? "")
     if argv.is_empty() {
         app.notice = "Set VISUAL or EDITOR"

@@ -50,6 +50,15 @@ test "keyboard maps line editing and control keys, with just one Enter for CRLF"
     assert k.feed("\x1b[200~\t\x1b[5~\x1b[201~") == [Key.Paste("\t\x1b[5~")]
 }
 
+test "a paste split after the editor shortcut cannot straddle a terminal handoff" {
+    let bytes = "\x1b[200~draft\r/new\r\x1b[201~"
+    for split in 1..bytes.len() {
+        let k = Keyboard.new()
+        assert k.feed("\x07${bytes[..split]}") == [Key.External] && k.incomplete()
+        assert k.feed(bytes[split..]) == [Key.Paste("draft\r/new\r")] && !k.incomplete()
+    }
+}
+
 test "bracketed paste stays one literal paste event even with fake keys and split delimiters" {
     let body = "漢字\r\n/login\n\u{3}\u{4}\x1b[B\x1b\r\x1b[201!"
     let input = "\x1b[200~$body\x1b[201~"
@@ -142,5 +151,5 @@ test "editing and external shortcuts share raw and extended encodings" {
     for input in ["\x1bz", "\x1b[122;3u", "\x1b[27;3;122~"] { split_key(input, .Undo) }
     for input in ["\x1bb", "\x1b[98;3u", "\x1b[1;5D", "\x1b[57350;5u"] { split_key(input, .WordLeft) }
     for input in ["\x1bf", "\x1b[102;3u", "\x1b[1;5C", "\x1b[57351;5u"] { split_key(input, .WordRight) }
-    assert k.feed("\x1b[1;5:2C\x1b[1;5:3D\x1b[103;5:3u") == [Key.WordRight]
+    assert k.feed("\x1b[1;5:2C\x1b[1;5:3D\x1b[103;5:3u") == [Key.RepeatWordRight]
 }

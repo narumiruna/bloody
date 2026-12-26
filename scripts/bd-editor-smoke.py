@@ -152,6 +152,13 @@ def editor_round(t):
 
 def failed_launch(t):
     start(t, EDITOR="/mock/missing")
+    t.send(EDIT + b"\x1b[200~keep ")
+    t.chat_frame("Finish input before opening the editor")
+    t.send(b"this\r/new\rstill here\x1b[201~")
+    t.chat_frame("keep this", "/new", "still here")
+    check_restored(t)
+    t.send(smoke["CLEAR"])
+    t.chat_frame("Ask bd to work")
     t.send("unchanged")
     t.chat_frame("unchanged")
     t.send(EDIT)
