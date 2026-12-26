@@ -24,7 +24,8 @@ priv struct Journal {
 
 priv fn reset_session(mut app: App) {
     invalidate_compaction(mut app)
-    app.session = agent.Session.new(coding_agent.prompt())
+    app.session = agent.Session.new(app.skills.prompt())
+    app.skill_commands = Map.new()
     app.journal = Journal {}
 }
 
@@ -34,7 +35,13 @@ priv enum SessionEntry {
     Checkpoint { version: u64, generation: u64, boundary: u64, summary: str, usage: Option<ai.Usage> }
     Queued { content: str, follow: bool }
     Discard {}
-    Message { role: ai.Role, content: str, images: Vec<str> }
+    Message {
+        role: ai.Role
+        content: str
+        images: Vec<str>
+        @std.Json(omit_empty)
+        skill_command: Option<str> = .None
+    }
     Call { call_id: str, name: str, arguments: str }
     Output { call_id: str, output: str }
     ImageOutput { call_id: str, output: str, image: str }
@@ -44,12 +51,12 @@ priv fn image_url(image: ai.Image) -> str {
     "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
 }
 
-priv fn session_entry(item: ai.Item) -> SessionEntry {
+priv fn session_entry(item: ai.Item, move skill_command: Option<str>) -> SessionEntry {
     match item {
         .Message(msg) => {
             let images: Vec<str> = []
             for image in msg.images { images.push(image_url(image)) }
-            .Message { role: msg.role, content: msg.content.clone(), images }
+            .Message { role: msg.role, content: msg.content.clone(), images, skill_command }
         }
         .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
         .Output { call_id, output } => .Output { call_id: call_id.clone(), output: output.clone() }
@@ -95,7 +102,8 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
             i += 1
             std.json.encode(events[i - 1].entry)
         } else {
-            let item = session_entry(app.session.history[app.journal.saved])
+            let index = app.journal.saved
+            let item = session_entry(app.session.history[index], app.skill_commands.lookup(index))
             app.journal.saved += 1
             std.json.encode(item)
         }

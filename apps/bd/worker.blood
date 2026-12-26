@@ -31,7 +31,7 @@ priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
     pending.with { mut text => text.push(delta) }
 }
 
-priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, skill: Option<coding_agent.Skill> = .None) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
         .Model { model, effort, input, binding, approval } => {
             let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
@@ -48,7 +48,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
         .Tool { call, approval } => {
             let image: Option<ai.Image> = .None
             let truncated = false
-            let output = approval.execute_with_status(call, project, dir, mut image, mut truncated)
+            let output = approval.execute_with_status(call, project, dir, mut image, mut truncated, skill)
             if move image is .Some(data) { return .Image { output, image: move data } }
             .Tool { output, truncated }
         }

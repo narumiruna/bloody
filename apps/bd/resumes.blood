@@ -11,16 +11,27 @@ priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fail
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     defer std.sys.Fs.close_quiet(move fd)
     if (std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable) != st { fail .StorageUnavailable }
-    let size = if st.len > 16384 { 16384 } else { st.len }
-    let bytes = std.sys.Fs.read_exact_at(fd, 0, size) ?? fail .StorageUnavailable
-    let start: u64 = 0
-    for i in 0..size {
-        if bytes[i] != 10 { continue }
-        if start == 0 { start = i + 1; continue }
-        let text = std.text.from_utf8_slice(bytes[start..i]) ?? fail .StorageUnavailable
-        let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
-        if entry is .Message { role: .User, content, .. } { return tui.label(content, 100) }
-        break
+    // The catalog and expanded command can each exceed one 16 KiB page.
+    let limit = std.num.min(st.len, 512 * 1024)
+    let at: u64 = 0
+    let user = false
+    let message = std.bytes.Bytes.new()
+    while at < limit {
+        let bytes = std.sys.Fs.read_exact_at(fd, at, std.num.min(16384, limit - at)) ?? fail .StorageUnavailable
+        at += bytes.len()
+        let start: u64 = 0
+        for i in 0..bytes.len() {
+            if bytes[i] != 10 { continue }
+            if !user { user = true; start = i + 1; continue }
+            message.push_bytes(bytes[start..i])
+            let text = message.to_str() ?? fail .StorageUnavailable
+            let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
+            if move entry is .Message { role: .User, content, skill_command, .. } {
+                return tui.label(skill_command ?? content, 100)
+            }
+            fail .StorageUnavailable
+        }
+        if user { message.push_bytes(bytes[start..bytes.len()]) }
     }
     fail .StorageUnavailable
 }
@@ -83,6 +94,7 @@ priv struct ReviewInput {
 
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
+    skill_commands: Map<u64, str> = Map.new()
     inputs: Vec<ReviewInput> = []
     steers: std.VecDeque<u64> = std.VecDeque.new()
     followups: std.VecDeque<u64> = std.VecDeque.new()
@@ -101,7 +113,7 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 64 * 1024 * 1024) ?? fail .StorageUnavailable
     let text = bytes.to_str() ?? fail .StorageUnavailable
     if !text.ends_with("\n") { fail .StorageUnavailable }
-    let session = agent.Session.new(coding_agent.prompt())
+    let session = agent.Session.new(app.skills.prompt())
     let pending: std.VecDeque<str> = std.VecDeque.new()
     let lines = text.lines()
     if lines.len() < 2 { fail .StorageUnavailable }
@@ -150,7 +162,7 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images } => {
+        .Message { role, content, images, skill_command } => {
             if !pending.is_empty() { fail .StorageUnavailable }
             if role == .Developer {
                 if content != agent.STOP_NOTICE || !images.is_empty() { fail .StorageUnavailable }
@@ -158,6 +170,10 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
                 recovery.steers = std.VecDeque.new()
                 recovery.followups = std.VecDeque.new()
             } else if role == .User {
+                // Display only. Never resolve a skill or replace its recorded model input.
+                if move skill_command is .Some(command) {
+                    recovery.skill_commands.insert(session.history.len(), move command)
+                }
                 // The user history record itself acknowledges dispatch, so a crash
                 // cannot separate a delivered message from its acknowledgement.
                 let index = if recovery.steers.is_empty() { recovery.followups.pop_front() }
@@ -196,12 +212,13 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
     let tools: std.VecDeque<Activity> = std.VecDeque.new()
-    for item in session.history {
-        match item {
+    for i in 0..session.history.len() {
+        match session.history[i] {
             .Message(msg) => {
                 if msg.role == .User {
-                    sent.push(msg.content.clone())
-                    transcript.push_prompt(msg.content)
+                    let display = recovery.skill_commands.lookup(i) ?? msg.content.clone()
+                    transcript.push_prompt(display)
+                    sent.push(move display)
                 } else if msg.role == .Assistant { transcript.push_markdown(ASSISTANT, msg.content) }
             }
             .Call(call) => {
@@ -223,6 +240,7 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     }
     reset_recall(mut app)
     app.sent = move sent
+    app.skill_commands = move recovery.skill_commands
     if app.detailed_ui { transcript.toggle_tools() }
     app.transcript = move transcript
     invalidate_compaction(mut app)

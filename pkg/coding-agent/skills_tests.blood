@@ -1,0 +1,173 @@
+namespace coding_agent
+
+priv fn fixture(folder: str, meta: str, body: str = "BODY_MARKER") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/SKILL.md", "---\n$meta\n---\n$body\n")?
+}
+
+test "the portable Blood skills load from a nested Git checkout with no changes to the examples" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-example") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let repo = "$home/repo"
+            let cwd = "$repo/apps/bd"
+            std.sys.Fs.make_dir_all(cwd)?
+            std.sys.write_text("$repo/.git", "gitdir: elsewhere")?
+            for name in ["blood", "blood-cookbook"] {
+                let relative = ".agents/skills/$name/SKILL.md"
+                std.sys.Fs.make_dir_all("$repo/.agents/skills/$name")?
+                std.sys.write_text("$repo/$relative", std.sys.Fs.read_text(relative)?)?
+            }
+            let roots = pins.discover(cwd, home, "$home/.bd")
+            let skills = load_skills(roots, "$home/.bd")
+            assert skills.items.len() == 2 && skills.warnings.is_empty()
+            assert skills.items[0].name == "blood" && skills.items[1].name == "blood-cookbook"
+            assert !skills.prompt().contains("# Blood cookbook")
+            assert skills.expand("blood-cookbook", "how?", "$home/.bd") is .Ok(text) && text.contains("# Blood cookbook") && text.ends_with("how?")
+        }?
+    }
+}
+
+test "Git boundary, nearest first, lexical collisions, malformed YAML and manual-only skills" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-index") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let repo = "$home/outer/repo"
+            let child = "$repo/child"
+            let local = "$child/.agents/skills"
+            let config = "$home/.bd"
+            std.sys.Fs.make_dir_all(child)?
+            assert load_skills(pins.discover(child, home, config), config).prompt() == prompt()
+            fixture("$home/outer/.agents/skills/outer", "description: Excluded")?
+            fixture("$repo/.agents/skills/parent", "description: From parent")?
+            fixture("$home/.agents/skills/demo", "description: Personal")?
+            fixture("$local/z", "name: demo\ndescription: Shadowed")?
+            fixture("$local/group/a", "name: demo\ndescription: >-\n  First: one\n  & <two>")?
+            fixture("$local/bad", "description: [unclosed")?
+            fixture("$local/invalid--name", "description: Invalid")?
+            fixture("$local/no-description", "name: missing")?
+            fixture("$local/duplicate", "description: First\ndescription: Second")?
+            fixture("$local/no-string", "description: true")?
+            fixture("$local/hidden", "description: 'Manual: only'\ndisable-model-invocation: true")?
+            fixture("$local/oversized", "description: too large", std.text.repeat("x", SKILL_LIMIT))?
+            fixture("$local/long-header", "description: ok\n#${std.text.repeat("x", HEADER_LIMIT)}")?
+            std.sys.Fs.make_dir_all("$local/windows")?
+            std.sys.write_text("$local/windows/SKILL.md", "---\r\ndescription: |\r\n  Two\r\n  lines\r\n---\r\nBody\r\n")?
+            let non_git = pins.discover(child, home, config)
+            assert non_git.len() == 2 && non_git[0].path == local && non_git[1].personal
+            std.sys.Fs.create_dir("$repo/.git")?
+            let roots = pins.discover(child, home, config)
+            assert roots.len() == 3 && roots[1].path == "$repo/.agents/skills"
+            let skills = load_skills(roots, config)
+            let catalog = skills.prompt()
+            assert skills.items.len() == 4 && skills.warnings.len() == 9
+            assert skills.items[0].name == "demo" && skills.items[0].location == "$local/group/a/SKILL.md"
+            assert catalog.contains("First: one &amp; &lt;two&gt;") && catalog.contains("From parent")
+            assert !catalog.contains("BODY_MARKER") && !catalog.contains("Manual: only") && !catalog.contains("Shadowed")
+            assert skills.expand("hidden", "", config).is_ok() && skills.expand("oversized", "", config).is_err()
+            assert skills.expand("windows", "", config) is .Ok(text) && text.contains("Body") && !text.contains("description:")
+            assert load_skills(roots, config).prompt() == catalog
+        }?
+    }
+}
+
+priv fn skill_call(skills: Skills, home: str, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let project = std.sys.Fs.open("$home/project", .Read)?
+    defer std.sys.Fs.close_quiet(move project)
+    let request = call(name, args)
+    let image: Option<ai.Image> = .None
+    let truncated = false
+    Approval.Yolo.execute_with_status(request, project, "$home/.bd", mut image, mut truncated, skills.for_read(request, .Yolo))
+}
+
+test "only indexed files and bundled references get an extra read grant, never writes, links or stale content" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-scope") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let base = "$home/.agents/skills"
+            let dir = "$base/demo"
+            let config = "$home/.bd"
+            std.sys.Fs.create_dir(config)?
+            std.sys.Fs.create_dir("$home/project")?
+            fixture(dir, "description: Read a guide")?
+            std.sys.Fs.make_dir_all("$dir/references")?
+            let ref = "$dir/references/recipes.md"
+            std.sys.write_text(ref, "one\ntwo\nthree")?
+            std.sys.write_text("$base/neighbor", "out of scope")?
+            std.sys.Fs.symlink("$base/neighbor", "$dir/bad")?
+            std.sys.Fs.symlink(base, "$dir/loop")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$base/neighbor"), std.path.OsPath.from_str("$dir/hard"))?
+            let _ = std.sys.Process.run(std.sys.argv_command(["/usr/bin/mkfifo", "$dir/pipe"]))?
+            let roots = pins.discover("$home/project", home, config)
+            let skills = load_skills(roots, config)
+            let read = "{\"path\":\"$dir/SKILL.md\"}"
+            assert skill_call(skills, home, "read", read)?.contains("BODY_MARKER")
+            assert skill_call(skills, home, "read", "{\"path\":\"$ref\",\"offset\":2,\"limit\":1}")?.ends_with("\ntwo\n")
+            for path in ["$base/neighbor", "$dir/../neighbor", "$dir/bad", "$dir/hard", "$dir/pipe", "$dir/loop/neighbor"] {
+                assert skill_call(skills, home, "read", "{\"path\":\"$path\"}")?.starts_with("Error:")
+            }
+            assert skill_call(skills, home, "edit", "{\"path\":\"$ref\",\"old_text\":\"one\",\"new_text\":\"two\"}")?.starts_with("Error:")
+            assert skill_call(skills, home, "write", "{\"path\":\"$ref\",\"content\":\"changed\"}")?.starts_with("Error:")
+            assert std.sys.Fs.read_text(ref)? == "one\ntwo\nthree"
+            std.sys.write_text("$dir/SKILL.md", "changed on disk")?
+            assert skill_call(skills, home, "read", read)? == SKILL_CHANGED
+            assert skills.expand("demo", "", config).is_err()
+            std.sys.Fs.rename(base, "$home/retired")?
+            fixture(dir, "description: Replaced")?
+            assert load_skills(roots, config).items.is_empty()
+            std.sys.Fs.create_dir("$home/project/.agents")?
+            std.sys.Fs.symlink(base, "$home/project/.agents/skills")?
+            assert pins.discover("$home/project", home, config).len() == 1
+        }?
+    }
+}
+
+test "personal entry symlink is checked, then its real directory is used for every read" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-personal") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let site = "$home/.agents/skills"
+            let store = "$home/skill-store"
+            std.sys.Fs.make_dir_all("$home/.agents")?
+            std.sys.Fs.create_dir("$home/.bd")?
+            std.sys.Fs.create_dir("$home/project")?
+            fixture("$store/demo", "description: Demo")?
+            std.sys.Fs.symlink("../skill-store", site)?
+            let roots = pins.discover("$home/project", home, "$home/.bd")
+            assert roots.len() == 1 && roots[0].personal && roots[0].path == store
+            let skills = load_skills(roots, "$home/.bd")
+            assert skills.expand("demo", "", "$home/.bd").is_ok()
+            std.sys.Fs.remove(site)?
+            std.sys.Fs.symlink("../.bd", site)?
+            assert skills.expand("demo", "", "$home/.bd").is_err()
+            assert pins.discover("$home/project", home, "$home/.bd").is_empty()
+            for invalid in ["..", "../..", "/", "../.bd", "../redirect"] {
+                if invalid == "../redirect" { std.sys.Fs.symlink(store, "$home/redirect")? }
+                std.sys.Fs.remove(site)?
+                std.sys.Fs.symlink(invalid, site)?
+                assert pins.discover("$home/project", home, "$home/.bd").is_empty()
+            }
+        }?
+    }
+}
+
+test "the catalog budget counts escaped bytes, keeps complete entries and reports skipped files" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-catalog") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let summary = std.text.repeat("&", 1024)
+            for i in 0..16 { fixture("$home/.agents/skills/test-$i", "description: '$summary'")? }
+            let roots = pins.discover(home, home, "$home/.bd")
+            let skills = load_skills(roots, "$home/.bd")
+            assert skills.items.len() > 0 && skills.items.len() < 16
+            assert skills.catalog.len() <= 64 * 1024 && skills.catalog.ends_with("</skill>\n")
+            assert skills.catalog.split("<skill>").len() == skills.items.len() + 1
+            assert !skills.warnings.is_empty() && skills.warnings[0].contains("prompt limit")
+        }?
+    }
+}

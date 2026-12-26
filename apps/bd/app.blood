@@ -1,7 +1,7 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes }
+priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills }
 
 priv struct App {
     dir: str
@@ -9,6 +9,11 @@ priv struct App {
     binding: Option<[u8; 32]> = .None
     settings: Settings
     debug_warned: bool = false
+    skills: coding_agent.Skills = coding_agent.Skills.new()
+    skill_commands: Map<u64, str> = Map.new()
+    skill_roots: Vec<coding_agent.SkillRoot> = []
+    pending_roots: Vec<coding_agent.SkillRoot> = []
+    rescan_skills: bool = false
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     compact: Compaction = Compaction {}
     session_ids: std.uuid.Sequence = std.uuid.Sequence {}

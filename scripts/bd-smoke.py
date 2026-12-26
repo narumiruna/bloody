@@ -13,6 +13,7 @@ import tempfile
 import termios
 import time
 from urllib.parse import parse_qs, urlsplit
+from xml.etree import ElementTree
 
 
 # The script runs at /usr/bin/curl only in the test's mount namespace. A reply
@@ -46,7 +47,7 @@ class Terminal:
         self.transcript = b""
         self.pending = b""
 
-    def start(self, cwd="/mock/project"):
+    def start(self, cwd="/mock/project", *args):
         self.pending = b""
         mounts = []
         if cwd == "/mock/parent/project":
@@ -60,7 +61,7 @@ class Terminal:
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 "--bind", self.root, "/mock", "--ro-bind", self.root / "curl", "/usr/bin/curl",
                 "--setenv", "HOME", "/mock/home", "--setenv", "PATH", "/mock/home/.local/bin:/usr/bin",
-                *mounts, "--chdir", cwd, "bd",
+                *mounts, "--chdir", cwd, "bd", *args,
             ],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
         )
@@ -145,7 +146,7 @@ def result(*items):
     return {"status": "completed", "output": items}
 
 
-def bash_round(t, request, item, output):
+def tool_round(t, request, item, output):
     t.respond(result(item))
     following = json.loads(t.request()[1])
     assert following["model"] == request["model"]
@@ -308,6 +309,184 @@ def compaction_round(t):
     t.expect("handoff verified")
 
 
+def login_with_debug(t):
+    t.send("/settings\r")
+    t.expect("Debug mode  ·  Off")
+    log = t.root / "home/.bd/debug.log"
+    assert not log.exists()
+    t.send(UP + ENTER)
+    t.expect("Debug mode · ~/.bd/debug.log")
+    t.expect("→ Off")
+    t.send(DOWN + ENTER)
+    t.expect("debug  On")
+    assert len(check_debug_log(log)) == 1
+    t.expect("/login to sign in")
+    t.send("/login\r")
+    t.expect("→ Sign in with an account")
+    t.send(DOWN)
+    t.expect("→ Sign in with an API key")
+    t.send(ENTER)
+    t.expect("API key (hidden)")
+    t.send("sk-dummy-private")
+    t.expect("••••••")
+    t.send(ENTER)
+    t.expect("Key saved")
+    return log
+
+
+def skill_request(t, *expected):
+    request = json.loads(t.request()[1])
+    history = request["input"]
+    assert [m for m in history if m.get("role") == "developer"] == [history[0]]
+    prompt = history[0]["content"][0]["text"]
+    index, = re.findall(r"<available_skills>.*?</available_skills>", prompt, re.DOTALL)
+    skills = [(s.findtext("name"), s.findtext("description"), s.findtext("location"))
+              for s in ElementTree.fromstring(index)]
+    assert sorted(skills) == sorted(expected), (skills, expected)
+    for marker in ("smoke-body", "smoke-reference", "manual-only", "Hidden summary"):
+        assert marker not in prompt
+    return request
+
+
+def check_expansion(item, body, arguments):
+    assert item["role"] == "user"
+    part, = item["content"]
+    text = part["text"]
+    assert text.count(body) == text.count(arguments) == 1
+    assert not re.search(r"^(name|description|disable-model-invocation):", text, re.MULTILINE)
+
+
+def skills_round(t):
+    def location(path):
+        return f"/mock/{path.relative_to(t.root)}"
+
+    def skill(path, description, body, *, manual=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        name = path.parent.name
+        flag = "disable-model-invocation: true\n" if manual else ""
+        path.write_text(f'---\nname: {name}\ndescription: "{description}"\n{flag}---\n{body}\n')
+        return name, description, location(path)
+
+    home = t.root / "home"
+    personal_file = home / "skill-store/personal-guide/SKILL.md"
+    personal = skill(personal_file, "Personal tips & examples", "smoke-body-personal: see references/info.md")
+    reference = personal_file.parent / "references/info.md"
+    reference.parent.mkdir()
+    reference.write_text("smoke-reference")
+    (home / ".agents").mkdir()
+    (home / ".agents/skills").symlink_to("../skill-store")
+
+    # Start below the Git root so even project skills require an indexed read.
+    project = t.root / "project"
+    (project / ".git").mkdir()
+    (project / "src").mkdir()
+    cwd = location(project / "src")
+    t.start(cwd)
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.close()
+    trust = "Trust project skills?"
+    assert trust.encode() not in t.transcript and b"sk-dummy-private" not in t.transcript
+
+    root = project / ".agents/skills"
+    project_file = root / "project-guide/SKILL.md"
+    guide = skill(project_file, "Original project summary", "smoke-body-original")
+    skill(root / "manual-only/SKILL.md", "Hidden summary", "smoke-body-hidden", manual=True)
+    t.start(cwd)
+    t.expect(trust)
+    t.expect("→ Skip")
+    t.send(DOWN + ENTER)
+    t.expect("Ask bd to work on this project")
+    t.send("Explain the workflow\r")
+    following = skill_request(t, personal, guide)
+    _, user = following["input"]
+    assert user["role"] == "user" and user["content"][0]["text"] == "Explain the workflow"
+    first = json.dumps(following)
+    assert "smoke-body" not in first and "smoke-reference" not in first
+    for uid, path in [("project", project_file), ("personal", personal_file), ("reference", reference)]:
+        following = tool_round(t, following, call("read", uid, path=location(path)), path.read_text())
+    t.respond(result(message("References checked")))
+    t.expect("References checked")
+
+    guide = skill(project_file, "Updated project summary", "smoke-body-updated")
+    t.send("/reload\r")
+    t.expect("Settings reloaded")
+    arguments = "smoke-args two words"
+    command = f"/skill:project-guide {arguments}"
+    t.send("/skill:proj")
+    t.expect("→ /skill:project-guide")
+    t.expect("Updated project summary")
+    t.send(f"\t {arguments}\r")
+    t.expect("▌ " + command)
+    manual = skill_request(t, personal, guide)["input"]
+    assert manual[1:-2] == following["input"][1:]
+    assert manual[-2]["role"] == "assistant" and manual[-2]["content"][0]["text"] == "References checked"
+    check_expansion(manual[-1], "smoke-body-updated", arguments)
+    t.respond(result(message("Explicit turn complete")))
+    t.expect("Explicit turn complete")
+    t.close()
+
+    # Declining in a fresh process must preserve history, not the old read grant.
+    guide = skill(project_file, "Latest project summary", "smoke-body-latest")
+    t.start(cwd)
+    t.expect(trust)
+    t.expect("→ Skip")
+    t.send(ENTER)
+    t.expect("Ask bd to work on this project")
+    t.send("/resumes\r")
+    t.expect("Resume conversation")
+    t.send(ENTER)
+    t.expect("▌ " + command)
+    t.expect("Explicit turn complete")
+    t.expect("Ask bd to work on this project")
+    t.send(UP)
+    t.expect("Thinking:")  # The editor follows the status line, after the transcript.
+    t.expect(command)
+    t.send(b"\x15")
+    t.expect("Ask bd to work on this project")
+    t.send("Continue the workflow\r")
+    resumed = skill_request(t, personal)["input"]
+    assert resumed[1:-2] == manual[1:]
+    assert [m["content"][0]["text"] for m in resumed[-2:]] == ["Explicit turn complete", "Continue the workflow"]
+    t.respond(result(call("read", "declined", path=location(project_file)),
+                     call("write", "read-only", path=location(reference), content="changed")))
+    denied = skill_request(t, personal)["input"][-2:]
+    assert [item["call_id"] for item in denied] == ["declined", "read-only"]
+    assert all(item["output"].startswith("Error:") for item in denied)
+    assert reference.read_text() == "smoke-reference"
+    t.respond(result(message("Access denied")))
+    t.expect("Access denied")
+    t.close()
+
+    # Neither initial prompt may wait for a trust decision.
+    before = len(t.transcript)
+    t.start(cwd, "-p", "List the guides")
+    initial = skill_request(t, personal)
+    _, user = initial["input"]
+    assert user["role"] == "user" and user["content"][0]["text"] == "List the guides"
+    assert "project-guide" not in json.dumps(initial) and "Latest project summary" not in json.dumps(initial)
+    t.respond(result(message("Personal only")))
+    t.expect("Personal only")
+    t.close()
+    command = "/skill:manual-only smoke-flag-args"
+    t.start(cwd, "--trust-project-skills", "-p", command)
+    t.expect("▌ " + command)
+    _, user = skill_request(t, personal, guide)["input"]
+    check_expansion(user, "smoke-body-hidden", "smoke-flag-args")
+    t.respond(result(message("Trusted initial prompt")))
+    t.expect("Trusted initial prompt")
+    t.close()
+    assert trust.encode() not in t.transcript[before:]
+    assert b"smoke-body-updated" not in t.transcript and b"smoke-body-hidden" not in t.transcript
+    assert b"smoke-body-latest" not in t.transcript
+    entries = check_debug_log(log)
+    # Three reads and a reply, explicit turn, resumed denials and reply, then two -p turns.
+    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [1, 1, 1, 0, 0, 2, 0, 0, 0]
+    debug = log.read_text()
+    for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):
+        assert marker not in debug
+
+
 def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
@@ -341,27 +520,7 @@ def run(t):
     t.expect("No account connected")
     t.send(ESC)
     t.expect("/login to sign in")
-    t.send("/settings\r")
-    t.expect("Debug mode  ·  Off")
-    log = t.root / "home/.bd/debug.log"
-    assert not log.exists()
-    t.send(UP + ENTER)
-    t.expect("Debug mode · ~/.bd/debug.log")
-    t.expect("→ Off")
-    t.send(DOWN + ENTER)
-    t.expect("debug  On")
-    assert len(check_debug_log(log)) == 1
-    t.expect("/login to sign in")
-    t.send("/login\r")
-    t.expect("→ Sign in with an account")
-    t.send(DOWN)
-    t.expect("→ Sign in with an API key")
-    t.send(ENTER)
-    t.expect("API key (hidden)")
-    t.send("sk-dummy-private")
-    t.expect("••••••")
-    t.send(ENTER)
-    t.expect("Key saved")
+    log = login_with_debug(t)
     for choice, prompt in [(DOWN, "API key (hidden)"), (b"", "Paste redirect URL")]:
         t.send("/login\r")
         t.expect("Select authentication method:")
@@ -501,7 +660,7 @@ def run(t):
     yolo = json.loads(t.request()[1])
     assert yolo["input"][-1]["output"] == "after"
     assert yolo["tools"] == req["tools"]
-    yolo = bash_round(t, yolo, call("bash", "test", command="grep after note.txt"), "Exit status: 0\nafter\n")
+    yolo = tool_round(t, yolo, call("bash", "test", command="grep after note.txt"), "Exit status: 0\nafter\n")
     t.send(b"\x0f")
     t.expect("grep after note.txt")
     t.send(b"\x0f")
@@ -509,7 +668,7 @@ def run(t):
     termios.tcsetwinsize(t.slave, (6, 40))
     t.expect("\x1b[5;1H", raw=True)
     long_call = call("bash", "long", command="printf ok # " + "x" * 160)
-    yolo = bash_round(t, yolo, long_call, "Exit status: 0\nok")
+    yolo = tool_round(t, yolo, long_call, "Exit status: 0\nok")
     termios.tcsetwinsize(t.slave, (24, 110))
     t.expect("\x1b[23;1H", raw=True)
     t.respond(result(message("Tests passed")))
@@ -546,11 +705,11 @@ def run(t):
         "command": {"type": "string"},
     }
     skip = call("bash", "omit", reason="Not requested", risk="low", approved=False, command="touch omitted")
-    auto = bash_round(t, auto, skip, "Skipped by model: Not requested")
+    auto = tool_round(t, auto, skip, "Skipped by model: Not requested")
     t.expect("Skipped by model: Not requested")
     assert not (project / "omitted").exists()
     approved = call("bash", "allow", reason="Check write", risk="high", approved=True, command="printf yes > marker")
-    bash_round(t, auto, approved, "Exit status: 0\n")
+    tool_round(t, auto, approved, "Exit status: 0\n")
     assert (project / "marker").read_text() == "yes"
     assert b"user denied" not in t.transcript and b"Allow once" not in t.transcript
 
@@ -740,7 +899,7 @@ def run(t):
         assert secret not in t.transcript
 
 
-if __name__ == "__main__":
+def smoke(scenario):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / "project").mkdir()
@@ -752,7 +911,12 @@ if __name__ == "__main__":
         (root / "curl").chmod(0o700)
         terminal = Terminal(root)
         try:
-            run(terminal)
+            scenario(terminal)
         finally:
             terminal.cleanup()
-    print("bd PTY: login, settings, debug log, model, streaming, queues, all tools, approvals and terminal restoration passed")
+
+
+if __name__ == "__main__":
+    smoke(run)
+    smoke(skills_round)
+    print("bd PTY: login, settings, debug log, model, streaming, queues, all tools, approvals, skills and terminal restoration passed")

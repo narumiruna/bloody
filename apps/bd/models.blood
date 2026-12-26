@@ -74,6 +74,7 @@ priv fn reload_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
     update_percent(mut app)
     line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(next.approval)} · Debug: ${debug_name(next.debug)}")
     apply_debug(mut app, next.debug)
+    app.rescan_skills = true
 }
 
 priv fn approval_menu(mut app: App) {

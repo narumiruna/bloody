@@ -1,7 +1,10 @@
 namespace bd
 
+priv const SKILL_PREFIX: str = "/skill:"
+priv const CREDENTIAL_WARNING: str = "Not sent. Enter credentials only in /login."
+
 priv fn suggesting(app: App) -> bool {
-    // Keep at least one full command name and the input visible together.
+    // Keep the built-in command names and the input visible together.
     let fits = (app.cols == 0 || app.cols >= 12) && (app.rows == 0 || app.rows >= 2)
     app.screen is .Chat && !app.suggestions.labels.is_empty() && fits
 }
@@ -13,16 +16,56 @@ priv fn complete(mut app: App) {
     for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/compact", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
+    if !SKILL_PREFIX.starts_with(app.editor.text) && !app.editor.text.starts_with(SKILL_PREFIX) { return }
+    let start = std.num.min(SKILL_PREFIX.len(), app.editor.text.len())
+    let prefix: view str = app.editor.text[start..]
+    for skill in app.skills.items {
+        if !skill.name.starts_with(prefix) { continue }
+        // A fully typed name can also be a prefix of an earlier suggestion.
+        if skill.name == prefix { app.suggestions.index = app.suggestions.labels.len() }
+        app.suggestions.labels.push("$SKILL_PREFIX${skill.name}")
+    }
+}
+
+priv fn skill_credentials(args: str) -> bool {
+    if args.contains("http://localhost:1455/") { return true }
+    // Check pasted keys anywhere in the arguments, but not words such as task-list.
+    let start: u64 = 0
+    while start < args.len() {
+        let at = args.find_from("sk-", start) ?? return false
+        if at == 0 { return true }
+        let c = args.byte(at - 1)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return true }
+        start = at + 3
+    }
+    false
+}
+
+priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs } {
+    let end = text.len()
+    let start = end
+    for pair in std.text.char_indices(text) {
+        let (at, scalar) = pair
+        if std.text.is_whitespace(scalar) {
+            end = at
+            start = at + std.text.scalar_len(text.byte(at))
+            break
+        }
+    }
+    let args: view str = text[start..]
+    if skill_credentials(args) { return .Err(CREDENTIAL_WARNING.clone()) }
+    app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
 }
 
 priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock } {
     if text.is_empty() { return }
     app.transcript.follow()
-    if text.starts_with("/") {
-        if app.session.busy() {
-            line(mut app, "  ! ", "Finish the task or press Ctrl+C before using slash commands.")
-            return
-        }
+    if text.starts_with("/") && (app.session.busy() || !app.working.is_empty() || app.job.is_some()) {
+        line(mut app, "  ! ", "Finish the task or press Ctrl+C before using slash commands.")
+        return
+    }
+    let manual = text.starts_with(SKILL_PREFIX)
+    if text.starts_with("/") && !manual {
         match text {
             "/compact" => manual_compact(mut app)
             "/new" => {
@@ -37,7 +80,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resumes  /compact  /new")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resumes  /compact  /new  /skill:name")
         }
         return
     }
@@ -46,11 +89,22 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
         return
     }
     if text.starts_with("http://localhost:1455/") || text.starts_with("sk-") {
-        line(mut app, "  ! ", "Not sent. Enter credentials only in /login.")
+        line(mut app, "  ! ", CREDENTIAL_WARNING)
         return
     }
-    let delivery = app.session.submit(text.clone(), follow)
-    if delivery == .Start { start_turn(mut app) } else {
+    let content = if manual {
+        let expanded = expand_skill(app, text)
+        match move expanded {
+            .Ok(message) => move message
+            .Err(error) => return line(mut app, "  ! ", error)
+        }
+    } else { text.clone() }
+    let index = app.session.history.len()
+    let delivery = app.session.submit(move content, follow)
+    if delivery == .Start {
+        if manual { app.skill_commands.insert(index, text.clone()) }
+        start_turn(mut app)
+    } else {
         record_queue(mut app, .Queued { content: text.clone(), follow })
     }
     let label = match delivery {
@@ -68,6 +122,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     app.screen = .Chat
     let index = app.menu.index
     match screen {
+        .TrustSkills => decide_skills(mut app, index == 1)
         .Resumes => resume_chat(mut app, index)
         .Login => begin_login(mut app, index)
         .Models => {
@@ -145,6 +200,11 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             app.menu.scroll(up, if wheel { 1 } else { app.menu.page_size(available_rows(rows)) })
         } else if wheel { app.transcript.scroll(up, 3) }
         else { app.transcript.page(up) }
+        return
+    }
+    if app.screen is .TrustSkills && (key is .Escape || key is .Interrupt) {
+        app.menu.index = 0
+        select(mut app)
         return
     }
     if key is .Interrupt {

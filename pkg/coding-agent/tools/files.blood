@@ -38,22 +38,32 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str, 
         return "Error: path outside the project or in the protected bd directory."
     }
 
-    // On Linux, use the open directory to look up just one component at a time.
-    // A symlink swapped in for an earlier component cannot redirect later operations.
-    let parts = std.path.relative(root, full).split("/")
-    let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
+    let relative = std.path.relative(root, full)
+    let dir = walk_dir(anchor, std.path.parent(relative) ?? ".", ids, name == "write")?
     defer std.sys.Fs.close_quiet(move dir)
-    if protected(std.sys.Fs.stat_fd(dir)?, ids) { return NOT_REGULAR }
-    for i in 0..parts.len() - 1 {
-        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[i]}"
-        if name == "write" && !std.sys.Fs.exists(parent)? { std.sys.Fs.create_dir(parent)? }
+    let leaf = std.path.file_name(relative) ?? return INVALID
+    let file = "/proc/self/fd/${dir.borrow().raw_fd()}/$leaf"
+    apply_file(name, args, file, ids, mut image, mut truncated)?
+}
+
+// Walk one component at a time from an open directory. Never re-resolve an
+// earlier component after checking it, even for read-only skill directories.
+priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], create: bool = false) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    if protected(std.sys.Fs.stat_fd(dir)?, ids) { fail std.sys.io(.Denied, anchor) }
+    for part in relative.split_views("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." { fail std.sys.io(.Denied, relative) }
+        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/$part"
+        if create && !std.sys.Fs.exists(parent)? { std.sys.Fs.create_dir(parent)? }
         let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
         std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
         let stat = std.sys.Fs.stat_fd(dir)?
-        if stat.kind != .Dir || protected(stat, ids) { return NOT_REGULAR }
+        if stat.kind != .Dir || protected(stat, ids) { fail std.sys.io(.Denied, parent) }
     }
-    let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
-    apply_file(name, args, file, ids, mut image, mut truncated)?
+    move dir
 }
 
 priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
@@ -64,7 +74,8 @@ priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
     .None
 }
 
-priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], mut image: Option<ai.Image>, mut truncated: bool) -> str
+priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], mut image: Option<ai.Image>, mut truncated: bool,
+    expected: Option<std.sys.Stat> = .None) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if name != "write" || std.sys.Fs.exists(file)? {
         let stat = std.sys.Fs.lstat(file)?
@@ -79,7 +90,9 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.File
     defer std.sys.Fs.close_quiet(move fd)
     let snapshot = std.sys.Fs.stat_fd(fd)?
     if snapshot.kind != .File || snapshot.nlink != 1 || protected(snapshot, ids) { return NOT_REGULAR }
+    if expected.is_some() && expected != .Some(snapshot) { return SKILL_CHANGED }
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?
+    if expected.is_some() && std.sys.Fs.stat_fd(fd)? != snapshot { return SKILL_CHANGED }
     if image_format(bytes) is .Some(format) {
         if name != "read" { return "Error: expected UTF-8 text." }
         // Reserve space for base64 expansion and history in the 8 MiB request.

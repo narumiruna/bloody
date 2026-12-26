@@ -1,0 +1,111 @@
+namespace bd
+
+test "startup trust is explicit and is never inferred from prompt text" {
+    assert options([]) == .Some(("", false))
+    assert options(["-p", "--trust-project-skills"]) == .Some(("--trust-project-skills", false))
+    assert options(["--trust-project-skills"]) == .Some(("", true))
+    assert options(["--trust-project-skills", "--prompt", "/skill:check"]) == .Some(("/skill:check", true))
+    assert options(["--trust-project-skills", "--trust-project-skills"]).is_none()
+}
+
+test "reload replaces only the skill catalog and invalidates an outstanding handoff; a failed settings reload preserves both" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let path = "${app.dir}/settings.json"
+        let guide = "${app.home}/.agents/skills/check/SKILL.md"
+        let long = std.text.repeat("user request ", 100)
+        submit(mut app, long, false)
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        submit(mut app, "/compact", false)
+        let .Some(old) = app.compact.queued.take() else { assert false; return }
+        app.compact.measured = 100000
+        app.compact.measured_at = app.session.history.len()
+        std.sys.write_text(guide, "---\nname: updated\ndescription: Fresh summary\n---\nnew body\n")?
+        write_private(path, "{}")?
+        submit(mut app, "/reload", false)
+        assert !app.rescan_skills && app.compact.active.is_some() && app.compact.measured == 100000
+        assert app.skills.prompt().contains("Check a package") && !app.skills.prompt().contains("Fresh summary")
+        write_private(path, std.json.encode(app.settings))?
+        submit(mut app, "/reload", false)
+        assert app.rescan_skills
+        refresh_skills(mut app, mut pins, false, true)
+        assert !app.rescan_skills && app.compact.active.is_none() && app.compact.measured == 0 && input_tokens(app) < 10000
+        assert app.session.history.len() == 3 && app.sent == [long.clone()]
+        assert app.session.history[0] is .Message(m) && m.content == app.skills.prompt() && m.content.contains("Fresh summary")
+        finish_compaction(mut app, handoff_result(old.ticket))
+        assert app.session.generation() == 0
+        submit(mut app, "/compact", false)
+        let .Some(next) = app.compact.queued.take() else { assert false; return }
+        finish_compaction(mut app, handoff_result(next.ticket))
+        let input = app.session.context()
+        assert app.session.generation() == 1 && input.len() == 2
+        assert input[0] is .Message(m) && m.role == .Developer && m.content.split("<available_skills>").len() == 2
+        on_key(mut app, .Text("/skill:"))
+        assert app.suggestions.labels == ["/skill:updated", "/skill:check-workspace"]
+        on_key(mut app, .Clear)
+        std.sys.Fs.remove(guide)?
+        refresh_skills(mut app, mut pins, false, true)
+        assert !app.skills.prompt().contains("Fresh summary") && app.skills.items.len() == 1
+        assert app.session.generation() == 1 && app.sent == [long.clone()]
+    }
+}
+
+test "a new or replaced project root requires fresh consent even after startup trust" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let root = "${app.cwd}/.agents/skills"
+        refresh_skills(mut app, mut pins, true, false)
+        let file = "$root/task/SKILL.md"
+        std.sys.Fs.make_dir_all("$root/task")?
+        std.sys.write_text(file, "---\ndescription: Initial project\n---\nBody")?
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.screen is .TrustSkills && !app.skills.prompt().contains("Initial project")
+        let notice = frame(mut app, 100, 24)
+        assert notice.contains("Trust project skills?") && notice.contains("No sandbox.")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.skills.prompt().contains("Initial project")
+        std.sys.Fs.make_dir_all("$root/second")?
+        std.sys.write_text("$root/second/SKILL.md", "---\ndescription: Added skill\n---\nBody")?
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.screen is .Chat && app.skills.prompt().contains("Added skill")
+        std.sys.Fs.rename(root, "$root-old")?
+        std.sys.Fs.make_dir_all("$root/task")?
+        std.sys.write_text(file, "---\ndescription: Replacement\n---\nBody")?
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.screen is .TrustSkills
+        on_key(mut app, .Escape)
+        assert !app.skills.prompt().contains("Replacement") && !app.skills.prompt().contains("Initial project")
+        assert app.skills.items.len() == 2 && app.session.history.len() == 1
+    }
+}
+
+test "the picker uses the typed command even when the first expanded message spans pages" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "---\ndescription: Large\n---\n${std.text.repeat("大", 10000)}")?
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.skills.items.len() == 2
+        submit(mut app, "/skill:check test", false)
+        assert app.session.history.len() == 2
+        save_session(mut app)
+        assert !app.journal.failed && app.journal.file.is_some()
+        let file = "${app.dir}/sessions/${app.journal.name}"
+        assert chat_title(file, std.sys.Fs.lstat(file)?)? == "/skill:check test"
+    }
+}

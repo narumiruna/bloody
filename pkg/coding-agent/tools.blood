@@ -25,7 +25,7 @@ priv fn bash_tool(approval: Approval) -> ai.Tool {
 pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
     let read = ai.Tool {
         name: "read"
-        description: "Read project text (UTF-8, up to 8 MiB) or an image (PNG, JPEG, WebP, static GIF, up to 4.5 MiB after base64 encoding). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. If output exceeds 256 KiB, follow the continuation offset for more lines."
+        description: "Read project or indexed skill files: text (UTF-8, up to 8 MiB) or an image (PNG, JPEG, WebP, static GIF, up to 4.5 MiB after base64 encoding). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. If output exceeds 256 KiB, follow the continuation offset for more lines."
         parameters: ["path", "offset", "limit"]
     }
     read.types.insert("offset", .OptionalPositiveInteger)
@@ -109,10 +109,13 @@ pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: s
 }
 
 pub fn Approval.execute_with_status(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
-    mut image: Option<ai.Image>, mut truncated: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    mut image: Option<ai.Image>, mut truncated: bool, skill: Option<Skill> = .None) -> str needs { std.sys.Fs, std.sys.Process } {
     image = .None
     truncated = false
     let args = arguments(call, approval) ?? return INVALID
+    if call.name == "read" && skill is .Some(entry) {
+        return read_skill(entry, args, config_dir, mut image, mut truncated) ?? SKILL_CHANGED
+    }
     let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
         if approval is .Auto {

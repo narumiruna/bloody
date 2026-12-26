@@ -187,26 +187,41 @@ priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
     out
 }
 
+priv fn command_description(app: App, command: str) -> str {
+    if command.starts_with(SKILL_PREFIX) {
+        let name: view str = command[SKILL_PREFIX.len()..]
+        for skill in app.skills.items {
+            if skill.name == name { return skill.description.clone() }
+        }
+    }
+    match command {
+        "/model" => "Choose model"
+        "/thinking" => "Choose thinking level"
+        "/settings" => "View settings"
+        "/login" => "Sign in"
+        "/reload" => "Reload settings and skills"
+        "/resumes" => "Resume a saved conversation"
+        "/compact" => "Summarize conversation context"
+        "/new" => "Start a new session"
+        _ => ""
+    }
+}
+
 priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
     let menu = app.suggestions
     let start = if menu.index >= count { menu.index + 1 - count } else { 0 }
     let out = ""
     for i in start..start + count {
         let name = menu.labels[i]
-        let description = match name {
-            "/model" => "Choose model"
-            "/thinking" => "Choose thinking level"
-            "/settings" => "View settings"
-            "/reload" => "Reload settings"
-            "/resumes" => "Resume a saved conversation"
-            "/compact" => "Summarize conversation context"
-            "/new" => "Start a new session"
-            _ => "Sign in"
-        }
-        let gap = std.text.repeat(" ", 12 - name.len())
         let active = i == menu.index
         let marker = if active { "→ " } else { "  " }
-        let line = if cells < 28 { "$marker$name" } else { tui.label("$marker$name$gap$description", cells) }
+        let text = "$marker$name"
+        let width = std.text.str_width(name)
+        if cells >= 28 && cells > width + 4 {
+            text.push(std.text.repeat(" ", std.num.max(12, width + 2) - width))
+            text.push(command_description(app, name))
+        }
+        let line = tui.label(text, cells)
         let style = if active { "\x1b[48;2;56;52;72m$ACCENT" } else { DIM }
         out.push("\x1b[${row + i - start};1H$style\x1b[K$line$RESET")
     }

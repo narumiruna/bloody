@@ -1,0 +1,44 @@
+namespace bd
+
+// A reload grants no new project access. Roots that were removed or replaced
+// must not inherit trust just because they have the same path.
+priv fn refresh_skills(mut app: App, mut pins: coding_agent.SkillPins, trust: bool, ask: bool) needs { std.sys.Fs, std.sys.Process } {
+    app.rescan_skills = false
+    app.pending_roots = pins.discover(app.cwd, app.home, app.dir)
+    let sources: Vec<str> = []
+    for root in app.pending_roots {
+        if !root.personal && !app.skill_roots.contains(root) { sources.push(root.path.clone()) }
+    }
+    if !trust && ask && !sources.is_empty() {
+        disclose_startup_access(mut app)
+        line(mut app, "  ! ", "Project skills can guide model actions. Enable only sources you trust:")
+        for path in sources { line(mut app, "    ", tui.single_line(path)) }
+        choose(mut app, .TrustSkills, "Trust project skills?", ["Skip", "Allow for this process"], 0)
+    } else { decide_skills(mut app, trust) }
+}
+
+priv fn decide_skills(mut app: App, allow: bool) needs { std.sys.Fs } {
+    let roots: Vec<coding_agent.SkillRoot> = []
+    for root in app.pending_roots {
+        if root.personal || allow || app.skill_roots.contains(root) { roots.push(root.clone()) }
+    }
+    app.pending_roots.clear()
+    app.skill_roots = move roots
+    app.skills = coding_agent.load_skills(app.skill_roots, app.dir)
+    let prompt = app.skills.prompt()
+    if !(app.session.history[0] is .Message(m) && m.content == prompt) {
+        invalidate_compaction(mut app)
+        app.session.history[0] = .Message(ai.Message { role: .Developer, content: move prompt })
+        update_percent(mut app)
+    }
+    let warnings = std.mem.take(mut app.skills.warnings)
+    if !warnings.is_empty() { disclose_startup_access(mut app) }
+    for warning in warnings { line(mut app, "  ! ", tui.single_line(warning)) }
+}
+
+// A notice replaces the empty-chat welcome screen, including its disclosure.
+priv fn disclose_startup_access(mut app: App) {
+    if !app.transcript.is_empty() { return }
+    line(mut app, "  ! ", "Project files can be changed automatically.")
+    for text in bash_warning(app.settings.approval, 80, 2) { line(mut app, "  ! ", text) }
+}

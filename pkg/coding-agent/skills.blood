@@ -1,0 +1,145 @@
+namespace coding_agent
+
+priv const SKILL_CHANGED: str = "Error: skill unavailable or changed. Use /reload."
+priv const HEADER_LIMIT: u64 = 16 * 1024
+priv const SKILL_LIMIT: u64 = 256 * 1024
+
+pub struct Skill {
+    pub name: str
+    pub description: str
+    pub location: str
+    priv manual: bool
+    priv root: SkillRoot
+    priv directory: std.sys.FileId
+    priv file: std.sys.Stat
+    priv body: u64
+}
+
+pub struct Skills {
+    pub items: Vec<Skill> = []
+    pub warnings: Vec<str> = []
+    priv catalog: str = ""
+}
+
+pub fn Skills.new() -> Skills { Skills {} }
+
+priv fn skill_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with("-") || s.ends_with("-") || s.contains("--") { return false }
+    for c in s.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn yaml_text(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    if doc.kind(id) != .Scalar || doc.is_null(id) || doc.as_bool(id).is_some() ||
+        doc.as_i64(id).is_some() || doc.as_f64(id).is_some() { return .None }
+    let s = (doc.as_str(id) ?? return .None).trim()
+    if s.is_empty() { return .None }
+    .Some(move s)
+}
+
+// Locate Markdown delimiters only. Quoting, block scalars and value types
+// belong to the YAML parser. Keep the byte offset into the original file.
+priv fn frontmatter(bytes: Vec<u8>, file_len: u64) -> Option<(yaml.Doc, u64)> {
+    let start: u64 = 0
+    let pos: u64 = 0
+    for end in 0..=bytes.len() {
+        if end == bytes.len() && end != file_len { break }
+        if end < bytes.len() && bytes[end] != 10 { continue }
+        let fence = bytes[pos..end] == b"---" || bytes[pos..end] == b"---\r"
+        if pos == 0 {
+            if !fence { return .None }
+            start = end + 1
+        } else if fence {
+            let opts = yaml.Options.default()
+            opts.allow_duplicate_keys = false
+            opts.max_depth = 16
+            opts.max_nodes = 512
+            opts.max_decoded_bytes = HEADER_LIMIT
+            let doc = yaml.parse_bytes_with(bytes[start..pos], opts) ?? return .None
+            return .Some((move doc, std.num.min(end + 1, file_len)))
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn index_skill(root: SkillRoot, path: str, dir: std.os.Fd, ids: [std.sys.FileId]) -> Option<Skill> needs { std.sys.Fs } {
+    let location = "$path/SKILL.md"
+    if !skill_path(location) { return .None }
+    let directory = (std.sys.Fs.stat_fd(dir) ?? return .None).file_id() ?? return .None
+    let fd = std.sys.Fs.open("${fd_path(dir)}/SKILL.md", .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let file = std.sys.Fs.stat_fd(fd) ?? return .None
+    if file.kind != .File || file.nlink != 1 || protected(file, ids) || file.len > SKILL_LIMIT { return .None }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, std.num.min(file.len, HEADER_LIMIT)) ?? return .None
+    let (doc, body) = frontmatter(bytes, file.len) ?? return .None
+    let top = doc.root_id() ?? return .None
+    let name = if doc.get(top, "name") is .Some(id) { yaml_text(doc, id) ?? return .None }
+        else { std.path.file_name(path) ?? return .None }
+    if !skill_name(name) { return .None }
+    let description = yaml_text(doc, doc.get(top, "description") ?? return .None) ?? return .None
+    let length: u64 = 0
+    for c in description.chars() {
+        length += 1
+        if length > 1024 || (c < 32 && c != '\n' && c != '\t' && c != '\r') || c == 127 { return .None }
+    }
+    let manual = if doc.get(top, "disable-model-invocation") is .Some(id) { doc.as_bool(id) ?? return .None } else { false }
+    .Some(Skill { name, description, location, manual, root: root.clone(), directory, file, body })
+}
+
+priv fn Skills.warn(mut skills: Skills, message: str) {
+    if skills.warnings.len() < 10 { skills.warnings.push(message.clone()) }
+    else if skills.warnings.len() == 10 { skills.warnings.push("Further skill warnings omitted.") }
+}
+
+priv fn Skills.register(mut skills: Skills, move skill: Skill) {
+    for existing in skills.items {
+        if existing.file.file_id() == skill.file.file_id() { return }
+        if existing.name == skill.name {
+            skills.warn("Duplicate skill ${skill.name}: using ${existing.location}, ignoring ${skill.location}.")
+            return
+        }
+    }
+    if skills.items.len() >= 256 { skills.warn("Skill count limit reached."); return }
+    if !skill.manual {
+        let entry = catalog_entry(skill)
+        if skills.catalog.len() + entry.len() > 64 * 1024 { skills.warn("Skill prompt limit: skipped ${skill.name}."); return }
+        skills.catalog.push(entry)
+    }
+    skills.items.push(move skill)
+}
+
+priv fn scan_skills(mut skills: Skills, root: SkillRoot, path: str, dir: std.os.Fd, ids: [std.sys.FileId], depth: u64, mut remaining: u64)
+    needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("${fd_path(dir)}/.") ?? { skills.warn("Cannot list skills in $path."); return }
+    if entries.len() > remaining { remaining = 0; skills.warn("Skill scan limit reached at $path."); return }
+    remaining -= entries.len()
+    let children: Vec<str> = []
+    for entry in entries {
+        if depth > 0 && entry.name == "SKILL.md" {
+            if entry.kind == .File && index_skill(root, path, dir, ids) is .Some(skill) { skills.register(move skill) }
+            else { skills.warn("Invalid, unsafe or oversized skill: $path/SKILL.md.") }
+        } else if entry.kind == .Dir { children.push(entry.name.clone()) }
+    }
+    children.sort()
+    for name in children {
+        if depth >= 16 || remaining == 0 { skills.warn("Skill scan limit reached at $path."); return }
+        let child = walk_dir(fd_path(dir), name, ids) ?? continue
+        defer std.sys.Fs.close_quiet(move child)
+        scan_skills(mut skills, root, "$path/$name", child, ids, depth + 1, mut remaining)
+    }
+}
+
+pub fn load_skills(roots: Vec<SkillRoot>, config_dir: str) -> Skills needs { std.sys.Fs } {
+    let skills = Skills {}
+    let ids = protected_ids(config_dir) ?? return Skills { warnings: ["Cannot check protected paths. Skills disabled."] }
+    let remaining: u64 = 8192
+    for root in roots {
+        let dir = open_skill_root(root, ids) ?? { skills.warn("Skill root changed: ${root.path}. Use /reload."); continue }
+        defer std.sys.Fs.close_quiet(move dir)
+        scan_skills(mut skills, root, root.path, dir, ids, 0, mut remaining)
+    }
+    move skills
+}
