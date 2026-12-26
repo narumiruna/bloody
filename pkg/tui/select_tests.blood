@@ -37,6 +37,16 @@ test "menu keeps current item visible even when only one row fits" {
     assert m.render(40, 5).contains("Models↵␛[2J")
 }
 
+test "menu details follow the title and keep choices ahead of hints on short screens" {
+    let m = Menu { title: "Review", labels: ["Skip", "Once", "Always", "Never"] }
+    let compact = m.render_with_details(40, 6, ["folder"])
+    assert compact.contains("Review$RESET\r\nfolder\r\n$LAVENDER→ Skip")
+    assert compact.contains("  Never") && !compact.contains("Enter select") && compact.ends_with("\x1b[5A")
+    let full = m.render_with_details(40, 10, ["folder", "", "About\nthis\x1b[2J"])
+    assert full.contains("folder\r\n\r\nAbout↵this␛[2J\r\n\r\n")
+    assert full.contains("Enter select") && full.ends_with("\x1b[9A")
+}
+
 test "empty and stale menu selections are safe" {
     let m = Menu { title: "Empty", labels: [] }
     m.apply(.Up)

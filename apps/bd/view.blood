@@ -142,14 +142,14 @@ priv fn bash_warning(approval: coding_agent.Approval, cells: u64, max_rows: u64)
     if cells >= 31 && max_rows >= 3 {
         return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
     }
-    let full = wrap_warning("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
+    let full = wrap_words("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
     if full.len() <= max_rows && cells >= 12 { return full }
-    let compact = wrap_warning("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
+    let compact = wrap_words("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
     if compact.len() <= max_rows && cells >= 8 { return compact }
-    wrap_warning("Bash $mode: resize to see warning", cells)
+    wrap_words("Bash $mode: resize to see warning", cells)
 }
 
-priv fn wrap_warning(text: str, cells: u64) -> Vec<str> {
+priv fn wrap_words(text: str, cells: u64) -> Vec<str> {
     let rows: Vec<str> = []
     let row = ""
     for word in text.split(" ") {
@@ -203,6 +203,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/settings" => "View settings"
         "/login" => "Sign in"
         "/reload" => "Reload settings and skills"
+        "/trust" => "Manage project skill trust"
         "/resume" => "Resume a saved conversation"
         "/compact" => "Summarize conversation context"
         "/new" => "Start a new session"
@@ -210,8 +211,17 @@ priv fn command_description(app: App, command: str) -> str {
     }
 }
 
-priv fn suggestion_page_size(rows: u64) -> u64 {
-    std.num.clamp(rows / 3, 1, 8)
+priv fn startup_warning(app: App, rows: u64, welcome_notices: bool = false) -> Vec<str> {
+    if !app.transcript.is_empty() && !welcome_notices { return [] }
+    let cols = if app.cols == 0 { 80 } else { app.cols }
+    bash_warning(app.settings.approval, cols - 1, rows - 1)
+}
+
+priv fn suggestion_page_size(rows: u64, warning_rows: u64) -> u64 {
+    let available = available_rows(rows)
+    let reserved = warning_rows + 2
+    if available <= reserved { return 1 }
+    std.num.min(std.num.clamp(rows / 3, 1, 8), available - reserved)
 }
 
 priv fn suggestion_hint(app: App, count: u64, cells: u64, framed: bool) -> str {
@@ -278,10 +288,10 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     let controls = if suggesting(app) && available == 2 { 1 }
         else if editing { std.num.min(2, available) }
         else { std.num.min(available, app.menu.labels.len() + 3) }
-    let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), suggestion_page_size(rows)) } else { 0 }
+    let welcome_notices = app.startup_notices && app.screen is .Chat && !suggesting(app)
+    let warning = startup_warning(app, rows, welcome_notices)
+    let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
     let height = available - controls - count
-    let welcome_notices = app.startup_notices && app.screen is .Chat && count == 0
-    let warning = if app.transcript.is_empty() || welcome_notices { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
     // Give the startup warning space before the header and footer, never the input.
     if app.screen is .Chat && count == 0 && height < warning.len() {
         top = 1

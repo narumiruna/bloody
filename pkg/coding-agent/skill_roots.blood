@@ -10,6 +10,9 @@ pub struct SkillRoot {
     priv link_stat: Option<std.sys.Stat> = .None
 }
 
+/// Directory identity pinned during discovery, before the trust prompt.
+pub fn SkillRoot.file_id(root: SkillRoot) -> std.sys.FileId { root.id }
+
 // Reserve both components by parent identity. A bind mount can expose the
 // checkout or its .agents directory under another absolute path.
 priv struct ProjectBoundaries {

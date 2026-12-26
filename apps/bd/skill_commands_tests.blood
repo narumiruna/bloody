@@ -20,7 +20,7 @@ priv fn skill_command_app(home: str) -> App needs { std.sys.Fs, std.os.Libc } fa
     move app
 }
 
-test "only Enter on Allow adds project commands; Escape and Ctrl+C skip even with Allow highlighted" {
+test "only Enter on Trust adds project commands; Escape and Ctrl+C skip even with Trust highlighted" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -43,6 +43,7 @@ test "only Enter on Allow adds project commands; Escape and Ctrl+C skip even wit
         let _ = frame(mut app, 100, 24)
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
+        assert !std.sys.Fs.exists("${app.dir}/trust.json")?
         on_key(mut app, .Text("/skill:project"))
         assert app.suggestions.labels == ["/skill:project-only"]
     }
@@ -54,7 +55,7 @@ test "skill completion keeps built-ins first, clips long labels and includes man
         defer std.r#test.TempDir.close_quiet(move home)
         let app = skill_command_app(home.path())?
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels.slice(0, 8) == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"]
+        assert app.suggestions.labels.slice(0, 9) == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"]
         on_key(mut app, .Text("skill:"))
         assert app.suggestions.labels.len() == 2
         on_key(mut app, .Text("check-w"))

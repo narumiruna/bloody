@@ -1,0 +1,75 @@
+namespace bd
+
+@derive(Copy, Eq)
+priv enum SkillTrust { Ask, Once, Always, Never }
+
+priv struct SkillSource {
+    root: coding_agent.SkillRoot
+    trust: SkillTrust
+}
+
+// A path alone would silently transfer approval to a replacement checkout.
+// Use the identity from discovery, not a new lookup after the user answers.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedTrust {
+    trusted: bool
+    device: u64
+    inode: u64
+}
+
+priv fn read_trust(dir: str) -> Map<str, SavedTrust> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(json) = read_private("$dir/trust.json")? else { return Map.new() }
+    let saved: Map<str, SavedTrust> = Map.new()
+    let cursor = std.json.Cursor.new(json)
+    while (cursor.next_field() ?? fail .InvalidTrust) is .Some(field) {
+        let path = field.key_str() ?? fail .InvalidTrust
+        if !path.starts_with("/") || !path.ends_with("/.agents/skills") || std.path.normalize(path) != path || saved.contains(path) {
+            fail .InvalidTrust
+        }
+        let record = field.value.decode<SavedTrust>() ?? fail .InvalidTrust
+        saved.insert(move path, record)
+    }
+    if !cursor.at_end() { fail .InvalidTrust }
+    move saved
+}
+
+priv fn load_trust(dir: str) -> Map<str, SavedTrust> needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    read_trust(directory_path(lock))?
+}
+
+priv fn saved_trust(saved: Map<str, SavedTrust>, root: coding_agent.SkillRoot) -> SkillTrust {
+    let .Some(record) = saved.get_view(root.path) else { return .Ask }
+    let id = root.file_id()
+    if record.device != id.dev || record.inode != id.low { return .Ask }
+    if record.trusted { .Always } else { .Never }
+}
+
+priv fn review_source(source: SkillSource, manage: bool) -> bool {
+    !source.root.personal && (manage || source.trust == .Ask)
+}
+
+priv fn save_trust(app: App, decision: SkillTrust) needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let dir = directory_path(lock)
+    let saved = read_trust(dir)?
+    let before = saved.len()
+    for source in app.skill_sources {
+        if !review_source(source, app.managing_trust) { continue }
+        let root = source.root
+        if decision == .Ask {
+            if saved_trust(saved, root) != .Ask { let _ = saved.remove(root.path) }
+        } else {
+            let id = root.file_id()
+            let current = std.sys.Fs.lstat(root.path) ?? fail .SkillRootChanged
+            if current.kind != .Dir || current.file_id() != .Some(id) { fail .SkillRootChanged }
+            saved.insert(root.path.clone(), SavedTrust { trusted: decision == .Always, device: id.dev, inode: id.low })
+        }
+    }
+    if decision == .Ask && saved.len() == before { return }
+    let json = std.json.format_pretty(std.json.encode(saved)) ?? fail .StorageUnavailable
+    write_private("$dir/trust.json", "$json\n", .TrustNotSynced)?
+}
