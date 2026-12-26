@@ -39,7 +39,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 | **Trust (remember)** | Load now and on future launches. |
 | **Do not trust (remember)** | Skip now and on future launches without asking. |
 
-`bd` saves persistent choices in `~/.bd/trust.json` (mode `0600`). Each entry identifies one listed `.agents/skills` directory by its absolute path, device and inode. Starting in another subdirectory of the same checkout can reuse the same source. Trust does not extend to other sources. Changes to files inside an allowed source do not require another approval.
+`bd` saves persistent choices in `~/.bd/trust.json` (mode `0600`). The `read`, `write` and `edit` tools cannot access this file, even through a bind mount in the project. Each entry identifies one listed `.agents/skills` directory by its absolute path, device and inode. Starting in another subdirectory of the same checkout can reuse the same source. Trust does not extend to other sources. Changes to files inside an allowed source do not require another approval.
 
 Use `/trust` while idle to review **all** project sources from the last scan. **Trust**, **Do not trust** and **Forget decision** apply to all listed sources immediately. Forgetting skips those sources until the next scan, when `bd` asks again. Esc or Ctrl+C cancels without changes. Changing trust does not remove content already in the conversation. If the file is invalid or unsafe, `bd` warns you and does not use or overwrite it.
 

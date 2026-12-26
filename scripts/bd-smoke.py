@@ -54,8 +54,10 @@ class Terminal:
         self.start_offset = len(self.transcript)
         mounts = []
         if cwd == "/mock/parent/project":
-            auth = self.root / "home/.bd"
-            mounts = ["--ro-bind", auth, cwd + "/alias", "--ro-bind", auth / "auth.json", cwd + "/alias-file"]
+            config = self.root / "home/.bd"
+            mounts = ["--ro-bind", config, cwd + "/alias",
+                      "--ro-bind", config / "auth.json", cwd + "/alias-file",
+                      "--ro-bind", config / "trust.json", cwd + "/alias-trust"]
         if cwd == "/mock/home-alias":
             mounts = ["--ro-bind", self.root / "home", "/mock/home/view"]
         if cwd == "/mock/bundle-alias":
@@ -902,6 +904,8 @@ def run(t):
     del saved["approval"]  # Simulate an upgrade from a settings file without this field.
     settings.write_text(json.dumps(saved))
     retry_round(t, log)
+    (home / "trust.json").touch(mode=0o600)
+    (home / "trust.json").write_text("{}\n")
     t.start("/mock/parent/project")
     t.expect("Bash approval: YOLO")
     t.expect("gpt-5.4  ·  Thinking:")
@@ -942,7 +946,7 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[-2]["call_id"] == "skip" and "Skipped" in history[-2]["output"]
     assert history[-1]["content"][0]["text"] == "change"
-    for name in ("alias/auth.json", "alias-file"):
+    for name in ("alias/auth.json", "alias-file", "alias-trust"):
         t.respond(result(call("read", name, path=name)))
         _, data = t.request()
         assert "sk-dummy-private" not in data

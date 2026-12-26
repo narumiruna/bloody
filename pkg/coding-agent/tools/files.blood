@@ -7,7 +7,7 @@ priv const NOT_REGULAR: str = "Error: expected a regular project file without li
 // another name without adding a hard link. Compare device and inode as well.
 priv fn protected_ids(dir: str) -> Vec<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
     let ids: Vec<std.sys.FileId> = []
-    for path in [dir.clone(), "$dir/auth.json", "$dir/settings.json", "$dir/sessions", "$dir/debug.log"] {
+    for path in [dir.clone(), "$dir/auth.json", "$dir/settings.json", "$dir/trust.json", "$dir/sessions", "$dir/debug.log"] {
         if std.sys.Fs.exists(path)? {
             let id = std.sys.Fs.lstat(path)?.file_id() ?? fail std.sys.io(.Denied, path)
             ids.push(id)
