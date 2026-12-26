@@ -76,6 +76,8 @@ test "absolute paths and file versus directory targets block conflicting mutatio
 }
 
 test "missing paths with ambiguous spellings are never dispatched together" {
+    assert may_alias("abcdefghijk/one", "abcdefgh/two")
+    assert !may_alias("dir/first-file.blood", "dir/second-file.blood")
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-case") { root =>
             let project = std.sys.Fs.open(root, .Read)?
@@ -83,7 +85,9 @@ test "missing paths with ambiguous spellings are never dispatched together" {
             for (a, b) in [
                 ("Report.txt", "report.txt"), ("Dir/Note", "dir/note"), ("Straße", "STRASSE"),
                 ("report.", "report"), ("dir/note", "dir.../note"), ("report ", "report"),
-                ("Long report.txt", "LONGRE~1.TXT")
+                ("Long report.txt", "LONGRE~1.TXT"), ("abcdefghijk/note", "ABCDEFGH/note"),
+                ("abcdefghijk.txt", "ABCDEFGH.TXT"), ("main.blood", "MAIN.BLO"),
+                ("File name.txt", "FILENAME.TXT"), ("a.b.c", "AB.C")
             ] {
                 let app = sample_app()
                 submit(mut app, "tools", false)

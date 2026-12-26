@@ -30,14 +30,6 @@ priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: st
                 if e.kind != .NotFound { return .None }
                 let parent = std.sys.Fs.stat_fd(dir) ?? return .None
                 let id = parent.file_id() ?? return .None
-                // Without an inode, do not guess how a filesystem handles
-                // Unicode, trailing dots/spaces or generated DOS short names.
-                for j in i..parts.len() {
-                    let part = parts[j]
-                    if !std.text.is_ascii(part) || part.ends_with(".") || part.ends_with(" ") || part.contains("~") {
-                        return .None
-                    }
-                }
                 let suffix = std.text.join(parts.slice(i, parts.len()), "/")
                 return .Some(MutationTarget { id, suffix: std.text.ascii_lower_str(suffix) })
             }
@@ -54,11 +46,41 @@ priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: st
     .None
 }
 
+// VFAT can generate an unnumbered 8.3 alias. Only compare names whose
+// projection needs no character substitution, stripping or Unicode folding.
+priv fn short_key(name: str) -> Option<str> {
+    let parts = name.split_views(".")
+    if parts.len() > 2 { return .None }
+    let key = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return .None }
+        for j in 0..part.len() {
+            let c = part.byte(j)
+            if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return .None }
+        }
+        if i > 0 { key.push(".") }
+        key.push(part[..std.num.min(part.len(), if i == 0 { 8 } else { 3 })])
+    }
+    .Some(move key)
+}
+
+priv fn may_alias(left: str, right: str) -> bool {
+    let a = left.split_views("/")
+    let b = right.split_views("/")
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] == b[i] { continue }
+        // Ambiguous parent names can race even if the children differ.
+        let x = short_key(a[i]) ?? return true
+        let y = short_key(b[i]) ?? return true
+        return x == y
+    }
+    true // Same file or one path needs the other as a directory.
+}
+
 priv fn conflicts(paths: [MutationTarget], target: MutationTarget) -> bool {
     for path in paths {
-        if path.id != target.id { continue }
-        if path.suffix == target.suffix || std.path.is_under_in(.Posix, path.suffix, target.suffix) ||
-            std.path.is_under_in(.Posix, target.suffix, path.suffix) { return true }
+        if path.id == target.id && may_alias(path.suffix, target.suffix) { return true }
     }
     false
 }
