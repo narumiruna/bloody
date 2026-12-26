@@ -1,0 +1,157 @@
+namespace bd
+
+priv fn project_guide(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$base/.agents/skills"
+    std.sys.Fs.make_dir_all("$root/$name")?
+    std.sys.write_text("$root/$name/SKILL.md", "---\ndescription: Guide for $name\n---\nBody")?
+    move root
+}
+
+test "saved trust applies only to reviewed roots and merges new decisions in discovery order" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let path = "${app.dir}/trust.json"
+        let repo = app.cwd.clone()
+        let root = project_guide(repo, "parent")?
+        std.sys.Fs.create_dir("$repo/.git")?
+        refresh_skills(mut app, mut pins, false, true)
+        let page = frame(mut app, 120, 24)
+        let text = page.replace("\r\n", "")
+        assert text.find("Trust project skills?")? < text.find(root)?
+        assert text.find(root)? < text.find("This lets bd load skills")?
+        assert text.find("file edits and shell commands")? < text.find("→ Skip for now")?
+        assert page.contains("Trust (remember)") && page.contains("Do not trust (remember)") && !std.sys.Fs.exists(path)?
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        assert app.screen is .Chat && app.skills.items[0].name == "parent"
+        assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
+        let first = load_trust(app.dir)?
+        assert first.len() == 1 && first.get(root)?.trusted
+
+        app.cwd = "$repo/sub"
+        let other = project_guide(app.cwd, "child")?
+        refresh_skills(mut app, mut pins, false, true)
+        let next = frame(mut app, 120, 24).replace("\r\n", "")
+        assert next.contains(other) && !next.contains(root)
+        chat_key(mut app, pins, .End)
+        chat_key(mut app, pins, .Enter)
+        let both = load_trust(app.dir)?
+        assert both.len() == 2 && both.get(root)?.trusted && !both.get(other)?.trusted
+        let fresh = skill_command_app(home.path())?
+        fresh.cwd = app.cwd.clone()
+        refresh_skills(mut fresh, mut pins, false, true)
+        assert fresh.screen is .Chat && fresh.skills.items.len() == 3 && fresh.skills.items[0].name == "parent"
+        let original = std.sys.Fs.read_text(path)?
+        refresh_skills(mut fresh, mut pins, true, false)
+        assert fresh.skills.items[0].name == "child" && fresh.skills.items[1].name == "parent"
+        refresh_skills(mut fresh, mut pins, false, true)
+        assert fresh.skills.items[0].name == "child" && std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "the trust command can cancel, revoke and forget without touching personal skills" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        refresh_skills(mut app, mut pins, false, true)
+        submit(mut app, "/trust", false)
+        assert app.screen is .Chat && app.transcript.contains("No project skill sources")
+        let root = project_guide(app.cwd, "task")?
+        refresh_skills(mut app, mut pins, false, false)
+        submit(mut app, "/trust", false)
+        assert frame(mut app, 120, 24).replace("\r\n", "").contains("$root  (skipped)")
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        assert app.skills.prompt().contains("Guide for task") && load_trust(app.dir)?.get(root)?.trusted
+        submit(mut app, "/trust", false)
+        assert frame(mut app, 120, 24).replace("\r\n", "").contains("(trusted)")
+        chat_key(mut app, pins, .End)
+        chat_key(mut app, pins, .Escape)
+        assert app.skills.prompt().contains("Guide for task") && load_trust(app.dir)?.get(root)?.trusted
+        submit(mut app, "/trust", false)
+        let _ = frame(mut app, 120, 24)
+        chat_key(mut app, pins, .End)
+        chat_key(mut app, pins, .Enter)
+        assert !app.skills.prompt().contains("Guide for task") && !load_trust(app.dir)?.get(root)?.trusted
+        submit(mut app, "/trust", false)
+        assert frame(mut app, 120, 24).contains("Forget decision")
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        assert app.skills.items.len() == 2 && load_trust(app.dir)?.is_empty()
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.screen is .TrustSkills && app.session.history.len() == 1 && app.sent.is_empty()
+    }
+}
+
+test "a replacement cannot inherit or forget a saved decision or inherit a pending approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let root = project_guide(app.cwd, "first")?
+        refresh_skills(mut app, mut pins, false, true)
+        let _ = frame(mut app, 120, 24)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        let before = std.sys.Fs.read_text("${app.dir}/trust.json")?
+        std.sys.Fs.rename(root, "$root-old")?
+        let _ = project_guide(app.cwd, "second")?
+        refresh_skills(mut app, mut pins, false, false)
+        assert app.screen is .Chat && app.skills.items.len() == 2
+        submit(mut app, "/trust", false)
+        assert frame(mut app, 120, 24).contains("Forget decision")
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        assert std.sys.Fs.read_text("${app.dir}/trust.json")? == before
+        refresh_skills(mut app, mut pins, false, true)
+        assert app.screen is .TrustSkills && frame(mut app, 120, 24).replace("\r\n", "").contains(root)
+        std.sys.Fs.rename(root, "$root-other")?
+        let _ = project_guide(app.cwd, "third")?
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        assert app.screen is .Chat && app.skills.items.len() == 2 && app.transcript.contains("A project skill directory changed.")
+        assert std.sys.Fs.read_text("${app.dir}/trust.json")? == before
+    }
+}
+
+test "unsafe or corrupt trust files never grant access or get overwritten" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let root = project_guide(app.cwd, "task")?
+        let path = "${app.dir}/trust.json"
+        let entry = "\"$root\":{\"trusted\":true,\"device\":1,\"inode\":2}"
+        for bad in ["[]", "{", "{$entry,$entry}", "{$entry} extra", "{\"$root\":true}"] {
+            write_private(path, bad)?
+            assert (try load_trust(app.dir)) is .Err(.InvalidTrust)
+            refresh_skills(mut app, mut pins, false, false)
+            assert app.skills.items.len() == 2 && app.transcript.contains("Invalid ~/.bd/trust.json")
+            assert (try save_trust(app, .Always)) is .Err(.InvalidTrust)
+            assert std.sys.Fs.read_text(path)? == bad
+        }
+        std.sys.Fs.remove(path)?
+        save_trust(app, .Always)?
+        std.sys.Fs.rename(path, "$path-old")?
+        std.sys.Fs.symlink("$path-old", path)?
+        assert (try load_trust(app.dir)) is .Err(.UnsafePermissions)
+        assert (try save_trust(app, .Never)) is .Err(.UnsafePermissions)
+        refresh_skills(mut app, mut pins, false, false)
+        assert app.skills.items.len() == 2
+    }
+}

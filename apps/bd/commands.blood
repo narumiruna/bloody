@@ -17,7 +17,7 @@ priv fn complete(mut app: App) {
     // A saved skill is an exact command, even if it is no longer indexed.
     if app.history_offset > 0 && app.history_offset <= app.sent.len() && app.editor.text.starts_with(SKILL_PREFIX) &&
         app.editor.text == app.sent[app.sent.len() - app.history_offset] { return }
-    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"] {
+    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
     if !SKILL_PREFIX.starts_with(app.editor.text) && !app.editor.text.starts_with(SKILL_PREFIX) { return }
@@ -90,11 +90,12 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             }
             "/resume" => resume_menu(mut app)
             "/reload" => reload_settings(mut app)
+            "/trust" => trust_menu(mut app, true)
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new  /skill:name")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new  /trust  /skill:name")
         }
         return
     }
@@ -137,14 +138,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     app.screen = .Chat
     let index = app.menu.index
     match screen {
-        .TrustSkills => {
-            if index == 0 || app.trust_next == .Some(0) { app.trust_decision = .Some(index == 1) }
-            else {
-                app.screen = .TrustSkills
-                app.menu.index = 0
-                if app.trust_next.take() is .Some(next) { app.trust_offset = next }
-            }
-        }
+        .TrustSkills => select_trust(mut app, index)
         .Resumes => resume_chat(mut app, index)
         .Login => begin_login(mut app, index)
         .Models => {
@@ -222,9 +216,13 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         let up = key is .WheelUp || key is .PageUp
         let rows = if app.rows == 0 { 24 } else { app.rows }
         if suggesting(app) {
-            app.suggestions.scroll(up, if wheel { 1 } else { suggestion_page_size(rows) })
+            let step = if wheel { 1 } else { suggestion_page_size(rows, startup_warning(app, rows).len()) }
+            app.suggestions.scroll(up, step)
         } else if !editing(app) {
-            app.menu.scroll(up, if wheel { 1 } else { app.menu.page_size(available_rows(rows)) })
+            // The trust picker fits all choices or all but one, even with source details.
+            let step = if wheel { 1 } else if app.screen is .TrustSkills { app.menu.labels.len() }
+                else { app.menu.page_size(available_rows(rows)) }
+            app.menu.scroll(up, step)
         } else if wheel { app.transcript.scroll(up, 3) }
         else { app.transcript.page(up) }
         return

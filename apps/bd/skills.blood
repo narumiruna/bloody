@@ -1,35 +1,92 @@
 namespace bd
 
-// A reload grants no new project access. Roots that were removed or replaced
-// must not inherit trust just because they have the same path.
+priv fn skill_notice(mut app: App, message: str) {
+    if app.transcript.is_empty() { app.startup_notices = true }
+    line(mut app, "  ! ", tui.single_line(message))
+}
+
 priv fn refresh_skills(mut app: App, mut pins: coding_agent.SkillPins, trust: bool, ask: bool) needs { std.sys.Fs, std.os.Libc } {
     app.rescan_skills = false
-    app.pending_roots = pins.discover(app.cwd, app.home, app.dir)
-    if !trust && ask {
-        for root in app.pending_roots {
-            if root.personal || app.skill_roots.contains(root) { continue }
-            app.trust_offset = 0
-            app.trust_next = .None
-            choose(mut app, .TrustSkills, "Trust project skills?", ["Skip", "Allow for this process"], 0)
-            return
+    let roots = pins.discover(app.cwd, app.home, app.dir)
+    let saved: Map<str, SavedTrust> = Map.new()
+    if !trust && !roots.is_empty() && !roots[0].personal {
+        saved = load_trust(app.dir) catch {
+            e => {
+                skill_notice(mut app, "Cannot read ~/.bd/trust.json. ${storage_message(e)}")
+                Map.new()
+            }
         }
     }
-    decide_skills(mut app, pins, trust)
+    // A process-only grant survives a reload only for the same pinned root.
+    let previous = std.mem.take(mut app.skill_sources)
+    let review = false
+    for root in move roots {
+        let access = if root.personal || trust { SkillTrust.Once } else { saved_trust(saved, root) }
+        for old in previous {
+            if old.trust == .Once && old.root == root { access = .Once; break }
+        }
+        if access == .Ask { review = true }
+        app.skill_sources.push(SkillSource { root, trust: access })
+    }
+    if ask && review { trust_menu(mut app, false) }
+    else { load_skills(mut app, pins) }
+}
+
+priv fn trust_menu(mut app: App, manage: bool) {
+    for source in app.skill_sources {
+        if !review_source(source, manage) { continue }
+        app.managing_trust = manage
+        app.trust_offset = 0
+        app.trust_next = .None
+        choose(mut app, .TrustSkills, if manage { "Project skill trust" } else { "Trust project skills?" },
+               [if manage { "Cancel" } else { "Skip for now" }, "Next sources"], 0)
+        return
+    }
+    line(mut app, "  bd  ", "No project skill sources. Use /reload to rescan.")
+}
+
+priv fn select_trust(mut app: App, index: u64) {
+    if index == 0 {
+        if !app.managing_trust { app.trust_decision = .Some(.Ask) }
+    } else if app.trust_next == .Some(0) {
+        app.trust_decision = .Some(match index {
+            1 => if app.managing_trust { .Ask } else { .Once }
+            2 => .Always
+            _ => .Never
+        })
+    } else {
+        app.screen = .TrustSkills
+        app.menu.index = 0
+        if app.trust_next.take() is .Some(next) { app.trust_offset = next }
+    }
 }
 
 priv fn chat_key(mut app: App, pins: coding_agent.SkillPins, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     on_key(mut app, key)
-    if app.trust_decision.take() is .Some(allow) { decide_skills(mut app, pins, allow) }
+    let .Some(decision) = app.trust_decision.take() else { return }
+    let manage = app.managing_trust
+    if manage || decision == .Always || decision == .Never {
+        if (try save_trust(app, decision)) is .Err(e) {
+            if !(e is .TrustNotSynced) {
+                skill_notice(mut app, "Cannot update ~/.bd/trust.json. ${storage_message(e)}")
+                if !manage { load_skills(mut app, pins) }
+                return
+            }
+            skill_notice(mut app, storage_message(e))
+        }
+    }
+    for source in mut app.skill_sources {
+        if review_source(source, manage) { source.trust = decision }
+    }
+    load_skills(mut app, pins)
 }
 
-priv fn decide_skills(mut app: App, pins: coding_agent.SkillPins, allow: bool) needs { std.sys.Fs, std.os.Libc } {
+priv fn load_skills(mut app: App, pins: coding_agent.SkillPins) needs { std.sys.Fs, std.os.Libc } {
     let roots: Vec<coding_agent.SkillRoot> = []
-    for root in app.pending_roots {
-        if root.personal || allow || app.skill_roots.contains(root) { roots.push(root.clone()) }
+    for source in app.skill_sources {
+        if source.trust == .Once || source.trust == .Always { roots.push(source.root.clone()) }
     }
-    app.pending_roots.clear()
-    app.skill_roots = move roots
-    app.skills = pins.load(app.skill_roots, app.dir)
+    app.skills = pins.load(roots, app.dir)
     let prompt = app.skills.prompt()
     if !(app.session.history[0] is .Message(m) && m.content == prompt) {
         invalidate_compaction(mut app)
@@ -38,19 +95,26 @@ priv fn decide_skills(mut app: App, pins: coding_agent.SkillPins, allow: bool) n
     }
     let warnings = std.mem.take(mut app.skills.warnings)
     if app.cwd.is_empty() { warnings.push("Cannot verify the working directory. Skills disabled. Use /reload to retry.") }
-    if app.transcript.is_empty() && !warnings.is_empty() { app.startup_notices = true }
-    for warning in warnings { line(mut app, "  ! ", tui.single_line(warning)) }
+    for warning in warnings { skill_notice(mut app, warning) }
 }
 
-// Reserve four rows for the picker. Only a rendered final page can grant
-// trust. Wrapping rather than clipping keeps even long paths inspectable.
+// Leave at least four rows for the picker. Only a rendered final page can
+// grant trust. Wrap rather than clip so even long paths are inspectable.
 priv fn trust_page(mut app: App, cols: u64, rows: u64) -> str {
     app.trust_next = .None
-    if cols < 26 || rows < 5 { return "\x1b[1;1H${tui.label("Resize to review · Esc skips", cols - 1)}" }
+    if cols < 26 || rows < 5 { return "\x1b[1;1H${tui.label("Resize to review · Esc cancels", cols - 1)}" }
     let lines: Vec<str> = []
-    for root in app.pending_roots {
-        if root.personal || app.skill_roots.contains(root) { continue }
-        let path = tui.single_line(root.path)
+    for source in app.skill_sources {
+        if !review_source(source, app.managing_trust) { continue }
+        let path = tui.single_line(source.root.path)
+        if app.managing_trust {
+            path.push(match source.trust {
+                .Ask => "  (skipped)"
+                .Once => "  (trusted for this run)"
+                .Always => "  (trusted)"
+                .Never => "  (not trusted)"
+            })
+        }
         let start: u64 = 0
         let at: u64 = 0
         let cells: u64 = 0
@@ -66,16 +130,34 @@ priv fn trust_page(mut app: App, cols: u64, rows: u64) -> str {
         }
         lines.push(path[start..].clone())
     }
-    let out = "\x1b[1;1H"
     let end = std.num.min(app.trust_offset + rows - 4, lines.len())
-    for i in app.trust_offset..end { out.push("${lines[i]}\r\n") }
+    let details = lines.slice(app.trust_offset, end)
     if end == lines.len() {
-        app.menu.labels[1] = "Allow for this process"
+        app.menu.labels = if app.managing_trust { ["Cancel", "Forget decision", "Trust", "Do not trust"] }
+            else { ["Skip for now", "Trust (this run only)", "Trust (remember)", "Do not trust (remember)"] }
         app.trust_next = .Some(0)
     } else {
-        app.menu.labels[1] = "Next sources"
+        app.menu.labels = [if app.managing_trust { "Cancel" } else { "Skip for now" }, "Next sources"]
         app.trust_next = .Some(end)
     }
-    out.push(app.menu.render(cols, 4))
-    move out
+
+    // Drop decoration and explanation before hiding any source or choice.
+    let explanation = if app.managing_trust {
+        "Your choice applies to all listed folders now and updates ~/.bd/trust.json."
+    } else {
+        "This lets bd load skills from these folders. Skills can guide file edits and shell commands."
+    }
+    let info = wrap_words(explanation, cols - 1)
+    let menu_rows = app.menu.labels.len() + 3
+    if details.len() + info.len() + 1 + menu_rows <= rows {
+        details.push("")
+        for line in move info { details.push(move line) }
+    }
+    let height = details.len() + menu_rows
+    if height + 4 > rows {
+        return "\x1b[1;1H${app.menu.render_with_details(cols, rows, details)}"
+    }
+    let rule = "$DIVIDER${std.text.repeat("─", cols - 1)}$RESET"
+    let menu = app.menu.render_with_details(cols, height, details)
+    "\x1b[1;1H$rule\x1b[3;1H$menu\x1b[${height + 4};1H$rule"
 }

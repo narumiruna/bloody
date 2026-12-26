@@ -338,10 +338,11 @@ pub fn main() -> u8 {
 
 Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in or / to list commands.
+Use /trust to review project skill decisions saved in ~/.bd/trust.json.
 
 Options:
-  --trust-project-skills  Enable this project's .agents/skills for this process
-  -p, --prompt TEXT       Send an initial message (personal skills only by default)
+  --trust-project-skills  Allow all project skill sources for this process only
+  -p, --prompt TEXT       Send an initial message, skipping undecided skill sources
   -h, --help              Show this help and exit
 
 Example:
