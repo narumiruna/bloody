@@ -270,7 +270,12 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             // Esc dismisses suggestions only until the editor value changes.
             let before = app.history_offset
             recall(mut app, key is .Up)
-            if before != app.history_offset { complete(mut app) }
+            if before != app.history_offset {
+                // A saved skill is an exact command, not a prefix. It may
+                // no longer exist after a reload or a cross-project resume.
+                if app.history_offset > 0 && app.editor.text.starts_with(SKILL_PREFIX) { app.suggestions.labels.clear() }
+                else { complete(mut app) }
+            }
             return
         }
         if key is .Enter || key is .AltEnter {
