@@ -208,9 +208,9 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
     }
 }
 
-priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
+priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     let chats = std.mem.take(mut app.resumes)
-    let chat = chats[index]
+    let chat = chats[chat_index]
     let recovery = Recovery {}
     let (session, saved) = load_chat(app, chat, mut recovery) catch {
         StorageError.StorageUnavailable => return line(mut app, "  ! ", "Cannot resume this conversation. It may have changed or be incomplete.")

@@ -166,8 +166,8 @@ test "two 4.5 MiB encoded images fit locally by omitting only the older payload"
         input.push(.ImageOutput { call_id: id.clone(), output: "image $id", image })
     }
     provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
-        assert !fits(model, input, functions(), .None, true)
-        assert (try respond_with(model, key(), input, functions(), true, .None, true)) is .Err(.RequestTooLarge)
+        assert !fits(model, input, functions(), .None, .Disabled)
+        assert (try respond_with(model, key(), input, functions(), true, .None, .Disabled)) is .Err(.RequestTooLarge)
         assert (try respond_with(model, key(), input, functions())) is .Err(.RequestTooLarge)
         assert Probe.requests().is_empty()
         let reply = respond_with(model, key(), input, functions(), true)?

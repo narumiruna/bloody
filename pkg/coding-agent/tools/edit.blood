@@ -3,6 +3,7 @@ namespace coding_agent
 @derive(std.Json)
 priv struct Change { old_text: str, new_text: str }
 
+@derive(Copy)
 priv struct Span { start: u64, end: u64, index: u64 }
 
 priv const DIAGNOSTIC_LIMIT: u64 = 5

@@ -39,6 +39,7 @@ priv fn read_image(move data: Vec<u8>, format: ai.ImageFormat, path: str) -> Too
 
 // Scan the snapshot once. Remember offsets, not lines: even an arbitrarily
 // long first line only needs two bounded positioned reads for its preview.
+@derive(Copy)
 priv struct Selection {
     total: u64 = 0
     start: u64 = 0

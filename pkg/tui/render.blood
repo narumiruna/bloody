@@ -100,8 +100,12 @@ priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64) {
     (move line, width)
 }
 
+@derive(Copy)
+pub enum FieldStyle { Plain, Framed }
+
 /// Draw the active field last so the cursor stays on the input row.
-pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, framed: bool = false) -> str {
+pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, style: FieldStyle = .Plain) -> str {
+    let framed = style is .Framed
     let cells = room(cols)
     let prompt = prefix(if framed { "│ ❯ " } else { "→ " }, cells)
     let indent = std.text.str_width(prompt)
@@ -143,7 +147,7 @@ pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str, framed
     }
     if end > active + 1 { out.push("\r\x1b[${end - active - 1}A") }
     let line = Editor { text: lines[active].clone(), trailing: lines[active].len() - at }
-    out.push(line.field(false, cols, "", hint, framed))
+    out.push(line.field(false, cols, "", hint, if framed { .Framed } else { .Plain }))
     out
 }
 

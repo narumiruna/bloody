@@ -15,7 +15,7 @@ test "handoff requests preserve the foreground prefix and reject tool calls on b
         let raw = if p is .OpenAI { RESPONSE } else { terminal(RESPONSE) }
         provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
             let _ = respond_with(model, credential, history, functions())?
-            let reply = respond_with(model, credential, snapshot, functions(), false, .None, true)?
+            let reply = respond_with(model, credential, snapshot, functions(), false, .None, .Disabled)?
             assert !reply.history_trimmed && reply.calls.is_empty()
             let requests = Probe.requests()
             assert requests.len() == 2 && !requests[0].body.contains("handoff only")
@@ -35,7 +35,7 @@ test "handoff requests preserve the foreground prefix and reject tool calls on b
         let mixed = completed("$MESSAGE_ITEM,$CALL_ITEM").replace("call_1", "new_call")
         let bad = if p is .OpenAI { mixed.clone() } else { terminal(mixed) }
         provide { std.sys.Clock.Fixed, Endpoint(.Ok(move bad)) } {
-            assert (try respond_with(model, credential, snapshot, functions(), false, .None, true)) is .Err(.InvalidResponse)
+            assert (try respond_with(model, credential, snapshot, functions(), false, .None, .Disabled)) is .Err(.InvalidResponse)
             assert Probe.requests().len() == 1
         }
     }

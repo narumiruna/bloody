@@ -18,7 +18,9 @@ The integration tests launch `./cli` and `./host` and inspect `/proc`. Rebuild b
 
 For core tests only, run `blood test pkg/codemode --engine vm`. This does not require either executable.
 
-To run `blood check` and `blood lint` on the whole workspace before each commit, run `prek install` once from the repository root. Run `prek run --all-files` to check the workspace manually.
+Run `prek install` once from the repository root to run `blood check` and `blood lint` on the whole workspace before each commit. Both hooks block the commit on any `warning` or `advice`, even if Blood exits successfully. Run `prek run --all-files` to apply the same checks manually.
+
+If Blood warns that it ignores the workspace's `.blood/` directory, move that legacy directory outside the checkout and rerun the hooks. Blood 0.0.23 uses the user cache by default.
 
 ## Measure startup, restart, and reply latency
 

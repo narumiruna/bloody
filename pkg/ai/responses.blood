@@ -44,7 +44,11 @@ pub struct InputDetails {
 @std.Json(rename_all: "lowercase")
 pub enum Effort { Low, Medium, High, Xhigh }
 
-@derive(std.Json)
+/// Controls whether a request offers single, parallel or no tool calls.
+@derive(Copy, Eq)
+pub enum ToolMode { Single, Parallel, Disabled }
+
+@derive(Copy, std.Json)
 priv struct Reasoning { effort: Effort }
 
 @derive(std.Json)
@@ -168,7 +172,7 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
     trimmed
 }
 
-priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false, stream: bool = false) -> (Request, Set<str>, bool)
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, mode: ToolMode = .Single, stream: bool = false) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
@@ -194,7 +198,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
     }
     let req = Request { url, headers, body: "", timeout_s: 600 }
     // A handoff may only describe the complete snapshot, never a fitted suffix.
-    prepare(model, input, tools, fit_history && !disable_tools, effort, disable_tools, multiple_calls, move req, stream)?
+    prepare(model, input, tools, fit_history && mode != .Disabled, effort, mode, move req, stream)?
 }
 
 pub fn tool_tokens(tools: [Tool]) -> u64 {
@@ -205,13 +209,13 @@ pub fn tool_tokens(tools: [Tool]) -> u64 {
 
 // Use exactly the transport serializer, including curl escaping. Reserve header
 // room here; request() checks the actual authenticated config again before POST.
-pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, disable_tools: bool = false, multiple_calls: bool = false) -> bool {
+pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode = .Single) -> bool {
     let req = Request { url: "", headers: [], body: "" }
-    let (prepared, _, _) = prepare(model, input, tools, false, effort, disable_tools, multiple_calls, move req) ?? return false
+    let (prepared, _, _) = prepare(model, input, tools, false, effort, mode, move req) ?? return false
     curl_config(prepared).len() + 16384 <= LIMIT
 }
 
-priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, multiple_calls: bool, move req: Request, stream: bool = false)
+priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, mode: ToolMode, move req: Request, stream: bool = false)
     -> (Request, Set<str>, bool) fails { Error } {
     let body = Body { model: model.id.clone(), input: [], stream: stream || model.provider is .OpenAICodex }
     if effort is .Some(level) { body.reasoning = .Some(Reasoning { effort: level }) }
@@ -220,8 +224,8 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
         body.instructions = "Follow the instructions in the conversation."
     }
     for tool in tools { body.tools.push(function(tool)) }
-    if disable_tools { body.tool_choice = "none" }
-    if !tools.is_empty() { body.parallel_tool_calls = .Some(multiple_calls && !disable_tools) }
+    if mode == .Disabled { body.tool_choice = "none" }
+    if !tools.is_empty() { body.parallel_tool_calls = .Some(mode == .Parallel) }
     let pending: Set<str> = Set.new()
     let previous: Set<str> = Set.new()
     let latest: u64 = 0
@@ -290,9 +294,9 @@ priv fn reserve_inputs(mut body: Body, mut req: Request, input: [Item], start: u
     curl_config(req).len()
 }
 
-priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false) -> Completion
+priv fn respond_with(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, mode: ToolMode = .Single) -> Completion
     needs { Transport, std.sys.Clock } fails { Error } {
-    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort, disable_tools, multiple_calls)?
+    let (req, previous, trimmed) = request(model, credential, input, tools, fit_history, effort, mode)?
     let raw = Transport.post(req)?
     let result = try {
         match model.provider {
@@ -306,11 +310,11 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
         std.json.Bad { .. } => fail .InvalidResponse
         _ => ?
     }
-    checked_reply(move result, previous, trimmed, disable_tools)?
+    checked_reply(move result, previous, trimmed, mode)?
 }
 
-priv fn checked_reply(move result: Completion, previous: Set<str>, trimmed: bool, disable_tools: bool) -> Completion fails { Error } {
-    if disable_tools && !result.calls.is_empty() { fail .InvalidResponse }
+priv fn checked_reply(move result: Completion, previous: Set<str>, trimmed: bool, mode: ToolMode) -> Completion fails { Error } {
+    if mode == .Disabled && !result.calls.is_empty() { fail .InvalidResponse }
     for call in result.calls {
         if previous.contains(call.call_id) { fail .InvalidResponse }
     }
@@ -328,18 +332,19 @@ pub fn respond_stream(model: Model, credential: Credential, input: [Item], tools
 /// Same single request as respond_stream, with a content-free validation diagnostic.
 pub fn respond_stream_detailed(model: Model, credential: Credential, input: [Item], tools: [Tool], effort: Option<Effort>, multiple_calls: bool, preview: str -> ()) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { StreamFailure } {
-    let (req, previous, trimmed) = request(model, credential, input, tools, false, effort, false, multiple_calls, true) catch {
+    let mode: ToolMode = if multiple_calls { .Parallel } else { .Single }
+    let (req, previous, trimmed) = request(model, credential, input, tools, false, effort, mode, true) catch {
         e => fail stream_failure(e, .History)
     }
     let config = checked_config(req) catch { e => fail StreamFailure { error: e } }
     let result = stream_curl(curl_command(req.timeout_s), config, preview)?
-    checked_reply(move result, previous, trimmed, false) catch { e => fail stream_failure(e, .ReusedCall) }
+    checked_reply(move result, previous, trimmed, mode) catch { e => fail stream_failure(e, .ReusedCall) }
 }
 
 /// Set fit_history for agent sessions with an initial developer prompt.
-pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false) -> Completion
+pub fn respond(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, mode: ToolMode = .Single) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort, disable_tools, multiple_calls)? }
+    provide { Curl } { respond_with(model, credential, input, tools, fit_history, effort, mode)? }
 }
 
 priv fn complete_with(model: Model, credential: Credential, messages: [Message]) -> Completion

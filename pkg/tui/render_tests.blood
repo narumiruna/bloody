@@ -37,6 +37,16 @@ test "editor scrolls horizontally, never wraps or breaks a wide grapheme" {
     }
 }
 
+test "field style changes the frame independently of credential masking" {
+    let e = Editor { text: "secret" }
+    let plain = e.field(true, 40, "", "")
+    assert plain == e.field(true, 40, "", "", .Plain)
+    assert plain.contains("→ ") && plain.contains("••••••") && !plain.contains("secret")
+    let framed = e.field(true, 40, "", "", .Framed)
+    assert framed.contains("│ ❯ ") && framed.contains("••••••") && !framed.contains("secret")
+    assert e.field(false, 40, "", "", .Framed).contains("secret")
+}
+
 test "editor neutralizes pasted controls and masks credentials without exposing length" {
     let e = Editor { text: "secret\n\x1b[2J\r\nkey" }
     let shown = e.render("login\n\x1b[6n", false, 60)

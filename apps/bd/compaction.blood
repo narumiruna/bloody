@@ -1,6 +1,6 @@
 namespace bd
 
-@derive(Copy, Eq)
+@derive(Eq)
 priv struct Ticket {
     epoch: u64
     generation: u64
@@ -48,7 +48,7 @@ priv fn invalidate_compaction(mut app: App) {
 
 priv fn finish_compaction(mut app: App, move result: Summary) {
     let t = result.ticket
-    if app.compact.active != .Some(t) { return }
+    if !(app.compact.active is .Some(active) && active == t) { return }
     app.compact.active = .None
     let foreground = t.manual && app.foreground is .Compacting
     if foreground { app.foreground = .Idle }
@@ -90,12 +90,12 @@ priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens
     let effort = effective_thinking(app.settings)
     let frozen = input.clone()
     frozen.push(move prompt)
-    if !ai.fits(model, frozen, coding_agent.tools(app.settings.approval), effort, true) { return }
+    if !ai.fits(model, frozen, coding_agent.tools(app.settings.approval), effort, .Disabled) { return }
     app.compact.serial += 1
     let ticket = Ticket { epoch: app.compact.epoch, generation: app.session.generation(), manual,
         id: app.compact.serial, boundary: app.session.history.len(), binding: app.binding }
     if manual { app.foreground = .Compacting }
-    app.compact.active = .Some(ticket)
+    app.compact.active = .Some(ticket.clone())
     app.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, approval: app.settings.approval })
 }
 
@@ -134,7 +134,7 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     app.compact.percent = tokens * 100 / window
     // Keep more headroom for a normal turn than for a bounded handoff.
     let safe = tokens + std.num.min(model.max_tokens, 16384) <= window &&
-        ai.fits(model, input, coding_agent.tools(app.settings.approval), effort, false, true)
+        ai.fits(model, input, coding_agent.tools(app.settings.approval), effort, .Parallel)
     let enabled = threshold > 0 && app.compact.failures < 3 && app.compact.now >= app.compact.retry_at
     if enabled && !app.compact.waiting && app.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
         queue_summary(mut app, model, input, tokens, false)
@@ -167,12 +167,12 @@ priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]
     saved
 }
 
-priv fn summarize(dir: str, snapshot: Snapshot) -> Summary
+priv fn summarize(dir: str, move snapshot: Snapshot) -> Summary
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let ticket = snapshot.ticket
+    let ticket = move snapshot.ticket
     let credential = borrowed_login(dir, snapshot.model.provider, ticket.binding) ?? return Summary { ticket, response: .None, failure: .StorageError }
     let tools = coding_agent.tools(snapshot.approval)
-    let response = ai.respond(snapshot.model, credential, snapshot.input, tools, false, snapshot.effort, true) catch {
+    let response = ai.respond(snapshot.model, credential, snapshot.input, tools, false, snapshot.effort, .Disabled) catch {
         e => return Summary { ticket, response: .None, failure: .Provider(e) }
     }
     Summary { ticket, response: .Some(move response) }
@@ -181,7 +181,7 @@ priv fn summarize(dir: str, snapshot: Snapshot) -> Summary
 priv fn poll_summary(mut app: App, results: std.sync.Channel<Summary>) -> bool needs { std.sys.Clock, std.sys.Fs } {
     app.compact.now = std.sys.Clock.now()
     let .Ok(result) = results.try_recv() else { return false }
-    if app.compact.active != .Some(result.ticket) { return false }
+    if !(app.compact.active is .Some(active) && active == result.ticket) { return false }
     if (try check_config(app)).is_err() || (saved_identity(app.dir, app.settings.provider) ?? .None) != result.ticket.binding {
         result.response = .None
         result.failure = .StorageError

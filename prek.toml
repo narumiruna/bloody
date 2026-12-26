@@ -4,7 +4,7 @@ repo = "local"
 [[repos.hooks]]
 id = "blood-check"
 name = "blood check"
-entry = "blood check"
+entry = "sh scripts/strict-blood.sh check"
 language = "system"
 pass_filenames = false
 always_run = true
@@ -12,7 +12,7 @@ always_run = true
 [[repos.hooks]]
 id = "blood-lint"
 name = "blood lint"
-entry = "blood lint"
+entry = "sh scripts/strict-blood.sh lint"
 language = "system"
 pass_filenames = false
 always_run = true
