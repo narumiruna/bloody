@@ -108,6 +108,29 @@ test "working refuses /exit and /help without queuing, interrupting or leaving c
     }
 }
 
+test "leaving help and blocking exit refresh suggestions for the restored draft" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        for command in ["/help", "/exit"] {
+            let app = sample_app()
+            app.sent = ["prior"]
+            on_key(mut app, .Text("/mod"))
+            on_key(mut app, .Escape)
+            on_key(mut app, .Up)
+            on_key(mut app, .Interrupt)
+            on_key(mut app, .Text(command.clone()))
+            on_key(mut app, .Enter)
+            if command == "/help" {
+                assert app.screen is .Help && !suggesting(app)
+                on_key(mut app, .Escape)
+            }
+            assert app.screen is .Chat && app.lifecycle is .Running && app.editor.text == "/mod"
+            assert app.suggestions.labels == ["/model"]
+            on_key(mut app, .Tab)
+            assert app.editor.text == "/model"
+        }
+    }
+}
+
 test "Ctrl+D and /exit protect retrieved drafts, attached output and the parked editor" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()

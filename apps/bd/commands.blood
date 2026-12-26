@@ -84,9 +84,11 @@ priv fn exit_blocker(app: App) -> str {
 
 priv fn request_exit(mut app: App) {
     app.notice = exit_blocker(app)
-    if !app.notice.is_empty() { return }
-    if !app.editor.text.is_empty() { app.notice = "Review your draft before exit"; return }
-    app.lifecycle = .Quit
+    if !app.editor.text.is_empty() {
+        complete(mut app)
+        if app.notice.is_empty() { app.notice = "Review your draft before exit" }
+    }
+    if app.notice.is_empty() { app.lifecycle = .Quit }
 }
 
 priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {

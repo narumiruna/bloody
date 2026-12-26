@@ -46,6 +46,7 @@ priv fn help_height(rows: u64) -> u64 {
 priv fn help_key(mut app: App, key: tui.Key) {
     if key is .Escape || key is .Interrupt || key is .Enter {
         app.screen = .Chat
+        complete(mut app)
         return
     }
     let page = help_height(frame_rows(app.rows))
