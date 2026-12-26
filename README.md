@@ -40,7 +40,7 @@ blood build bd.main
 | Continue a previous conversation | Enter `/resume` while idle. |
 | Start a fresh conversation | Enter `/new` while idle. |
 
-Type `/` at an idle prompt to browse commands. See the [bd guide](docs/bd.md) for keyboard shortcuts, settings, and [debug logging](docs/bd.md#debug-logging).
+Type `/` to browse and complete commands even while `bd` works. Run them when `bd` is idle. See the [bd guide](docs/bd.md) for keyboard shortcuts, settings, and [debug logging](docs/bd.md#debug-logging).
 
 ## Development
 

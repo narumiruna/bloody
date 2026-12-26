@@ -28,7 +28,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 `bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Allow for this process**. After signing in:
 
 1. Ask “How do I run the Blood workspace tests?” The model sees the names, descriptions and absolute paths of the available skills. It can use `read` to load a matching skill and its references. The first request does not include their bodies.
-2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. Enter sends the instructions without the frontmatter, followed by your request, as one user message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
+2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. When `bd` is idle, Enter sends the instructions without the frontmatter, followed by your request, as one user message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
 
 **Sources and trust.** Inside a Git repository, bd looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks only the starting directory. It asks before indexing these project sources.
 
@@ -65,7 +65,8 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
 
-- Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
+- Type `/` to browse commands and skills, even while `bd` works. The list shows up to eight matches at a time, fewer in short windows. For longer lists, `9/34` means you selected the ninth of 34 matches. Type more to filter, use ↑/↓ to move or PgUp/PgDn to change pages, and press Tab to complete. Esc hides suggestions without clearing your input.
+- While `bd` works, Enter completes the highlighted command without running it. Slash commands stay in the editor rather than steering or queuing a task. Press Enter when `bd` is idle to run the command. For example, `/mod` followed by Enter while idle opens the model picker.
 - Use `/reload` while idle to refresh skills and apply model, auto compact, Bash approval and debug changes from `~/.bd/settings.json` without clearing the conversation or input history. If the file is invalid or the provider changed, the current settings stay in effect. Restart `bd` to switch providers.
 - Use `/resume` while idle to pick a previous conversation (most recently modified first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Outstanding calls are marked interrupted; they may have had side effects. Unsent steers and follow-ups appear in submission order for review only, never as active work. Truncated JSON records and journals over 64 MiB cannot be resumed.
 - Use `/compact` at an idle prompt to summarize the conversation in the background, even when Auto compact is off. This makes an extra model request that may incur charges. A shorter summary replaces earlier context for future requests without deleting the transcript or input history.
@@ -84,9 +85,9 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 | Key | Behavior |
 | --- | --- |
-| Enter | Send a new task. While busy, steer the current task: let the current request or tool group finish, skip undispatched calls, and send the correction before the next group. |
+| Enter | Run a slash command when idle or complete the selection when busy. For ordinary text, send a new task or steer the current task: let the current request or tool group finish, skip undispatched calls, and send the correction before the next group. |
 | Shift+Enter | Insert a line break without sending (requires a terminal that distinguishes Shift+Enter from Enter). |
-| Alt+Enter | While busy, queue a follow-up. Follow-ups start in order after the previous task finishes. |
+| Alt+Enter | While busy, queue a follow-up. Slash commands stay in the editor. Follow-ups start in order after the previous task finishes. |
 | ← / → or Ctrl+B / Ctrl+F | Move one character, keeping combined characters and emoji together. |
 | ↑ / ↓ | Move between draft lines. At the first or last line, browse sent messages or restore the draft. When suggestions are visible, change the selection instead. |
 | Home / End or Ctrl+A / Ctrl+E | Go to the start or end of the draft, or the first or last picker item. While browsing conversation history, End returns to live output first. |
@@ -110,7 +111,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 In the transcript, `…` marks the current operation. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
 
-Use slash commands while idle. They are local except for `/skill:name`, which sends a message, and `/compact`, which requests a summary. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
+Slash commands are local except for `/skill:name`, which sends a message, and `/compact`, which requests a summary. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
 
 ## Model request retries
 

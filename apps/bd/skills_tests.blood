@@ -161,9 +161,9 @@ test "command suggestions start below the two Bash disclosure rows" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        let screen = frame(mut app, 80, 14)
+        let screen = frame(mut app, 80, 7)
         assert screen.contains("No sandbox.") && screen.contains("outside the project") && screen.contains("→ /model")
-        assert screen.contains("\x1b[5;1H\x1b[48;2;56;52;72m") && screen.contains("\x1b[12;1H")
+        assert screen.contains("\x1b[4;1H\x1b[48;2;56;52;72m") && screen.contains("\x1b[5;1H")
     }
 }
 
