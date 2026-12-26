@@ -22,9 +22,9 @@ The following checks describe acceptance criteria for the first release.
 
 ### Start `bd`
 
-Running `bd` opens a full-screen terminal UI in the current working directory. The header shows the directory and activity. The prompt stays at the bottom while the conversation scrolls with Page Up and Page Down. Local commands include `/login`, `/model`, `/settings` and `/reload`.
+Running `bd` opens a full-screen terminal UI in the current working directory. The header shows the directory and activity. The prompt stays at the bottom while the conversation scrolls with Page Up and Page Down. Local commands include `/help`, `/exit`, `/login`, `/model`, `/settings` and `/reload`.
 
-**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation. Type `/mod`, check the `/model` suggestion, and press Tab to complete it. Resize the terminal without typing and verify that the prompt stays at the bottom. Clear it with Ctrl+C. Exit with Ctrl+D and verify that the original shell screen returns.
+**Acceptance check:** With `bd` on `PATH` and no `~/.bd/`, start it in a test repository. The prompt accepts input and points to `/login`. Starting the UI does not require a model request. Local commands do not enter the model conversation. Type `/mod`, check the `/model` suggestion, and press Tab to complete it. Resize the terminal without typing and verify that the prompt stays at the bottom. Clear it with Ctrl+C. At 38 columns, check that the idle footer shows `/help` and `Ctrl+D exit` both at startup and after a reply. Open `/help`, check the active shortcuts, and press Esc to return. Verify in separate runs that Ctrl+D and `/exit` restore the original shell screen.
 
 ### Follow activity during a turn
 
@@ -104,7 +104,7 @@ The default chat shortcuts distinguish a correction to the current task (**steer
 | `Enter` while busy steers the current task. | While a tool is running, send “Stop editing and explain the failure.” The UI acknowledges the correction. After the dispatched group returns, the model receives it before another group starts. Already completed work is not undone. |
 | `Alt+Enter` while busy queues a follow-up. | Queue two requests, then send a steer. The steer affects the current task. The queued requests start in submission order, one at a time, after the preceding task finishes. Neither is sent as a correction. |
 | `Alt+↑` or `Alt+Q` withdraws pending inputs. | Queue two identical prompts with different modes. Confirm the preview reflects each mode. Retrieve them without stopping the tool, edit the follow-up, and resubmit it once. The other entry stays a draft and the original editor and cursor return. |
-| `Esc` stops work. | Close suggestions first. Stop a retry or a running tool. Check that queued prompts are now drafts, completed results survive and no prompt is replayed on resume. Ctrl+C clears chat; Ctrl+D deletes forward and exits only at an empty idle prompt without pending drafts or output. |
+| `Esc` stops work. | Close suggestions first. Stop a retry or a running tool. Check that queued prompts are now drafts, completed results survive and no prompt is replayed on resume. Ctrl+C clears the current input. Ctrl+D deletes forward. Ctrl+D and `/exit` quit only at an idle prompt without pending drafts or output. Selecting `/exit` from a partial match fills it without quitting. |
 
 ### Compose and review input
 

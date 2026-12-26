@@ -1,7 +1,7 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills, Drafts, ConfirmShell }
+priv enum Screen { Chat, Help, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills, Drafts, ConfirmShell }
 
 priv enum Lifecycle { Running, Reload { settings: Settings, keys: Keybindings }, ReviewingSkills, Quit }
 

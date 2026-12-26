@@ -129,7 +129,7 @@ priv fn schedule(mut app: App) {
     }
     match move step {
         .Idle => {
-            if app.notice == BUSY_COMMAND { app.notice = "" }
+            if app.notice == BUSY_COMMAND || app.notice == BUSY_EXIT { app.notice = "" }
             app.turn_start = .None
             app.elapsed = 0
             app.foreground = .Done

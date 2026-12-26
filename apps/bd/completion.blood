@@ -1,5 +1,9 @@
 namespace bd
 
+priv fn builtin_commands() -> Vec<str> {
+    ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust", "/help", "/exit"]
+}
+
 // Use scalar values, not individual UTF-8 bytes, for ordered-letter matches.
 priv fn match_rank(name: str, query: str) -> u64 {
     if name == query { return 0 }
@@ -59,7 +63,7 @@ priv fn complete(mut app: App) {
     let end = command_end(app.editor.text)
     if pos > end { return }
     let command: view str = app.editor.text[..end]
-    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"] {
+    for name in builtin_commands() {
         if name.starts_with(command) { app.suggestions.labels.push(name.clone()) }
     }
     // Built-ins keep their original priority (in particular /re → /reload).

@@ -377,7 +377,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [-r ID] [-p TEXT]
 
 Start an interactive coding agent in the current directory.
-At the prompt, type /login to sign in or / to list commands.
+At the prompt, type /login to sign in, / for commands or /help for shortcuts.
+Use /exit or press Ctrl+D at an empty, idle prompt to quit.
 Use /trust to review project skill decisions saved in ~/.bd/trust.json.
 
 Options:

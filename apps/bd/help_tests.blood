@@ -1,0 +1,128 @@
+namespace bd
+
+test "idle hints prioritise help and exit before and after a reply, and clear while typing" {
+    let app = sample_app()
+    app.keys = parse_keys(r#"{"clear":"Ctrl+R"}"#, false)?
+    for _ in 0..2 {
+        for width in 0..120 {
+            let hint = footer(app, width)
+            assert std.text.str_width(hint) <= width
+            if width >= 11 { assert hint.contains("Ctrl+D exit") }
+            if width >= 19 { assert hint.contains("/help") }
+        }
+        app.editor.apply(.Text("draft"))
+        let typed = footer(app, 37)
+        assert typed.contains("Ctrl+R clear") && !typed.contains("exit")
+        app.editor.apply(.Clear)
+        line(mut app, "  bd  ", "done")
+    }
+    app.binding = .None
+    let signed_out = footer(app, 37)
+    assert signed_out.contains("/login to sign in") && signed_out.contains("/help") && signed_out.contains("Ctrl+D exit")
+}
+
+test "/help is local before login, shows active chat keys and scrolls independently of the chat" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.binding = .None
+        app.keys = parse_keys(r#"{"clear":"Ctrl+R","follow_up":"Ctrl+T"}"#, true)?
+        on_key(mut app, .Text("/help"))
+        on_key(mut app, .Enter)
+        assert app.screen is .Help && app.editor.text.is_empty()
+        let top = frame(mut app, 38, 10)
+        assert top.contains("bd help") && top.contains("Ctrl+D") && top.contains("Esc back")
+        assert top.contains("Ctrl+R") && top.contains("Ctrl+T") && top.contains("Alt+Q")
+        on_key(mut app, .PageDown)
+        assert app.menu.index == 8
+        on_key(mut app, .End)
+        assert frame(mut app, 38, 10).contains("Exit bd")
+        let full = frame(mut app, 80, 50)
+        for command in builtin_commands() { assert full.contains(command) }
+        on_key(mut app, .Home)
+        assert app.menu.index == 0
+        on_key(mut app, .CtrlD)
+        assert app.screen is .Help && app.lifecycle is .Running
+        on_key(mut app, .Escape)
+        assert app.screen is .Chat && app.transcript.is_empty() && app.sent.is_empty()
+        assert app.job.is_none() && app.session.history.len() == 1
+    }
+}
+
+test "a partial exit suggestion only fills, then an explicit /exit works without login" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.binding = .None
+        on_key(mut app, .Text("/ex"))
+        assert footer(app, 37).contains("Enter fills")
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Running && app.editor.text == "/exit" && !suggesting(app)
+        assert frame(mut app, 38, 10).contains("Enter run")
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Quit && app.sent.is_empty() && app.transcript.is_empty() && app.job.is_none()
+    }
+}
+
+test "Ctrl+D explains why exit is unavailable until the task finishes" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        on_key(mut app, .CtrlD)
+        let hint = footer(app, 37)
+        assert hint.contains("Wait or stop to exit") && hint.contains("Esc stop")
+        assert app.lifecycle is .Running && app.session.busy()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert app.notice.is_empty() && footer(app, 37).contains("Ctrl+D exit")
+        assert app.lifecycle is .Running
+    }
+}
+
+test "working refuses /exit and /help without queuing, interrupting or leaving chat" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        for command in ["/exit", "/help"] {
+            let app = sample_app()
+            submit(mut app, "work", false)
+            on_key(mut app, .Text(command.clone()))
+            assert footer(app, 37).contains("Enter fills")
+            on_key(mut app, .Enter)
+            on_key(mut app, .Enter)
+            let hint = footer(app, 37)
+            assert hint.contains("Run when idle") && hint.contains("Esc stop") && !hint.contains("Ctrl+D")
+            assert app.editor.text == command && app.screen is .Chat && app.lifecycle is .Running
+            assert app.session.busy() && app.session.queued() == 0 && app.sent == ["work"]
+        }
+    }
+}
+
+test "Ctrl+D and /exit protect retrieved drafts, attached output and the parked editor" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.drafts.push(agent.QueuedInput { text: "keep", follow: true })
+        assert !footer(app, 37).contains("Ctrl+D exit")
+        on_key(mut app, .CtrlD)
+        on_key(mut app, .Text("/exit"))
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Running && app.drafts[0].text == "keep" && app.notice.contains("Alt+Up")
+        app.drafts.clear()
+        app.attachment = "private output"
+        on_key(mut app, .Text("/exit"))
+        on_key(mut app, .Enter)
+        on_key(mut app, .CtrlD)
+        assert app.lifecycle is .Running && app.attachment == "private output" && app.notice.contains("Esc detach")
+        on_key(mut app, .Escape)
+        assert footer(app, 37).contains("Ctrl+D exit")
+        app.sent = ["older"]
+        on_key(mut app, .Text("draft"))
+        on_key(mut app, .Left)
+        on_key(mut app, .Up)
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .CtrlD)
+        assert app.lifecycle is .Running && app.notice.contains("return to draft")
+        on_key(mut app, .Text("/exit"))
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Running && app.editor.text == "draft" && app.editor.position() == 4
+        assert app.sent == ["older"] && app.job.is_none()
+    }
+}

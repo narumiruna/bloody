@@ -32,9 +32,9 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"]
+        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust", "/help", "/exit"]
         on_key(mut app, .Up)
-        assert frame(mut app, 50, 4).contains("→ /trust")
+        assert frame(mut app, 50, 4).contains("→ /exit")
         on_key(mut app, .Down)
         on_key(mut app, .Down)
         on_key(mut app, .Tab)
@@ -147,7 +147,7 @@ test "reload suggestions track the task and Enter fills only while busy" {
         }
         on_key(mut app, .Escape)
         let idle = frame(mut app, 42, 12)
-        assert app.editor.text == "/re" && idle.contains("Enter send") && !idle.contains("Enter runs")
+        assert app.editor.text == "/re" && idle.contains("Ctrl+C clear") && !idle.contains("Enter run") && !idle.contains("Enter send")
     }
 }
 
@@ -536,7 +536,7 @@ test "movement keeps slash selection and picker navigation stays in the picker" 
         let app = sample_app()
         on_key(mut app, .Text("/"))
         on_key(mut app, .PageDown)
-        assert app.suggestions.index == app.suggestions.labels.len() - 1
+        assert app.suggestions.index == 8 && app.suggestions.labels[8] == "/trust"
         on_key(mut app, .PageUp)
         on_key(mut app, .WheelDown)
         on_key(mut app, .Left)

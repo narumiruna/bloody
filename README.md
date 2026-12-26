@@ -38,7 +38,8 @@ blood build bd.main
 | Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
 | Edit pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |
 | Stop the current task | Press **Esc** after closing suggestions or menus. Pending messages become drafts. Completed actions are not undone. |
-| Clear the input or exit | **Ctrl+C** clears the draft. **Ctrl+D** exits at an empty idle prompt with no pending drafts. |
+| Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |
+| Clear the input or exit | **Ctrl+C** clears the input. At an empty idle prompt, type `/exit` or press **Ctrl+D**. Resolve pending drafts and shell output first. |
 | Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bd -r <session-id>` for a local build), or enter `/resume` while idle. |
 | Start a fresh conversation | Enter `/new` while idle. |
 

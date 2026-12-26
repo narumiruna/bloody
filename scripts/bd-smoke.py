@@ -134,8 +134,8 @@ class Terminal:
             self.read(0.1)
         raise AssertionError(f"missing chat frame: {expected}, reloads: {reloads}, exit: {self.proc.poll()}")
 
-    def close(self):
-        self.send(CTRL_D)
+    def close(self, key=CTRL_D):
+        self.send(key)
         self.expect("\x1b[?1000l\x1b[?1006l", raw=True)
         self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
@@ -688,13 +688,15 @@ def action_hints_round(t):
     for rows, cols in [(10, 38), (12, 42), (34, 59), (24, 110)]:
         termios.tcsetwinsize(t.slave, (rows, cols))
         t.start()
-        t.chat_frame("Ask bd to work")
+        t.chat_frame("Ask bd to work", "/help", "Ctrl+D exit")
         t.send("Review tests\r")
         t.request()
         busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Esc stop")
-        assert "Working…" not in busy and "Ready" not in busy
+        assert "Working…" not in busy and "Ready" not in busy and "Ctrl+D exit" not in busy
         if cols == 110:
             assert "gpt-5.4-mini  ·  Thinking: default" in busy and "Ctrl+O details" in busy
+        t.send(CTRL_D)
+        t.chat_frame("Wait or stop to exit", "Esc stop")
         t.send("Check docs")
         t.chat_frame("Check docs", "Enter steer", "Alt+Enter queue", "Esc stop")
         t.send(FOLLOW)
@@ -731,10 +733,22 @@ def action_hints_round(t):
             assert not any(hint in frame for hint in ("Enter steer", "Alt+Enter", "Enter select", "Run when idle", "stop"))
             assert ("gpt-5.4-mini" in frame) == (cols == 110)
         t.send(ENTER)
-        receipt = t.chat_frame(RELOADED, "Docs pass.", reloads=1)
+        receipt = t.chat_frame(RELOADED, "Docs pass.", "/help", "Ctrl+D exit", reloads=1)
         assert re.search(RELOADED + r"[│┃]?\r\n  Settings \+ skills · YOLO · Debug on", receipt)
+        t.send("draft")
+        assert "Ctrl+D exit" not in t.chat_frame("draft", "Ctrl+C clear")
+        t.send(CLEAR)
+        t.chat_frame("/help", "Ctrl+D exit")
+        t.send("/help\r")
+        t.expect("bd help")
+        t.expect("Ctrl+D")
+        t.expect("Esc back")
+        t.send(b"\x1b[F")
+        t.expect("Exit bd")
+        t.send(ESC)
+        t.chat_frame("Docs pass.", "Ctrl+D exit", reloads=1)
         assert not (t.root / "request").exists()
-        t.close()
+        t.close(b"/exit\r")
 
     config = t.root / "home/.bd"
     keys = config / "keybindings.json"
@@ -1321,13 +1335,13 @@ def skills_round(t):
     assert "queued" not in t.chat_frame("Unknown skill.", "Esc stop")
     # Page past the first eight commands and complete the skill while curl is waiting.
     t.send("/")
-    t.expect("1/10")
+    t.expect("1/12")
     t.send(b"\x1b[6~")
     t.expect("→ /trust")
-    t.expect("9/10")
-    t.send(DOWN)
+    t.expect("9/12")
+    t.send(DOWN * 3)
     t.expect("→ /skill:personal-guide")
-    t.expect("10/10")
+    t.expect("12/12")
     t.send("\t")
     t.chat_frame("❯ /skill:personal-guide ", "Enter steer", "Alt+Enter queue")
     t.send("draft-argument\r")

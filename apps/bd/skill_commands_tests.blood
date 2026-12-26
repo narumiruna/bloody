@@ -55,7 +55,8 @@ test "skill completion keeps built-ins first, clips long labels and includes man
         defer std.r#test.TempDir.close_quiet(move home)
         let app = skill_command_app(home.path())?
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels.slice(0, 9) == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"]
+        let commands = builtin_commands()
+        assert app.suggestions.labels.slice(0, commands.len()) == commands
         on_key(mut app, .Text("skill:"))
         assert app.suggestions.labels.len() == 2
         on_key(mut app, .Text("check-w"))

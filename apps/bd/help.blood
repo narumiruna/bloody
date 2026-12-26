@@ -1,0 +1,80 @@
+namespace bd
+
+// Resolve chat bindings before entering Help, where navigation uses physical keys.
+priv fn show_help(mut app: App) {
+    let lines: Vec<str> = []
+    for (key, action) in [
+        ("Ctrl+D", "Exit at empty idle prompt")
+        ("Esc", "Close menu or stop work")
+        (key_label(app, .Interrupt), "Clear input")
+        (key_label(app, .Enter), "Send or steer while busy")
+        (key_label(app, .AltEnter), "Queue follow-up when busy")
+        (key_label(app, .TakeQueue), "Retrieve pending messages")
+        (key_label(app, .ShiftEnter), "Insert newline")
+        (key_label(app, .Tab), "Complete selection")
+        (key_label(app, .ToggleTools), "Toggle tool details")
+        (key_label(app, .External), "Open editor when idle")
+        (key_label(app, .Undo), "Undo edit")
+        (key_label(app, .WordLeft), "Move one word left")
+        (key_label(app, .WordRight), "Move one word right")
+        (key_label(app, .DeleteWord), "Delete previous word")
+        (key_label(app, .KillStart), "Delete to start of line")
+        (key_label(app, .KillEnd), "Delete to end of line")
+        ("↑↓", "Move or recall messages")
+        ("PgUp/PgDn", "Scroll conversation")
+        ("@path", "Insert a project path")
+        ("! / !!", "Bash: share / local only")
+        ("/skill:name", "Run a skill")
+    ] { lines.push(help_row(key, action)) }
+    lines.push("Commands when idle")
+    for name in builtin_commands() {
+        let description = if name == "/reload" { "Reload, keep conversation" } else { command_description(app, name) }
+        lines.push(help_row(name, description))
+    }
+    choose(mut app, .Help, "bd help · /exit to quit", move lines, 0)
+}
+
+priv fn help_row(key: str, action: str) -> str {
+    let gap = 12 - std.num.min(11, std.text.str_width(key))
+    "$key${std.text.repeat(" ", gap)}$action"
+}
+
+priv fn help_height(rows: u64) -> u64 {
+    if rows > 2 { rows - 2 } else { 1 }
+}
+
+priv fn help_key(mut app: App, key: tui.Key) {
+    if key is .Escape || key is .Interrupt || key is .Enter {
+        app.screen = .Chat
+        return
+    }
+    let page = help_height(app.rows)
+    let last = app.menu.labels.len() - std.num.min(page, app.menu.labels.len())
+    app.menu.index = std.num.min(app.menu.index, last)
+    match key {
+        .Home => app.menu.index = 0
+        .End => app.menu.index = last
+        .Up | .WheelUp | .PageUp => app.menu.scroll(true, if key is .PageUp { page } else { 1 })
+        .Down | .WheelDown | .PageDown => app.menu.scroll(false, if key is .PageDown { page } else { 1 })
+        _ => {}
+    }
+    app.menu.index = std.num.min(app.menu.index, last)
+}
+
+priv fn help_page(app: App, cols: u64, rows: u64) -> str {
+    let cells = cols - 1
+    let count = std.num.min(help_height(rows), app.menu.labels.len())
+    let start = std.num.min(app.menu.index, app.menu.labels.len() - count)
+    let out = "\x1b[H"
+    if rows > 2 { out.push("$ACCENT${tui.label(app.menu.title, cells)}$RESET\r\n") }
+    for i in start..start + count {
+        if i > start { out.push("\r\n") }
+        out.push(tui.label(app.menu.labels[i], cells))
+    }
+    if rows > 1 {
+        let hints = if count == app.menu.labels.len() { "" } else { "↑↓ scroll · PgUp/PgDn" }
+        let footer = if cells < 11 { tui.label("Esc back", cells) } else { bar(hints, "Esc back", cells) }
+        out.push("\x1b[${rows};1H$DIM$footer$RESET")
+    }
+    out
+}

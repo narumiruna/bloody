@@ -3,6 +3,7 @@ namespace bd
 priv const SKILL_PREFIX: str = "/skill:"
 priv const CREDENTIAL_WARNING: str = "Not sent. Enter credentials only in /login."
 priv const BUSY_COMMAND: str = "Run when idle"
+priv const BUSY_EXIT: str = "Wait or stop to exit"
 priv const DRAFT_COMMAND: str = "Return to chat to run a command."
 
 priv fn suggesting(app: App) -> bool {
@@ -66,7 +67,26 @@ priv fn blocked_command(app: App, text: str) -> bool {
 }
 
 priv fn fills_command(app: App) -> bool {
-    !app.file_menu && !skill_input(app) && (app.session.busy() || app.editing_follow.is_some())
+    if app.file_menu || skill_input(app) { return false }
+    // Don't quit just because /exit is the first match for a partial name.
+    app.session.busy() || app.editing_follow.is_some() ||
+        (suggesting(app) && app.suggestions.labels[app.suggestions.index] == "/exit" && app.editor.text != "/exit")
+}
+
+priv fn exit_blocker(app: App) -> str {
+    if app.session.busy() || app.job.is_some() || !app.working.is_empty() { return BUSY_EXIT.clone() }
+    if app.editing_follow.is_some() { return "Esc back to drafts" }
+    if !app.drafts.is_empty() { return "${key_label(app, .TakeQueue)} review drafts before exit" }
+    if !app.attachment.is_empty() { return "Esc detach output before exit" }
+    if !app.draft.text.is_empty() { return "↓ return to draft before exit" }
+    ""
+}
+
+priv fn request_exit(mut app: App) {
+    app.notice = exit_blocker(app)
+    if !app.notice.is_empty() { return }
+    if !app.editor.text.is_empty() { app.notice = "Review your draft before exit"; return }
+    app.lifecycle = .Quit
 }
 
 priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
@@ -80,6 +100,8 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
     let manual = text.starts_with(SKILL_PREFIX)
     if text.starts_with("/") && !manual {
         match text {
+            "/exit" => request_exit(mut app)
+            "/help" => show_help(mut app)
             "/compact" => manual_compact(mut app)
             "/new" => {
                 reset_session(mut app)
@@ -94,7 +116,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new  /trust  /skill:name")
+            _ => line(mut app, "  ! ", "Commands: type / to browse or /help for shortcuts. Use /exit to quit.")
         }
         return
     }
@@ -226,7 +248,7 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock,
     dismiss_completion(mut app)
     if app.editing_follow.is_none() {
         let _ = app.editor.take()
-        if prompt == "/reload" && app.history_offset > 0 {
+        if app.history_offset > 0 && (prompt == "/reload" || prompt == "/help" || prompt == "/exit") {
             app.editor = std.mem.replace(mut app.draft, tui.Editor.new())
         }
         reset_recall(mut app)
@@ -254,6 +276,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         app.lifecycle = .Quit
         return
     }
+    if app.screen is .Help { return help_key(mut app, key) }
     if key is .ToggleTools {
         if app.screen is .Chat { app.transcript.toggle_tools() }
         return
@@ -326,9 +349,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         return
     }
     if key is .CtrlD && app.editor.text.is_empty() {
-        if !app.session.busy() && app.drafts.is_empty() && app.attachment.is_empty() && app.draft.text.is_empty() {
-            app.lifecycle = .Quit
-        } else if !app.drafts.is_empty() { app.notice = "Review retrieved drafts before exiting." }
+        if app.editing_follow.is_none() { request_exit(mut app) }
         return
     }
     if key is .TakeQueue {

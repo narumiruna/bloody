@@ -116,6 +116,7 @@ priv fn suggestion_footer(app: App, info: str, queue: str, cells: u64) -> str {
 }
 
 priv const STEER_PROMPT: str = "Steer the current task…"
+priv const EXIT_HINT: str = "Ctrl+D exit"
 
 // Keep the usual field hint for short drafts. Move it to the action bar when
 // the prompt, frame and three-cell gap would crowd it out.
@@ -140,7 +141,13 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
     let cancel = if suggesting(app) || app.file_menu { "$esc cancel" }
         else if app.editing_follow.is_some() { "$esc back" }
         else if busy { "$esc stop" } else { "" }
-    if !app.notice.is_empty() { return bar(app.notice, cancel, cells) }
+    if !app.notice.is_empty() {
+        if cancel.is_empty() && app.editor.text.is_empty() && exit_blocker(app).is_empty() &&
+            cells >= std.text.str_width(app.notice) + 2 + std.text.str_width(EXIT_HINT) {
+            return bar(app.notice, EXIT_HINT, cells)
+        }
+        return bar(app.notice, cancel, cells)
+    }
     if suggesting(app) { return suggestion_footer(app, info, queue, cells) }
     if app.file_menu { return bar("File search", cancel, cells) }
     if app.editing_follow.is_some() && local_command(app.editor.text) { return bar(DRAFT_COMMAND, cancel, cells) }
@@ -176,24 +183,40 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
     }
     if app.editing_follow.is_some() { return bar("${key_label(app, .Enter)} send", cancel, cells) }
     if shell_input(app.editor.text) { return bar("${key_label(app, .Enter)} confirm shell", cancel, cells) }
-    if app.transcript.scrolled() && cells >= 60 { return bar(latest, toggle, cells) }
-    if app.binding.is_some() && cells < std.text.str_width(info) {
-        let thinking = "Thinking: ${thinking_name(effective_thinking(app.settings))}"
-        if !app.transcript.is_empty() && cells >= std.text.str_width(toggle) + 3 {
-            return bar(thinking, toggle, cells)
+    return idle_footer(app, cells, info, toggle, latest)
+}
+
+priv fn idle_footer(app: App, cells: u64, info: str, toggle: str, latest: str) -> str {
+    let empty = app.editor.text.is_empty()
+    if empty {
+        let blocked = exit_blocker(app)
+        if !blocked.is_empty() { return tui.label(blocked, cells) }
+    }
+    let action = if empty { EXIT_HINT.clone() } else { "${key_label(app, .Interrupt)} clear" }
+    if cells < std.text.str_width(action) {
+        return if empty && cells >= 5 { "/exit" } else { tui.label(action, cells) }
+    }
+    let keys = if !empty { action.clone() }
+        else if app.binding.is_none() { "/help  $action" }
+        else { "/help · $action" }
+    if cells < std.text.str_width(keys) { keys = action.clone() }
+    let scrolled = app.transcript.scrolled()
+    if !app.transcript.is_empty() && app.binding.is_some() {
+        let extra = if scrolled { latest.clone() } else { toggle.clone() }
+        if cells >= std.text.str_width(extra) + 3 + std.text.str_width(keys) {
+            keys = "$extra · $keys"
         }
-        return bar(app.settings.model, thinking, cells)
+        let more = if scrolled { "$toggle · $keys" } else { "PgUp/PgDn scroll · $keys" }
+        if cells >= std.text.str_width(info) + std.text.str_width(more) + 2 { keys = move more }
     }
-    if app.transcript.scrolled() { return bar(info, "End ↓ latest", cells) }
-    let keys = if !app.transcript.is_empty() { "PgUp/PgDn scroll  ·  ${toggle}  ·  / commands" }
-        else if app.editor.text.is_empty() && app.drafts.is_empty() && app.attachment.is_empty() && app.draft.text.is_empty() {
-            "/ commands  ·  ${key_label(app, .CtrlD)} exit"
-        } else { "/ commands" }
-    if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 {
-        if !app.transcript.is_empty() { return bar(info, toggle, cells) }
-        return tui.label(info, cells)
-    }
-    bar(info, keys, cells)
+    let width = std.text.str_width(keys) + 2
+    if cells <= width { return move keys }
+    let compact = if app.binding.is_some() { app.settings.model.clone() } else { "/login to sign in" }
+    let left = if cells >= std.text.str_width(info) + width { info.clone() }
+        else if cells >= std.text.str_width(compact) + width { compact.clone() }
+        else if app.binding.is_none() && cells >= width + std.text.str_width("/login") { "/login" }
+        else { "" }
+    bar(left, keys, cells)
 }
 
 priv fn bash_warning(approval: coding_agent.Approval, cells: u64, max_rows: u64) -> Vec<str> {
@@ -263,6 +286,8 @@ priv fn command_description(app: App, command: str) -> str {
         }
     }
     match command {
+        "/help" => "Show commands and shortcuts"
+        "/exit" => "Exit bd"
         "/model" => "Choose model"
         "/thinking" => "Choose thinking level"
         "/settings" => "View settings"
@@ -396,6 +421,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     let rows: u64 = if height_hint == 0 { 24 } else { height_hint }
     let out = "\x1b[?25l\x1b[0m\x1b[2J"
     app.framed = false
+    if app.screen is .Help { out.push(help_page(app, cols, rows)); return out }
     if app.screen is .TrustSkills { out.push(trust_page(mut app, cols, rows)); return out }
     if app.screen is .ConfirmShell { out.push(shell_page(mut app, cols, rows)); return out }
     let cells = cols - 1
@@ -479,6 +505,9 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         else if count > 0 { suggestion_hint(app, count, cells, framed) }
         else if inline_steer(app, cells) { "${key_label(app, .Enter)} steer" }
         else if app.session.busy() || app.file_menu || app.editing_follow.is_some() || shell_input(app.editor.text) { "" }
+        else if local_command(app.editor.text) {
+            if builtin_commands().contains(app.editor.text.trim()) { "${key_label(app, .Enter)} run" } else { "" }
+        }
         else { "${key_label(app, .Enter)} send" }
     let placeholder = if hidden { "" } else if app.editing_follow == .Some(true) { "Edit Follow-up…" }
         else if app.session.busy() { STEER_PROMPT.clone() }
