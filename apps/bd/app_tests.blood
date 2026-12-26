@@ -329,13 +329,16 @@ test "/reload applies saved settings only while idle and preserves the conversat
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
         schedule(mut app)
         let count = app.session.history.len()
-        on_key(mut app, .Text("/rel"))
+        on_key(mut app, .Text("/re"))
+        assert app.suggestions.labels[app.suggestions.index] == "/reload"
         on_key(mut app, .Enter)
         assert app.lifecycle is .Reload { .. }
         rebuild(mut app, mut pins, home.path().clone(), true)
         assert app.settings == next && app.binding.is_some()
         assert app.session.history.len() == count && !app.session.busy()
-        assert app.sent == ["first"] && app.transcript.contains("Settings reloaded")
+        assert app.lifecycle is .Running && app.sent == ["first"]
+        assert app.transcript.contains("✓ Reloaded · Conversation kept\r\n  Settings + skills · Auto · Debug on")
+        assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
         write_private(path, "{}")?
         submit(mut app, "/reload", false)
         assert app.settings == next && app.transcript.contains("Invalid settings")
@@ -346,6 +349,7 @@ test "/reload applies saved settings only while idle and preserves the conversat
         save_login(app.dir, next, .ApiKey { key: "sk-other-test" })?
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Running && app.binding.is_none() && app.transcript.contains("login changed")
+        assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
         assert app.session.history.len() == count
     }
 }

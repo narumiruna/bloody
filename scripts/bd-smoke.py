@@ -38,6 +38,7 @@ UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 STATUS = re.compile(rb"\x1b\]7501;state=(idle|working|blocked:kind=auth|done|error):app=bd\x1b\\")
 AUTH = "blocked:kind=auth"
+RELOADED = "✓ Reloaded · Conversation kept"
 
 
 class Terminal:
@@ -109,6 +110,21 @@ class Terminal:
                 raise AssertionError(f"missing terminal output: {text}, exit: {self.proc.poll()}")
             self.read(0.1)
         self.pending = output().split(text.encode(), 1)[1]
+
+    def chat_frame(self, *expected, reloads=None):
+        # Each redraw clears the screen and ends by showing the editor cursor.
+        # Match a single complete frame, never text left over from earlier redraws.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            _, clear, data = self.pending.rpartition(b"\x1b[2J")
+            raw, cursor, tail = data.partition(b"\x1b[?25h")
+            if clear and cursor:
+                frame = STATUS.sub(b"", ANSI.sub(b"", raw)).decode()
+                if all(text in frame for text in expected) and (reloads is None or frame.count(RELOADED) == reloads):
+                    self.pending = tail
+                    return frame
+            self.read(0.1)
+        raise AssertionError(f"missing chat frame: {expected}, reloads: {reloads}, exit: {self.proc.poll()}")
 
     def close(self, key=b"\x04"):
         self.send(key)
@@ -610,6 +626,63 @@ def login_with_debug(t):
     return log
 
 
+def action_hints_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.close()
+    for rows, cols in [(12, 42), (24, 110)]:
+        termios.tcsetwinsize(t.slave, (rows, cols))
+        t.start()
+        t.chat_frame("Ask bd to work")
+        t.send("Review tests\r")
+        t.request()
+        busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Ctrl+C stop")
+        assert "Working…" not in busy and "Ready" not in busy
+        if cols == 110:
+            assert "gpt-5.4-mini  ·  Thinking: default" in busy and "Ctrl+O details" in busy
+        t.send("Check docs")
+        t.chat_frame("Check docs", "Enter steer", "Alt+Enter queue", "Ctrl+C stop")
+        t.send(b"\x1b\r")
+        t.chat_frame("queued  Check docs", "1 queued", "Alt+Enter queue", "Ctrl+C stop")
+        t.respond(result(message("Tests pass.")))
+        follow_up = json.loads(t.request()[1])
+        assert follow_up["input"][-1]["content"][0]["text"] == "Check docs"
+        t.send("/re")
+        menu = ("→ /reload", "Tab complete", "↑↓", "Esc cancel")
+        filling = t.chat_frame(*menu, "Enter fills", "^C stop" if cols == 42 else "Ctrl+C stop")
+        t.send(ENTER)
+        t.chat_frame("/reload", "Run when idle", reloads=0)
+        t.send(b"\x15/re")
+        t.chat_frame(*menu, "Enter fills")
+        t.respond(result(message("Docs pass.")))
+        running = t.chat_frame(*menu, "Docs pass.", "Enter runs")
+        for frame in (filling, running):
+            assert not any(hint in frame for hint in ("Enter steer", "Alt+Enter", "Enter select", "Run when idle"))
+            assert ("gpt-5.4-mini" in frame) == (cols == 110)
+        t.send(ENTER)
+        receipt = t.chat_frame(RELOADED, "Docs pass.", reloads=1)
+        assert re.search(RELOADED + r"[│┃]?\r\n  Settings \+ skills · YOLO · Debug on", receipt)
+        t.close()
+
+    # A failed reload must not add a success notice, even after a prior success.
+    config = t.root / "home/.bd"
+    settings = config / "settings.json"
+    saved = settings.read_bytes()
+    t.start()
+    t.chat_frame("Ask bd to work")
+    t.send("/reload\r")
+    t.chat_frame(RELOADED, reloads=1)
+    settings.write_text(json.dumps({"provider": "openai-codex", "model": "gpt-6.3-astra"}))
+    t.send("/reload\r")
+    t.chat_frame("Provider changed", reloads=1)
+    settings.write_bytes(saved)
+    (config / "auth.json").write_text("{}")
+    t.send("/reload\r")
+    t.chat_frame("The login changed", reloads=1)
+    t.close()
+
+
 def skill_request(t, *expected):
     request = json.loads(t.request()[1])
     history = request["input"]
@@ -701,7 +774,7 @@ def skills_round(t):
     t.start(cwd)
     t.expect("/login to sign in")
     t.send("/reload\r")
-    t.expect("Settings reloaded")
+    t.chat_frame(RELOADED, "Settings + skills · YOLO · Debug off", reloads=1)
     log = login_with_debug(t)
     t.close()
     assert b"bd -r " not in t.pending
@@ -737,14 +810,13 @@ def skills_round(t):
     saved = settings.read_bytes()
     settings.write_text("{}")
     t.send("/reload\r")
-    t.expect("Invalid settings")
+    t.chat_frame("Invalid settings", reloads=0)
     settings.write_bytes(saved)
     guide = skill(project_file, "Updated project summary", "smoke-body-updated")
     t.send("/reload\r")
-    t.expect("Settings reloaded")
+    t.chat_frame(RELOADED, reloads=1)
     t.send("/reload\r")
-    t.expect("Settings reloaded")
-    t.expect("Settings reloaded")  # Both notices in the new frame.
+    t.chat_frame(RELOADED, reloads=2)
     assert t.proc.poll() is None and b"\x1b[?1049l" not in t.transcript[t.start_offset:]
     assert list((home / ".bd/sessions").glob("*.jsonl")) == [journal]
     arguments = "smoke-args two words"
@@ -826,12 +898,12 @@ def skills_round(t):
     # Initial prompts must not wait for trust, even on the first key after /reload.
     before = len(t.transcript)
     t.start(cwd, "-p", "/reload")
-    t.expect("Settings reloaded")
+    t.chat_frame(RELOADED, reloads=1)
     t.send("After startup reload\r")
     _, user = skill_request(t, personal)["input"]
     assert user["content"][0]["text"] == "After startup reload"
     t.respond(result(message("Reload complete")))
-    t.expect("Reload complete")
+    t.chat_frame("Reload complete", reloads=1)
     t.close()
     t.start(cwd, "-p", "List the guides")
     initial = skill_request(t, personal)
@@ -937,11 +1009,14 @@ def skills_round(t):
     (moved / ".agents/skills").rename(moved / "previous")
     replacement = moved / ".agents/skills/new/SKILL.md"
     skill(replacement, "Replacement project", "smoke-body-replaced")
+    before_reload = len(t.transcript)
     t.send(b"/reload\r" + DOWN + ENTER)
     t.expect(trust)
     t.expect(location(replacement.parent.parent))
+    t.expect("→ Skip for now")
+    assert RELOADED.encode() not in t.transcript[before_reload:]
     t.send(ENTER)
-    t.expect("Settings reloaded")
+    t.chat_frame(RELOADED, reloads=1)
     t.send("Check moved project\r")
     moved_outer = (*outer[:2], location(moved / "SKILL.md"))
     skill_request(t, personal, moved_outer)
@@ -953,7 +1028,7 @@ def skills_round(t):
     (moved / "src/.agents").rmdir()
     (moved / "src").rmdir()
     t.send("/reload\r")
-    t.expect("Cannot verify the working directory. Skills disabled.")
+    t.chat_frame("Cannot verify the working directory. Skills disabled.", reloads=2)
     t.send("/skill:personal-guide\r")
     t.expect("Unknown skill.")
     t.close()
@@ -1459,6 +1534,7 @@ if __name__ == "__main__":
         assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
+    smoke(action_hints_round)
     smoke(skills_round)
     smoke(mounted_skills_round)
     print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals, skills, session resume and terminal restoration passed")

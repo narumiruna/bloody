@@ -62,7 +62,11 @@ test "skill completion keeps built-ins first, clips long labels and includes man
         assert app.suggestions.labels == ["/skill:check-workspace"]
         let wide = frame(mut app, 80, 12)
         assert wide.contains("→ /skill:check-workspace") && wide.contains("檢查工作區") && !wide.contains("Sign in")
-        assert frame(mut app, 12, 2).contains("→ /skill:c…")
+        assert wide.contains("Enter runs") && frame(mut app, 12, 2).contains("→ /skill:c…")
+        assert !frame(mut app, 11, 2).contains("Enter runs")
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/skill:check-w"
+        assert frame(mut app, 42, 12).contains("Enter runs")
         on_key(mut app, .Escape)
         assert app.editor.text == "/skill:check-w" && app.suggestions.labels.is_empty()
         on_key(mut app, .Text("o"))
@@ -122,16 +126,17 @@ test "skill completion while working keeps the draft and the live progress row s
         app.working = "Thinking"
         on_key(mut app, .Text("/ski"))
         let view = frame(mut app, 120, 24)
-        assert view.contains("→ /skill:check-workspace") && view.contains("Tab complete") && view.contains("Run when idle")
+        assert view.contains("→ /skill:check-workspace") && view.contains("Tab complete") && view.contains("Enter fills")
         assert app.progress_row > 0 && view.split("\x1b[${app.progress_row};1H").len() == 2
         on_key(mut app, .Down)
         on_key(mut app, .Tab)
         assert app.editor.text == "/skill:check"
         preview_reply(mut app, "working")
         let small = frame(mut app, 38, 10)
-        assert small.contains("→ /skill:check ") && small.contains("Run when idle")
+        assert small.contains("→ /skill:check ") && small.contains("Enter fills") && small.contains("^C stop")
         on_key(mut app, .Enter)
         assert app.suggestions.labels.is_empty() && app.editor.text == "/skill:check"
+        assert frame(mut app, 38, 10).contains("Run when idle")
         on_key(mut app, .Text(" next"))
         on_key(mut app, .AltEnter)
         assert app.editor.text == "/skill:check next" && app.sent == ["first"] && app.session.queued() == 0

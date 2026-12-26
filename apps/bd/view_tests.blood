@@ -74,26 +74,100 @@ test "short terminals show a command before allowing selection" {
     }
 }
 
-test "Working stays at the prompt across model and tool steps until idle" {
+test "busy actions fit the footer without displacing the draft or the queue count" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "task", false)
-        assert frame(mut app, 80, 24).contains("\x1b[24;1H${DIM}Working…")
+        app.working = "Thinking"
+        let narrow = frame(mut app, 42, 12)
+        assert narrow.contains("Enter steer") && narrow.contains("Alt+Enter queue") && narrow.contains("Ctrl+C stop")
+        assert !narrow.contains("Working…") && !narrow.contains("Ctrl+O")
+        let wide = frame(mut app, 110, 24)
+        assert wide.contains("gpt-5.4  ·  Thinking: default") && wide.contains("Ctrl+O details")
+        assert wide.contains("Alt+Enter queue") && wide.contains("Ctrl+C stop") && !wide.contains("Working…")
+        on_key(mut app, .Text(std.text.repeat("草稿", 30)))
+        let draft = frame(mut app, 42, 6)
+        assert draft.contains("草稿") && draft.ends_with("\x1b[41G\x1b[?25h") && draft.contains("Alt+Enter queue")
+        for _ in 0..12 { submit(mut app, "later", true) }
+        let queued = footer(app, 39)
+        assert std.text.str_width(queued) <= 39 && queued.contains("12 queued") && queued.contains("Ctrl+C stop")
+        for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+        let short = frame(mut app, 42, 2)
+        assert short.contains("Busy") && short.contains("12 queued") && short.contains("^C stop")
+        assert frame(mut app, 12, 2).contains("Busy ^C")
+        on_key(mut app, .Clear)
+        on_key(mut app, .Text("/re"))
+        let menu = frame(mut app, 42, 12)
+        assert menu.contains("12 queued") && menu.contains("Enter fills") && menu.contains("^C stop")
+        for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+    }
+}
+
+test "reload suggestions track the task and Enter fills only while busy" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Thinking"
+        on_key(mut app, .Text("/re"))
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/reload" && app.lifecycle is .Running
+        on_key(mut app, .Escape)
+        assert app.suggestions.labels.is_empty() && app.editor.text == "/reload"
+        let blocked = frame(mut app, 42, 12)
+        assert blocked.contains("Run when idle") && !blocked.contains("Alt+Enter") && !blocked.contains("Enter steer")
+        on_key(mut app, .Clear)
+        assert frame(mut app, 42, 12).contains("Alt+Enter queue")
+        on_key(mut app, .Text("/re"))
+        on_key(mut app, .Enter)
+        assert app.editor.text == "/reload" && app.suggestions.labels.is_empty() && app.lifecycle is .Running
+        assert app.session.queued() == 0 && !app.transcript.contains(BUSY_COMMAND)
+        assert frame(mut app, 42, 12).contains("Run when idle")
+        on_key(mut app, .Clear)
+        on_key(mut app, .Text("/re"))
+        for busy in [true, false] {
+            let action = if busy { "Enter fills" } else { "Enter runs" }
+            let widths: Vec<u64> = [42, 110]
+            for cols in widths {
+                let view = frame(mut app, cols, if cols == 42 { 12 } else { 24 })
+                assert view.contains("→ /reload") && view.contains("Tab complete") && view.contains(action)
+                assert view.contains("↑↓") && view.contains("Esc cancel") && view.contains("stop") == busy
+                if busy && cols == 42 { assert view.contains("Enter fills · Esc cancel · ^C stop") }
+                assert !view.contains("Enter select") && !view.contains("Alt+Enter") && !view.contains("Enter steer")
+                assert view.contains("gpt-5.4") == (cols == 110)
+            }
+            if busy {
+                receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+                schedule(mut app)
+            }
+        }
+        on_key(mut app, .Escape)
+        let idle = frame(mut app, 42, 12)
+        assert app.editor.text == "/re" && idle.contains("Enter send") && !idle.contains("Enter runs")
+    }
+}
+
+test "busy progress stays visible across model and tool steps until idle" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        assert frame(mut app, 80, 24).contains("Working… · 0s")
         schedule(mut app)
         assert app.job.take() is .Some(.Model { .. })
         app.working = "Thinking"
-        assert frame(mut app, 120, 24).contains("Working…")
+        assert frame(mut app, 120, 24).contains("Thinking · 0s")
         let call = ai.Call { name: "read", call_id: "one", arguments: "{}" }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
         let between = frame(mut app, 42, 6)
-        assert between.contains("Working…") && !between.contains("Ready")
+        assert between.contains("Busy") && !between.contains("Ready")
         schedule(mut app)
         assert app.job.take() is .Some(.Tool { .. })
         app.working = "Running read"
         on_key(mut app, .Text("correction"))
-        assert frame(mut app, 42, 6).contains("Working…")
+        assert frame(mut app, 42, 6).contains("Running read")
         receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
-        assert frame(mut app, 42, 6).contains("Working…")
+        assert frame(mut app, 42, 6).contains("Busy")
         schedule(mut app)
         assert app.job.take() is .Some(.Model { .. })
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
@@ -416,11 +490,12 @@ priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Cl
             let metadata = if light { "\x1b[38;2;75;79;99m" } else { DIM }
             assert folded.contains("8 Bash calls") && folded.contains("✓${metadata} Bash   ls && pwd")
             assert folded.contains("! Bash · Read missing") && folded.contains("… Bash · Searching for test")
-            assert folded.contains("Ctrl+O details") && folded.contains("Ctrl+C stop")
+            assert folded.contains("Alt+Enter queue") && folded.contains("Ctrl+C stop")
+            assert folded.contains("Ctrl+O details") == (widths[i] >= 60)
             on_key(mut app, .ToggleTools)
             let details = frame(mut app, widths[i], heights[i])
             assert details.contains("rg -n test pkg") && details.contains("Error: exit status: 1")
-            assert folded.contains("/src/bd") && details.contains("Ctrl+O collapse")
+            assert folded.contains("/src/bd") && details.contains("Ctrl+O collapse") == (widths[i] >= 60)
             on_key(mut app, .ToggleTools)
             assert frame(mut app, widths[i], heights[i]) == folded
         }

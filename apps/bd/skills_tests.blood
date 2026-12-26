@@ -8,6 +8,54 @@ test "startup trust is explicit and is never inferred from prompt text" {
     assert options(["--trust-project-skills", "--trust-project-skills"]).is_none()
 }
 
+test "reload shows one two-line receipt per restart with the current preferences" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        let app = skill_command_app(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        let expected = ""
+        for approval in [coding_agent.Approval.Yolo, .Auto] {
+            save_preference(app.dir, .Approval(approval))?
+            for debug in [false, true] {
+                save_preference(app.dir, .Debug(debug))?
+                submit(mut app, "/reload", false)
+                let cwd = app.cwd.clone()
+                rebuild(mut app, mut pins, move cwd, true)
+                if !expected.is_empty() { expected.push("\r\n") }
+                let mode = if approval is .Yolo { "YOLO" } else { "Auto" }
+                let state = if debug { "on" } else { "off" }
+                expected.push("✓ Reloaded · Conversation kept\r\n  Settings + skills · $mode · Debug $state")
+                assert app.transcript.render_scrollable(42, 8) == expected
+                assert app.transcript.render_scrollable(110, 18) == expected
+                assert app.lifecycle is .Running && app.session.history.len() == 1 && app.sent.is_empty()
+            }
+        }
+    }
+}
+
+test "reload waits for skill review and skipping does not grant access" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        save_login(app.dir, app.settings, fake_key())?
+        let _ = project_guide(app.cwd, "private-guide")?
+        submit(mut app, "/reload", false)
+        let cwd = app.cwd.clone()
+        rebuild(mut app, mut pins, move cwd, true)
+        assert app.lifecycle is .ReviewingSkills && app.screen is .TrustSkills
+        assert frame(mut app, 110, 24).contains("Trust project skills?") && !app.transcript.contains("✓ Reloaded")
+        chat_key(mut app, pins, .Escape)
+        assert app.lifecycle is .Running && app.transcript.contains("✓ Reloaded · Conversation kept")
+        assert !app.skills.prompt().contains("private-guide") && !std.sys.Fs.exists("${app.dir}/trust.json")?
+    }
+}
+
 test "reload rebuilds even with identical settings and no saved conversation" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
@@ -69,6 +117,7 @@ test "reload replaces the skill catalog and invalidates an outstanding handoff; 
         write_private(path, "{}")?
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Running && app.compact.active.is_some() && app.compact.measured == 100000
+        assert !app.transcript.contains("✓ Reloaded")
         assert app.skills.prompt().contains("Check a package") && !app.skills.prompt().contains("Fresh summary")
         write_private(path, std.json.encode(app.settings))?
         save_login(app.dir, app.settings, fake_key())?
