@@ -1,0 +1,72 @@
+namespace ai
+
+// Both buffered and live responses use the same SSE framing and validation.
+// Offsets refer to the growing curl buffer; never decode a split scalar or
+// rescan a long, unfinished line on each pipe read.
+priv struct Events {
+    stream: Stream = Stream {}
+    name: str = ""
+    data: str = ""
+    start: u64 = 0
+    scanned: u64 = 0
+}
+
+priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
+    while e.scanned < raw.len() {
+        let lf = std.bytes.find_byte(raw, e.scanned, raw.len(), 10)
+        if lf == raw.len() { e.scanned = lf; return }
+        let end = if lf > e.start && raw[lf - 1] == 13 { lf - 1 } else { lf }
+        let line = std.text.from_utf8_slice(raw[e.start..end]) ?? fail .InvalidResponse
+        e.start = lf + 1
+        e.scanned = e.start
+        if line.is_empty() {
+            if !e.data.is_empty() || !e.name.is_empty() {
+                try { event(mut e.stream, e.name, e.data)? } catch {
+                    std.json.Bad { .. } => fail .InvalidResponse
+                    _ => ?
+                }
+                e.name = ""
+                e.data = ""
+            }
+        } else if line.starts_with("event:") {
+            e.name = line[6..line.len()].trim()
+        } else if line.starts_with("data:") {
+            e.data.push(line[5..line.len()])
+            e.data.push("\n")
+        }
+    }
+}
+
+priv fn finish_events(mut e: Events, body: [u8]) -> Completion fails { Error } {
+    if e.start != body.len() {
+        std.bytes.validate_utf8(body[e.start..body.len()]) ?? fail .InvalidResponse
+        fail .Incomplete
+    }
+    if !e.data.is_empty() || !e.name.is_empty() { fail .Incomplete }
+    e.stream.result.take() ?? fail .Incomplete
+}
+
+priv fn parse_stream(raw: [u8]) -> Completion fails { Error } {
+    let events = Events {}
+    feed_events(mut events, raw)?
+    finish_events(mut events, raw)?
+}
+
+priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Completion
+    needs { std.sys.Process } fails { Error } {
+    let events = Events { stream: Stream { previewing: true } }
+    let failure: Option<Error> = .None
+    let body = read_curl(cmd, input, LIMIT) { raw =>
+        // Stop publishing on the first bad event. Drain curl so HTTP and
+        // transport failures take precedence over malformed error bodies.
+        if failure.is_none() {
+            failure = (try feed_events(mut events, raw)).err()
+            if !events.stream.preview.is_empty() {
+                preview(events.stream.preview)
+                events.stream.preview = ""
+            }
+        }
+    }?
+    if failure is .Some(error) { fail error }
+    finish_events(mut events, body.view_of())?
+}

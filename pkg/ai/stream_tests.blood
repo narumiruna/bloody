@@ -1,0 +1,75 @@
+namespace ai
+
+test "streaming requests opt into SSE with the same tool and reasoning settings on both endpoints" {
+    provide { std.sys.Clock.Fixed } {
+        for provider in providers() {
+            let model = provider.model("gpt-6.1-sol")?
+            let credential = if provider is .OpenAI { key() } else { oauth() }
+            let (req, _, _) = request(model, credential, [], functions(), false, .Some(.High), false, true, true)?
+            assert req.headers.contains("Accept: text/event-stream") && !req.headers.contains("Accept: application/json")
+            assert curl_command(req.timeout_s).args.contains("--no-buffer")
+            let body = std.json.Cursor.new(req.body)
+            assert body.field("stream")?.as_bool()? && body.field("parallel_tool_calls")?.as_bool()?
+            assert body.field("reasoning")?.field("effort")?.as_str()? == "high"
+        }
+    }
+}
+
+test "streaming decodes only complete events at every UTF-8, CRLF and JSON split" {
+    let first = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"**你🌏\"}\r\n\r\n"
+    let more = sse(r#"{"type":"response.output_text.delta","delta":"好**"}"#)
+    let done = sse(r#"{"type":"response.output_text.done","text":"**你🌏好**!"}"#)
+    let item = item_done(0, MESSAGE_ITEM.replace("Inspecting", "**你🌏好**!"))
+    let call = item_done(1, CALL_ITEM)
+    let raw = std.bytes.of_str("$first$more$done$item$call${terminal(completed(""))}data: [DONE]\n\n")
+    let events = Events { stream: Stream { previewing: true } }
+    for i in 1..raw.len() + 1 {
+        feed_events(mut events, raw.view_of()[0..i])?
+        if i < first.len() { assert events.stream.preview.is_empty() }
+        if i == first.len() { assert std.mem.take(mut events.stream.preview) == "**你🌏" }
+        if i == first.len() + more.len() { assert std.mem.take(mut events.stream.preview) == "好**" }
+    }
+    assert events.stream.preview == "!"
+    let reply = finish_events(mut events, raw.view_of())?
+    assert reply.text == "**你🌏好**!" && reply.calls == [read_call()]
+}
+
+test "streaming rejects malformed UTF-8 in complete lines and truncated tails" {
+    for tail in ["\\377\\n", "\\360\\237"] {
+        let raw = std.sys.argv_command(["/usr/bin/printf", ": ${tail}200"])
+        provide { std.sys.SystemProcess } {
+            assert (try stream_curl(raw, "") { _ => assert false }) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "streaming never dispatches an unfinished call or accepts a late error after completion" {
+    provide { std.sys.SystemProcess } {
+        let echo = std.sys.command("/usr/bin/cat")
+        let start = sse(r#"{"type":"response.output_text.delta","output_index":0,"delta":"Inspect"}"#)
+        let call = item_done(1, CALL_ITEM)
+        let end = terminal(completed("$MESSAGE_ITEM,$CALL_ITEM"))
+        let late = sse(r#"{"type":"response.failed"}"#)
+        let more = sse(r#"{"type":"response.output_text.delta","delta":"late"}"#)
+        let failures: Vec<(str, Error)> = [
+            ("${call}200", .Incomplete),
+            ("${call}${end}${late}${more}200", .ResponseFailed),
+            ("${call}${end}${more}200", .InvalidResponse),
+            ("${call}${end}500", .Http { status: 500 }),
+            ("${call}${end}data: {200", .Incomplete),
+            ("data: bad\n\n${more}200", .InvalidResponse)
+        ]
+        for (tail, expected) in failures {
+            let text = ""
+            let reply = try stream_curl(echo, "$start$tail") { chunk => text.push(chunk) }
+            assert reply is .Err(e) && e == expected
+            assert text == "Inspect"
+        }
+        // Even a complete SSE body cannot authorize a tool if the transfer fails.
+        let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
+        assert (try stream_curl(disconnect, "$start$call${end}200") { _ => }) is .Err(.TransportFailed)
+        let text = ""
+        let reply = stream_curl(echo, "$start$call${end}200") { chunk => text.push(chunk) }?
+        assert text == "Inspect" && reply.text == "Inspecting" && reply.calls == [read_call()]
+    }
+}

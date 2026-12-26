@@ -185,6 +185,41 @@ test "inspection ranges extend in place, never include previews, and split at ev
     assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓${MUTED} Read")
 }
 
+test "streaming follows incremental rows, preserves scroll anchors and finalizes in place" {
+    let log = Transcript.new()
+    log.push_prompt("question")
+    let size = log.text.len()
+    log.append_preview("bd", "first\nsecond\nthird\nfourth\nfi")
+    assert log.render(20, 2).contains("fourth")
+    log.page(true)
+    let anchor = log.anchor
+    assert log.render(20, 2).contains("third")
+    log.append_preview("bd", "fth\nsixth")
+    assert log.text.len() == size && log.anchor == anchor && log.pending() == 0
+    log.toggle_tools()
+    let page = log.render_scrollable(14, 2)
+    assert page.contains("third") && !page.contains("sixth") && log.scrolled()
+    log.push_markdown("bd", "first\nsecond\nthird\nfourth\nfifth\nsixth!")
+    assert log.anchor == anchor && log.scrolled() && log.pending() == 1
+    assert log.render_scrollable(14, 2).contains("third") && log.live.is_empty()
+    log.follow()
+    assert log.render(20, 2) == "fifth\r\nsixth!"
+}
+
+test "streaming rewraps the last row across grapheme boundaries and sanitizes controls" {
+    let log = Transcript.new()
+    log.append_preview("bd", "x👩")
+    let _ = log.render(3, 2)
+    log.append_preview("bd", "‍💻e")
+    log.append_preview("bd", "\u{301}\n")
+    log.append_preview("bd", "\x1b[2J")
+    let text = log.render(3, 5)
+    assert text.contains("x👩‍💻") && text.contains("e\u{301}") && !text.contains("\x1b[2J")
+    assert log.render(10, 1).contains("␛[2J")
+    log.dismiss_preview()
+    assert log.is_empty() && log.starts.is_empty()
+}
+
 test "live tails reuse the index and expanded results do not add blank rows" {
     let log = Transcript.new()
     log.push("", std.text.repeat("history\n", 30))

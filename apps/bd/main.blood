@@ -74,16 +74,27 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     let job_start = std.sys.Clock.now()
     let replies = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move replies)
+    // Coalesce text between terminal polls without blocking the worker on
+    // rendering. Both mailboxes belong only to this job, even on cancellation.
+    let pending = std.sync.Mutex.new<str>("")
+    defer { let _ = std.sync.Mutex.into_inner(move pending) }
     let dir = app.dir.clone()
     scope {
-        let worker = fork { let _ = replies.try_send(work(job, project, dir)) }
+        let worker = fork { let _ = replies.try_send(work(job, project, dir, pending)) }
         defer worker.cancel()
         while !app.quit && !app.working.is_empty() {
             if poll_summary(mut app, results) {
                 save_session(mut app)
                 render(mut app, terminal)?
             }
-            if replies.try_recv() is .Ok(reply) {
+            let result = replies.try_recv()
+            let delta = pending.with { mut text => std.mem.take(mut text) }
+            if !delta.is_empty() && !(result is .Ok(.Model(_))) {
+                check_config(app)?
+                preview_reply(mut app, delta)
+                if result.is_err() { render(mut app, terminal)? }
+            }
+            if move result is .Ok(reply) {
                 check_config(app)?
                 if reply is .Model(response) { trace.usage = response.usage }
                 let _ = tick(mut app)
