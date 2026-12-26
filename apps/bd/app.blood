@@ -1,7 +1,9 @@
 namespace bd
 
 @derive(Copy, Eq)
-priv enum Screen { Chat, Help, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills, Drafts, ConfirmShell }
+priv enum Screen { Chat, Help, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills, Drafts, ConfirmShell, ConfirmRecovery }
+
+priv fn confirming(screen: Screen) -> bool { screen is .ConfirmShell || screen is .ConfirmRecovery }
 
 priv enum Lifecycle { Running, Reload { settings: Settings, keys: Keybindings }, ReviewingSkills, Quit }
 

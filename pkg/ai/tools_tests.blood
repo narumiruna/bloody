@@ -167,6 +167,7 @@ test "two 4.5 MiB encoded images fit locally by omitting only the older payload"
     }
     provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
         assert !fits(model, input, functions(), .None, .Disabled)
+        assert (try check_fit(model, input, functions(), .None, .Parallel)) is .Err(.RequestTooLarge)
         assert (try respond_with(model, key(), input, functions(), true, .None, .Disabled)) is .Err(.RequestTooLarge)
         assert (try respond_with(model, key(), input, functions())) is .Err(.RequestTooLarge)
         assert Probe.requests().is_empty()
@@ -199,6 +200,7 @@ test "repeated text results budget curl escaping beyond the JSON body before pos
         input.push(.Output { call_id: "id$i", output: "result$i${std.text.repeat("\"", LIMIT / 16)}" })
     }
     provide { std.sys.Clock.Fixed, Endpoint(.Ok(terminal(RESPONSE))) } {
+        assert (try check_fit(model, input, functions(), .None, .Parallel)) is .Err(.RequestTooLarge)
         assert (try respond_with(model, oauth(), input, functions())) is .Err(.RequestTooLarge)
         assert Probe.requests().is_empty()
         assert respond_with(model, oauth(), input, functions(), true)?.history_trimmed
@@ -222,6 +224,34 @@ test "an unsendable user turn does not block a later short request" {
         assert respond_with(model, key(), input, [], true)?.history_trimmed
         let log = Probe.requests()
         assert log.len() == 1 && log[0].body.contains("keep instructions") && log[0].body.contains("short")
+    }
+}
+
+test "strict preflight reserves header space and distinguishes invalid history from overflow" {
+    for p in providers() {
+        let model = p.model("gpt-6.1-sol")?
+        let input: Vec<Item> = [.Message(Message { role: .User, content: "" })]
+        let req = Request { url: "", headers: [], body: "" }
+        let (empty, _, _) = prepare(model, input, functions(), false, .Some(.High), .Parallel, move req)?
+        let space = LIMIT - 16384 - curl_config(empty).len()
+        input[0] = .Message(Message { role: .User, content: std.text.repeat("x", space) })
+        check_fit(model, input, functions(), .Some(.High), .Parallel)?
+        assert (try check_fit(model, input, functions(), .Some(.High), .Disabled)) is .Err(.RequestTooLarge)
+        if p is .OpenAI {
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(RESPONSE)) } {
+                let large = Credential.ApiKey { key: std.text.repeat("x", 20000) }
+                assert (try check_fit(model, input, functions(), .Some(.High), .Parallel, .Some(large.clone()))) is .Err(.RequestTooLarge)
+                assert (try respond_with(model, large, input, functions(), false, .Some(.High), .Parallel)) is .Err(.RequestTooLarge)
+                assert Probe.requests().is_empty()
+            }
+        }
+        input[0] = .Message(Message { role: .User, content: std.text.repeat("x", space + 1) })
+        assert (try check_fit(model, input, functions(), .Some(.High), .Parallel)) is .Err(.RequestTooLarge)
+        assert fits(model, input, [], .None, .Parallel)
+        input.push(.Call(read_call()))
+        assert (try check_fit(model, input, functions(), .None)) is .Err(.InvalidResponse)
+        input.push(.ImageOutput { call_id: "call_1", output: "", image: Image { format: .Png, data: [] } })
+        assert (try check_fit(model, input, functions(), .None)) is .Err(.InvalidImage)
     }
 }
 

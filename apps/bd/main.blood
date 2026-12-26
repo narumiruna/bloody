@@ -49,7 +49,7 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
             // Input collected before a resize referred to the previous page.
-            if (app.screen is .TrustSkills || app.screen is .ConfirmShell) && events.contains(.Enter) { return .None }
+            if (app.screen is .TrustSkills || confirming(app.screen)) && events.contains(.Enter) { return .None }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.turn_start.is_some() {
@@ -79,14 +79,14 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
             render(mut app, terminal)?
             return .None
         }
-        let confirming = app.screen is .ConfirmShell
+        let was_confirming = confirming(app.screen)
         let hidden = app.screen is .ApiKey || app.screen is .Callback
         chat_key(mut app, pins, key)
         // Render any new trust choices before accepting another key.
         if app.lifecycle is .Reload { .. } { return .None }
         save_session(mut app)
         // Consent must come in a separate read after the command was displayed.
-        if confirming != (app.screen is .ConfirmShell) {
+        if was_confirming != confirming(app.screen) {
             render(mut app, terminal)?
             return .None
         }

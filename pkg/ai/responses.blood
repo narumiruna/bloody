@@ -116,7 +116,6 @@ priv fn image_part(image: Image, mut image_budget: u64) -> ContentPart fails { E
 }
 
 priv fn input_message(msg: Message, index: u64, mut image_budget: u64) -> Input fails { Error } {
-    if !msg.images.is_empty() && msg.role != .User { fail .InvalidImage }
     if msg.role is .Assistant {
         return .Message {
             role: msg.role
@@ -175,8 +174,15 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
 priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, mode: ToolMode = .Single, stream: bool = false) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
+    let req = request_headers(model.provider, credential, stream)?
+    if credential.expired() { fail .Expired }
+    // A handoff may only describe the complete snapshot, never a fitted suffix.
+    prepare(model, input, tools, fit_history && mode != .Disabled, effort, mode, move req, stream)?
+}
+
+priv fn request_headers(provider: Provider, credential: Credential, stream: bool) -> Request fails { Error } {
     let headers: Vec<str> = ["Content-Type: application/json"]
-    let url = match model.provider {
+    let url = match provider {
         .OpenAI => {
             let .ApiKey { key } = credential else { fail .WrongCredential }
             validate(credential)?
@@ -187,7 +193,6 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
         .OpenAICodex => {
             let .OAuth { access, account_id, .. } = credential else { fail .WrongCredential }
             validate(credential)?
-            if credential.expired() { fail .Expired }
             headers.push("Authorization: Bearer $access")
             headers.push("ChatGPT-Account-Id: $account_id")
             headers.push("OpenAI-Beta: responses=experimental")
@@ -196,9 +201,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
             "https://chatgpt.com/backend-api/codex/responses"
         }
     }
-    let req = Request { url, headers, body: "", timeout_s: 600 }
-    // A handoff may only describe the complete snapshot, never a fitted suffix.
-    prepare(model, input, tools, fit_history && mode != .Disabled, effort, mode, move req, stream)?
+    Request { url, headers, body: "", timeout_s: 600 }
 }
 
 pub fn tool_tokens(tools: [Tool]) -> u64 {
@@ -207,12 +210,21 @@ pub fn tool_tokens(tools: [Tool]) -> u64 {
     tokens
 }
 
-// Use exactly the transport serializer, including curl escaping. Reserve header
-// room here; request() checks the actual authenticated config again before POST.
-pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode = .Single) -> bool {
+/// Strict, local preflight. Reserve at least 16 KiB for the URL and headers.
+/// With a credential, account for larger headers without making a request.
+pub fn check_fit(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode = .Single,
+    credential: Option<Credential> = .None) fails { Error } {
     let req = Request { url: "", headers: [], body: "" }
-    let (prepared, _, _) = prepare(model, input, tools, false, effort, mode, move req) ?? return false
-    curl_config(prepared).len() + 16384 <= LIMIT
+    let reserve = if credential is .Some(auth) {
+        let headers = request_headers(model.provider, auth, mode != .Disabled)?
+        std.num.max(16384, curl_config(headers).len() - curl_config(req).len())
+    } else { 16384 }
+    let (prepared, _, _) = prepare(model, input, tools, false, effort, mode, move req)?
+    if curl_config(prepared).len() + reserve > LIMIT { fail .RequestTooLarge }
+}
+
+pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode = .Single) -> bool {
+    (try check_fit(model, input, tools, effort, mode)).is_ok()
 }
 
 priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, mode: ToolMode, move req: Request, stream: bool = false)
@@ -232,6 +244,9 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
     for i in 0..input.len() {
         match input[i] {
             .Message(msg) => {
+                // Classify malformed input before any earlier payload can exhaust the budget.
+                if !msg.images.is_empty() && msg.role != .User { fail .InvalidImage }
+                for image in msg.images { if image.data.is_empty() { fail .InvalidImage } }
                 if msg.role == .User && pending.is_empty() { latest = i }
             }
             .Call(call) => {
@@ -240,6 +255,7 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
             }
             .Output { call_id, .. } | .ImageOutput { call_id, .. } => {
                 if !pending.remove(call_id) { fail .InvalidResponse }
+                if input[i] is .ImageOutput { image, .. } && image.data.is_empty() { fail .InvalidImage }
             }
         }
     }

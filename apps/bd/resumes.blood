@@ -289,8 +289,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
         match session.history[index] {
             .Message(msg) => {
                 if msg.role == .User {
-                    let display = if recovery.attachments.lookup(index) is .Some(at) { msg.content[..at].clone() }
-                        else { recovery.skill_commands.lookup(index) ?? msg.content.clone() }
+                    let display = display_prompt(msg.content, recovery.skill_commands.lookup(index), recovery.attachments.lookup(index))
                     transcript.push_prompt(display)
                     sent.push(move display)
                 } else if msg.role == .Assistant { transcript.push_markdown(ASSISTANT, msg.content) }
@@ -330,7 +329,8 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
     if app.detailed_ui { transcript.toggle_tools() }
     app.transcript = move transcript
     invalidate_compaction(mut app)
-    app.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved, bytes: chat.stat.len }
+    app.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved,
+        bytes: chat.stat.len, attachments: move recovery.attachments }
     app.session = move session
     update_percent(mut app)
 }

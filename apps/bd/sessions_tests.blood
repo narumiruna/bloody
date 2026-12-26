@@ -279,39 +279,183 @@ test "/resume keeps the current conversation if a journal changed or is incomple
     }
 }
 
-test "resumed oversized image history stops before transport without replaying tools or rewriting the journal" {
+@derive(Copy)
+priv enum OversizedResults { Images, ImageBatch, EscapedText }
+
+priv fn open_recovery_app(home: str) -> App needs { std.sys.Fs, std.sys.Env } fails { StorageError } {
+    let dir = open_dir(home)?
+    let settings = load_settings(dir)?
+    let binding = saved_identity(dir, settings.provider)?
+    bootstrap(dir, home, move settings, binding)
+}
+
+priv fn recovery_read(i: u64) -> ai.Call {
+    ai.Call { name: "read", call_id: "read-$i", arguments: r#"{"path":"private-file"}"# }
+}
+
+priv fn oversized_session(home: str, kind: OversizedResults) -> App
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { StorageError } {
+    save_login(open_dir(home)?, sample_app().settings, fake_key())?
+    let app = open_recovery_app(home)?
+    submit(mut app, "inspect", false)
+    if kind is .ImageBatch {
+        app.session.reply(ai.Completion { text: "", calls: [recovery_read(0), recovery_read(1)], usage: .None })
+    }
+    // Eight 256 KiB results reach 8 MiB after JSON and curl escaping, before framing.
+    let count: u64 = if kind is .EscapedText { 8 } else { 2 }
+    for i in 0..count {
+        if !(kind is .ImageBatch) {
+            app.session.reply(ai.Completion { text: "", calls: [recovery_read(i)], usage: .None })
+        }
+        if kind is .EscapedText {
+            app.session.result("payload-$i:${std.text.repeat("\"\\", 128 * 1024)}")
+        } else {
+            app.session.image_result("payload-$i", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, (i + 1).to_u8()) })
+        }
+    }
+    move app
+}
+
+priv fn original_result(item: ai.Item, kind: OversizedResults, i: u64) -> bool {
+    if kind is .EscapedText {
+        return item is .Output { call_id, output } && call_id == "read-$i" && output == "payload-$i:${std.text.repeat("\"\\", 128 * 1024)}"
+    }
+    item is .ImageOutput { call_id, output, image } && call_id == "read-$i" && output == "payload-$i" &&
+        image.data.len() == 3456 * 1024 && image.data[0] == (i + 1).to_u8()
+}
+
+priv fn recovery_idle(app: App) -> bool {
+    !app.session.busy() && app.session.queued() == 0 && app.job.is_none() &&
+        app.compact.active.is_none() && app.compact.queued.is_none() && !app.compact.waiting
+}
+
+test "resumed oversized image history and escaped text recover before or after restart without replaying tools or rewriting the journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        let cases: Vec<(OversizedResults, bool)> = [
+            (.Images, true), (.ImageBatch, false), (.EscapedText, true), (.EscapedText, false)
+        ]
+        for (kind, resume_first) in cases {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = oversized_session(home.path(), kind)?
+            let model = active_provider(app)?.model(app.settings.model)?
+            let tools = coding_agent.tools(app.settings.approval)
+            assert (try ai.check_fit(model, app.session.history, tools, effective_thinking(app.settings), .Parallel)) is .Err(.RequestTooLarge)
+            if kind is .EscapedText { assert input_tokens(app) > model.context_window }
+            schedule(mut app)
+            assert recovery_idle(app) && app.session.generation() == 0
+            assert app.transcript.contains("8 MiB") && app.transcript.contains("/compact") && !app.transcript.contains("omitted")
+            save_session(mut app)
+            let id = app.journal.name.strip_suffix(".jsonl")?
+            let file = app.journal.file
+            let path = "${app.dir}/sessions/${app.journal.name}"
+            let prefix = std.sys.Fs.read_text(path)?
+            let count: u64 = if kind is .EscapedText { 8 } else { 2 }
+            assert app.journal.saved == 3 + 2 * count && app.journal.bytes == prefix.len() && prefix.len() < SESSION_LIMIT
+            if resume_first {
+                app = open_recovery_app(home.path())?
+                submit(mut app, "/resume", false)
+                assert app.screen is .Resumes
+                on_key(mut app, .Enter)
+                assert app.journal.name == "$id.jsonl" && app.journal.file == file && app.session.next() is .Idle
+            }
+            // Reproduce the original blocked retry for images. Text can go straight to /compact after /resume.
+            if kind is .Images {
+                submit(mut app, "continue", false)
+                schedule(mut app)
+                assert recovery_idle(app) && app.session.generation() == 0
+                assert app.transcript.contains("8 MiB") && app.transcript.contains("/compact") && !app.transcript.contains("omitted")
+                save_session(mut app)
+                assert app.journal.saved == 5 + 2 * count && app.journal.bytes > prefix.len() && app.journal.bytes < prefix.len() + 1024
+                let stopped = std.sys.Fs.read_text(path)?
+                assert stopped.starts_with(prefix)
+                prefix = move stopped
+            }
+
+            let saved = app.journal.saved
+            submit(mut app, "/compact", false)
+            assert app.screen is .ConfirmRecovery && app.menu.index == 0 && recovery_idle(app)
+            assert frame(mut app, 100, 26).contains("Recover locally?")
+            on_key(mut app, .Down)
+            on_key(mut app, .Enter)
+            schedule(mut app)
+            assert app.screen is .Chat && recovery_idle(app) && app.transcript.contains("Context reduced locally")
+            let .Some(cp) = app.session.checkpoint.clone() else { assert false; return }
+            // The newest separate exchange fits. A parallel pair must be covered together.
+            assert cp.generation == 1 && cp.usage.is_none() && cp.boundary == (if kind is .ImageBatch { 6 } else { 2 * count })
+            assert cp.summary.contains("inspect") && !cp.summary.contains("payload-") && !cp.summary.contains("private-file")
+            save_session(mut app)
+            save_session(mut app)
+            assert app.journal.saved == saved && app.journal.generation == 1 && resume_command(app) == .Some("bd -r $id")
+            if !resume_first {
+                app = open_recovery_app(home.path())?
+                resume_by_id(mut app, id)?
+                assert app.session.next() is .Idle && !app.transcript.contains("Historical handoff")
+            }
+            assert app.journal.file == file && app.journal.generation == 1 && app.session.history.len() == saved
+            for i in 0..count {
+                let at = if kind is .ImageBatch { 2 + i } else { 2 + 2 * i }
+                assert app.session.history[at] is .Call(c) && c.call_id == "read-$i"
+                assert original_result(app.session.history[at + (if kind is .ImageBatch { 2 } else { 1 })], kind, i)
+            }
+
+            submit(mut app, "next question", false)
+            schedule(mut app)
+            let .Some(.Model { input, model, effort, approval, .. }) = app.job.take() else { assert false; return }
+            assert ai.fits(model, input, coding_agent.tools(approval), effort, .Parallel)
+            assert input_tokens(app) + std.num.min(model.max_tokens, 16384) <= model.context_window
+            assert input.len() == 2 + saved - cp.boundary + 1
+            assert input[0] is .Message(m) && m.role == .Developer && m.content == app.skills.prompt()
+            assert input[1] is .Message(m) && m.role == .Assistant && m.content.starts_with("Historical handoff") && m.content.ends_with(cp.summary)
+            if !(kind is .ImageBatch) {
+                assert input[2] is .Call(c) && c.call_id == "read-${count - 1}"
+                assert original_result(input[3], kind, count - 1)
+            }
+            if kind is .Images {
+                assert input[4] is .Message(m) && m.role == .Developer && m.content == agent.STOP_NOTICE
+                assert input[5] is .Message(m) && m.role == .User && m.content == "continue"
+            }
+            assert input[input.len() - 2] is .Message(m) && m.role == .Developer && m.content == agent.STOP_NOTICE
+            assert input[input.len() - 1] is .Message(m) && m.role == .User && m.content == "next question"
+            assert receive(mut app, .Model(ai.Completion { text: "recovered reply", usage: .None })) is .Ok
+            schedule(mut app)
+            assert recovery_idle(app) && app.transcript.contains("recovered reply")
+            save_session(mut app)
+            assert app.journal.saved == saved + 2 && app.journal.file == file && resume_command(app) == .Some("bd -r $id")
+            let updated = std.sys.Fs.read_text(path)?
+            assert updated.starts_with(prefix) && updated.ends_with("\n") && updated.len() < SESSION_LIMIT
+            let added = updated[prefix.len()..].lines()
+            assert added.len() == 3
+            assert std.json.decode<SessionEntry>(added[0])? is .Checkpoint { version: 1, generation: 1, boundary, summary, usage: .None } &&
+                boundary == cp.boundary && summary == cp.summary
+            assert std.json.decode<SessionEntry>(added[1])? is .Message { role: .User, content: "next question", .. }
+            assert std.json.decode<SessionEntry>(added[2])? is .Message { role: .Assistant, content: "recovered reply", .. }
+        }
+    }
+}
+
+test "a failed local recovery append warns that the checkpoint is not saved and never retries the write" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
-        let app = sample_app()
-        app.dir = open_dir(home.path())?
-        app.config_path = app.dir.clone()
-        save_login(app.dir, app.settings, fake_key())?
-        submit(mut app, "inspect", false)
-        for id in ["a", "b"] {
-            let call = ai.Call { name: "read", call_id: id.clone(), arguments: "{}" }
-            app.session.reply(ai.Completion { text: "", calls: [call], usage: .None })
-            app.session.image_result("ok", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, 1) })
-        }
-        stop(mut app, "RequestTooLarge")
+        let app = oversized_session(home.path(), .ImageBatch)?
+        schedule(mut app)
         save_session(mut app)
-        let name = app.journal.name.clone()
+        let path = "${app.dir}/sessions/${app.journal.name}"
         let bytes = app.journal.bytes
-        let resumed = sample_app()
-        resumed.dir = app.dir.clone()
-        resumed.config_path = app.dir.clone()
-        submit(mut resumed, "/resume", false)
-        on_key(mut resumed, .Enter)
-        assert resumed.journal.name == name && resumed.session.next() is .Idle
-        submit(mut resumed, "continue", false)
-        schedule(mut resumed)
-        assert resumed.job.is_none() && resumed.compact.active.is_none() && !resumed.session.busy()
-        assert resumed.transcript.contains("8 MiB") && !resumed.transcript.contains("omitted")
-        save_session(mut resumed)
-        assert resumed.journal.saved == 9 && resumed.journal.bytes > bytes && resumed.journal.bytes < bytes + 1024
-        for i in [3u64, 5] {
-            assert resumed.session.history[i] is .ImageOutput { image, .. } && image.data.len() == 3456 * 1024
-        }
+        submit(mut app, "/compact", false)
+        assert frame(mut app, 100, 26).contains("Recover locally?")
+        on_key(mut app, .Down)
+        let lock = std.sys.Fs.open(path, .Read)?
+        let locked = try std.sys.Fs.lock(lock, .SharedNonBlocking)
+        on_key(mut app, .Enter)
+        save_session(mut app)
+        std.sys.Fs.close_quiet(move lock)
+        assert locked.is_ok()
+        assert app.session.generation() == 1 && app.journal.generation == 0 && app.journal.failed
+        assert app.transcript.contains("Continuing without saving") && resume_command(app).is_none()
+        save_session(mut app)
+        assert std.sys.Fs.lstat(path)?.len == bytes && recovery_idle(app)
     }
 }
 

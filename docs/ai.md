@@ -69,6 +69,8 @@ Use the same `ai.ToolMode` in `ai.fits(model, input, tools, effort, mode)` and `
 | `false, true` | `.Parallel` | Allow multiple tool calls. |
 | `true` with either value of the second flag | `.Disabled` | Keep tool definitions, prohibit calls and require the full history. |
 
+For a local size check, use `ai.check_fit(model, input, tools, effort, mode)?`. It checks the full input without trimming or sending a request. Unlike the boolean `ai.fits`, it distinguishes `.RequestTooLarge` from errors such as `.InvalidImage` and `.InvalidResponse`. It uses the transport serializer and reserves 16 KiB for the URL and headers. Pass `.Some(credential)` as the last argument to account for larger headers. This check does not verify access, refresh credentials, or check the model's token window. The transport still checks the actual authenticated curl configuration before dispatch.
+
 For incremental text on either provider, use `ai.respond_stream(model, credential, input, tools, effort, multiple_calls) { delta => … }`. The callback receives provisional text fragments, not tool arguments. Replace the preview with the returned `Completion.text` rather than appending it. Only the successful return value contains verified calls and usage.
 
 For more detail on a failed stream, use `ai.respond_stream_detailed` with the same arguments. It fails with `ai.StreamFailure` instead of `ai.Error`. The `error` field holds the original error. The optional `issue` field identifies a validation step, such as `.ToolCall`, `.Usage` or `.UnexpectedEnd`, without exposing the response body. If the transfer fails after a refusal or an explicit incomplete response, `error` keeps the transfer failure and `issue` records `.Refusal` or `.ProviderIncomplete`.

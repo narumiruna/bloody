@@ -218,6 +218,158 @@ test "an oversized tool delta cannot be dropped or compacted again after waiting
     }
 }
 
+test "a bounded local handoff uses recall text and preserves UTF-8, not skill bodies or attached output" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, std.text.repeat("界🌍", 6000), false)
+        stop(mut app, "Stopped")
+        app.attachment = "$SHELL_DATA\nprivate shell output"
+        submit(mut app, "keep this prompt", false)
+        stop(mut app, "Stopped")
+        app.skill_commands.insert(app.session.history.len(), "/skill:check test")
+        let _ = app.session.submit("private skill body", false)
+        stop(mut app, "Stopped")
+        save_session(mut app)
+        for resumed in [false, true] {
+            if resumed { app = reopen(app.dir) }
+            let cp = local_checkpoint(app, 1, app.session.history.len()).checkpoint
+            assert cp.summary.len() <= 32768 && cp.summary.contains("界🌍") && cp.summary.contains("[truncated]")
+            assert cp.summary.ends_with("User: keep this prompt\nUser: /skill:check test") && !cp.summary.contains("private")
+        }
+    }
+}
+
+test "token pressure, malformed history and oversized fixed instructions do not offer lossy recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(280000)
+        stop(mut app, "Stopped")
+        submit(mut app, "/compact", false)
+        assert app.transcript.contains("token limit") && app.screen is .Chat && recovery_idle(app)
+        app.session.history[0] = .Message(ai.Message { role: .Developer, content: std.text.repeat("x", 8 * 1024 * 1024) })
+        app.session.history.push(.Call(recovery_read(0)))
+        submit(mut app, "/compact", false)
+        assert app.screen is .Chat && app.session.generation() == 0 && recovery_idle(app)
+        assert app.transcript.contains("invalid conversation history")
+        app.session.history.push(.Output { call_id: "read-0", output: "ok" })
+        submit(mut app, "/compact", false)
+        assert app.screen is .Chat && app.session.generation() == 0 && recovery_idle(app)
+        assert app.transcript.contains("Cannot safely reduce") && app.session.history.len() == 5
+    }
+}
+
+test "local recovery requires a visible, current offer and a matching login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = oversized_session(home.path(), .Images)?
+        app.settings.compaction_threshold = 0
+        submit(mut app, "/compact", false)
+        assert app.screen is .Chat && app.compact.proposal.is_none() && app.notice == BUSY_COMMAND
+        submit(mut app, "pending follow-up", true)
+        schedule(mut app)
+        assert recovery_idle(app) && app.transcript.contains("pending follow-up") && app.transcript.contains("/compact")
+        for action in ["unseen", "resize", "settings", "login"] {
+            submit(mut app, "/compact", false)
+            assert app.screen is .ConfirmRecovery && app.session.generation() == 0
+            if action != "unseen" {
+                let page = frame(mut app, 80, 20)
+                assert page.contains("omit older details") && page.contains("→ Cancel")
+            }
+            on_key(mut app, .Down)
+            if action == "resize" {
+                assert frame(mut app, 26, 4).contains("Resize to review") && app.menu.index == 0
+            }
+            if action == "settings" { app.settings.approval = .Auto }
+            if action == "login" {
+                app.settings.approval = .Yolo
+                save_login(app.dir, app.settings, ai.Credential.ApiKey { key: "sk-other" })?
+            }
+            on_key(mut app, .Enter)
+            assert app.screen is .Chat && app.compact.proposal.is_none() && recovery_idle(app)
+            assert app.session.generation() == 0 && app.session.history.len() == 7
+            app.settings.approval = .Yolo
+        }
+    }
+}
+
+test "manual recovery rechecks actual headers and never dispatches a second oversized request" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let credential = ai.Credential.ApiKey { key: "sk-${std.text.repeat("x", 128 * 1024)}" }
+        save_login(open_dir(home.path())?, sample_app().settings, credential)?
+        let app = open_recovery_app(home.path())?
+        submit(mut app, "inspect", false)
+        app.session.reply(ai.Completion { text: "", calls: [recovery_read(0), recovery_read(1)], usage: .None })
+        for i in 0..2 {
+            app.session.image_result("image", ai.Image { format: .Png, data: Vec.filled(3048 * 1024, 1) })
+        }
+        schedule(mut app)
+        let .Some(.Model { input, model, effort, approval, .. }) = app.job.take() else { assert false; return }
+        assert ai.fits(model, input, coding_agent.tools(approval), effort, .Parallel)
+        assert (try ai.check_fit(model, input, coding_agent.tools(approval), effort, .Parallel, .Some(credential))) is .Err(.RequestTooLarge)
+        receive(mut app, request_error(.RequestTooLarge))
+        assert app.transcript.contains("/compact")
+        submit(mut app, "/compact", false)
+        assert app.screen is .ConfirmRecovery && recovery_idle(app)
+        on_key(mut app, .Escape)
+        submit(mut app, "/new", false)
+        submit(mut app, "another task", false)
+        stop(mut app, "Stopped")
+        submit(mut app, "/compact", false)
+        assert app.compact.active.is_some() && app.screen is .Chat
+    }
+}
+
+test "a late summary cannot cover new results; local recovery preserves the remaining suffix once across restart" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        save_login(app.dir, app.settings, fake_key())?
+        schedule(mut app)
+        let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+        let _ = app.job.take()
+        for i in 0..2 {
+            app.session.reply(ai.Completion { text: "", calls: [recovery_read(i)], usage: .None })
+            app.session.image_result("payload-$i", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, 1) })
+        }
+        submit(mut app, "keep the index intact", false)
+        schedule(mut app)
+        assert app.compact.waiting && app.job.is_none()
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert recovery_idle(app) && app.session.generation() == 1 && app.transcript.contains("/compact")
+        assert app.session.context()[3] is .ImageOutput { call_id: "read-0", .. }
+        save_session(mut app)
+        submit(mut app, "/compact", false)
+        let _ = frame(mut app, 80, 20)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.session.generation() == 2 && program_status(app) == .Done
+        save_session(mut app)
+        for resumed in [false, true] {
+            if resumed { app = reopen(app.dir) }
+            submit(mut app, "continue once", false)
+            schedule(mut app)
+            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            assert input.len() == 7 && input[1] is .Message(m) && m.content.split("summary only").len() == 2
+            assert input[2] is .Call(c) && c.call_id == "read-1"
+            assert input[3] is .ImageOutput { call_id: "read-1", output: "payload-1", .. }
+            assert input[4] is .Message(m) && m.content == "keep the index intact"
+            assert input[5] is .Message(m) && m.content == agent.STOP_NOTICE
+            assert input[6] is .Message(m) && m.content == "continue once"
+        }
+    }
+}
+
 test "threshold preference validates integer range and defaults old files" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
