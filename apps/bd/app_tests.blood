@@ -316,10 +316,14 @@ test "/reload applies saved settings only while idle and preserves the conversat
         let next = key_settings()
         next.approval = .Auto
         next.debug = true
+        app.home = home.path().clone()
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
         write_private(path, std.json.encode(next))?
+        save_login(app.dir, next, fake_key())?
         submit(mut app, "first", false)
         submit(mut app, "/reload", false)
-        assert app.settings.approval is .Yolo
+        assert app.lifecycle is .Running && app.settings.approval is .Yolo
         schedule(mut app)
         let _ = app.job.take()
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
@@ -327,6 +331,8 @@ test "/reload applies saved settings only while idle and preserves the conversat
         let count = app.session.history.len()
         on_key(mut app, .Text("/rel"))
         on_key(mut app, .Enter)
+        assert app.lifecycle is .Reload { .. }
+        rebuild(mut app, mut pins, home.path().clone(), true)
         assert app.settings == next && app.binding.is_some()
         assert app.session.history.len() == count && !app.session.busy()
         assert app.sent == ["first"] && app.transcript.contains("Settings reloaded")
@@ -336,6 +342,11 @@ test "/reload applies saved settings only while idle and preserves the conversat
         write_private(path, std.json.encode(account_settings()))?
         submit(mut app, "/reload", false)
         assert app.settings == next && app.transcript.contains("Provider changed")
+        write_private(path, std.json.encode(next))?
+        save_login(app.dir, next, .ApiKey { key: "sk-other-test" })?
+        submit(mut app, "/reload", false)
+        assert app.lifecycle is .Running && app.binding.is_none() && app.transcript.contains("login changed")
+        assert app.session.history.len() == count
     }
 }
 

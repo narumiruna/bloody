@@ -56,27 +56,6 @@ priv fn apply_debug(mut app: App, enabled: bool) needs { std.sys.Fs, std.sys.Clo
     }
 }
 
-priv fn reload_settings(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
-    let next = load_settings(app.dir) catch {
-        StorageError.StorageBusy => return line(mut app, "  ! ", BUSY_MESSAGE)
-        e => return line(mut app, "  ! ", "Cannot reload settings. ${storage_message(e)} Settings unchanged.")
-    }
-    if next.provider != app.settings.provider {
-        line(mut app, "  ! ", "Provider changed. Settings unchanged. Restart bd to use the new provider.")
-        return
-    }
-    if next.model != app.settings.model { invalidate_compaction(mut app) }
-    app.settings.compaction_threshold = next.compaction_threshold
-    app.settings.model = next.model.clone()
-    if app.settings.approval != next.approval { app.compact.measured = 0 }
-    app.settings.approval = next.approval
-    app.settings.thinking = next.thinking
-    update_percent(mut app)
-    line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(next.approval)} · Debug: ${debug_name(next.debug)}")
-    apply_debug(mut app, next.debug)
-    app.rescan_skills = true
-}
-
 priv fn approval_menu(mut app: App) {
     choose(mut app, .Approval, "Approval · Bash runs without a sandbox", [
         "YOLO (default)  ·  Run Bash commands without approval."

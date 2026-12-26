@@ -8,7 +8,45 @@ test "startup trust is explicit and is never inferred from prompt text" {
     assert options(["--trust-project-skills", "--trust-project-skills"]).is_none()
 }
 
-test "reload replaces only the skill catalog and invalidates an outstanding handoff; a failed settings reload preserves both" {
+test "reload rebuilds even with identical settings and no saved conversation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        submit(mut app, "in memory", false)
+        submit(mut app, "queued", true)
+        submit(mut app, "/reload", false)
+        assert app.session.queued() == 1 && app.session.busy()
+        on_key(mut app, .Interrupt)
+        let count = app.session.history.len()
+        let events = app.journal.unsaved.len()
+        assert events > 0
+        app.journal.failed = true
+        on_key(mut app, .Text("draft"))
+        on_key(mut app, .Left)
+        for _ in 0..2 {
+            let epoch = app.compact.epoch
+            app.compact.failures = 2
+            on_key(mut app, .Up)
+            assert app.history_offset == 1
+            on_key(mut app, .Clear)
+            on_key(mut app, .Text("/reload"))
+            on_key(mut app, .Enter)
+            let cwd = app.cwd.clone()
+            rebuild(mut app, mut pins, move cwd, true)
+            assert app.compact.epoch > epoch && app.compact.failures == 0
+            assert app.session.history.len() == count && app.session.history[1] is .Message(m) && m.content == "in memory"
+            assert app.editor.text == "draft" && app.journal.failed && app.journal.unsaved.len() == events
+        }
+        on_key(mut app, .Text("!"))
+        assert app.editor.text == "draf!t"
+    }
+}
+
+test "reload replaces the skill catalog and invalidates an outstanding handoff; a failed settings reload preserves both" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -30,20 +68,28 @@ test "reload replaces only the skill catalog and invalidates an outstanding hand
         std.sys.write_text(guide, "---\nname: updated\ndescription: Fresh summary\n---\nnew body\n")?
         write_private(path, "{}")?
         submit(mut app, "/reload", false)
-        assert !app.rescan_skills && app.compact.active.is_some() && app.compact.measured == 100000
+        assert app.lifecycle is .Running && app.compact.active.is_some() && app.compact.measured == 100000
         assert app.skills.prompt().contains("Check a package") && !app.skills.prompt().contains("Fresh summary")
         write_private(path, std.json.encode(app.settings))?
+        save_login(app.dir, app.settings, fake_key())?
         submit(mut app, "/reload", false)
-        assert app.rescan_skills
-        refresh_skills(mut app, mut pins, false, true)
-        assert !app.rescan_skills && app.compact.active.is_none() && app.compact.measured == 0 && input_tokens(app) < 10000
+        assert app.lifecycle is .Reload { .. }
+        let cwd = app.cwd.clone()
+        rebuild(mut app, mut pins, move cwd, true)
+        assert app.lifecycle is .Running && app.compact.active.is_none() && app.compact.measured == 0 && input_tokens(app) < 10000
         assert app.session.history.len() == 3 && app.sent == [long.clone()]
         assert app.session.history[0] is .Message(m) && m.content == app.skills.prompt() && m.content.contains("Fresh summary")
-        finish_compaction(mut app, handoff_result(old.ticket))
-        assert app.session.generation() == 0
+        submit(mut app, "/reload", false)
+        let same = app.cwd.clone()
+        rebuild(mut app, mut pins, move same, true)
         submit(mut app, "/compact", false)
         let .Some(next) = app.compact.queued.take() else { assert false; return }
+        finish_compaction(mut app, handoff_result(old.ticket))
+        assert app.session.generation() == 0 && app.compact.active == .Some(next.ticket.clone())
         finish_compaction(mut app, handoff_result(next.ticket))
+        submit(mut app, "/reload", false)
+        let again = app.cwd.clone()
+        rebuild(mut app, mut pins, move again, true)
         let input = app.session.context()
         assert app.session.generation() == 1 && input.len() == 2
         assert input[0] is .Message(m) && m.role == .Developer && m.content.split("<available_skills>").len() == 2

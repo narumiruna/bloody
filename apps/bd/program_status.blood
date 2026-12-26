@@ -8,7 +8,7 @@ priv enum Foreground { Idle, Compacting, Done, Error }
 priv enum ProgramStatus { Idle, Working, Auth, Done, Error }
 
 priv fn program_status(app: App) -> ProgramStatus {
-    if app.quit { return .Idle }
+    if app.lifecycle is .Quit { return .Idle }
     if app.screen is .Login || app.screen is .ApiKey || app.screen is .Callback { return .Auth }
     if app.session.busy() || app.job.is_some() || !app.working.is_empty() { return .Working }
     match app.foreground {
@@ -40,7 +40,7 @@ priv fn write_status(mut app: App, status: ProgramStatus) needs { std.sys.Stdio 
 
 priv fn report_status(mut app: App) needs { std.sys.Stdio } {
     // Exit cancels outstanding work, but must not erase a finished result.
-    if app.quit && (app.reported is .Some(.Done) || app.reported is .Some(.Error)) { return }
+    if app.lifecycle is .Quit && (app.reported is .Some(.Done) || app.reported is .Some(.Error)) { return }
     let status = program_status(app)
     write_status(mut app, status)
 }

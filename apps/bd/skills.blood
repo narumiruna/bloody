@@ -6,7 +6,6 @@ priv fn skill_notice(mut app: App, message: str) {
 }
 
 priv fn refresh_skills(mut app: App, mut pins: coding_agent.SkillPins, trust: bool, ask: bool) needs { std.sys.Fs, std.os.Libc } {
-    app.rescan_skills = false
     let roots = pins.discover(app.cwd, app.home, app.dir)
     let saved: Map<str, SavedTrust> = Map.new()
     if !trust && !roots.is_empty() && !roots[0].personal {
@@ -96,6 +95,12 @@ priv fn load_skills(mut app: App, pins: coding_agent.SkillPins) needs { std.sys.
     let warnings = std.mem.take(mut app.skills.warnings)
     if app.cwd.is_empty() { warnings.push("Cannot verify the working directory. Skills disabled. Use /reload to retry.") }
     for warning in warnings { skill_notice(mut app, warning) }
+    if app.lifecycle is .ReviewingSkills {
+        app.lifecycle = .Running
+        update_percent(mut app)
+        complete(mut app)
+        line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(app.settings.approval)} · Debug: ${debug_name(app.settings.debug)}")
+    }
 }
 
 // Leave at least four rows for the picker. Only a rendered final page can

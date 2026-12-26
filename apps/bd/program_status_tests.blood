@@ -101,6 +101,6 @@ test "program status only blocks for interactive login and never includes creden
         on_key(mut app, .Enter)
         assert program_status(app) == .Working
         on_key(mut app, .Eof)
-        assert app.quit && program_status(app) == .Idle
+        assert app.lifecycle is .Quit && program_status(app) == .Idle
     }
 }

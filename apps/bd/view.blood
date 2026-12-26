@@ -202,7 +202,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/thinking" => "Choose thinking level"
         "/settings" => "View settings"
         "/login" => "Sign in"
-        "/reload" => "Reload settings and skills"
+        "/reload" => "Restart bd in place and keep this conversation"
         "/trust" => "Manage project skill trust"
         "/resume" => "Resume a saved conversation"
         "/compact" => "Summarize conversation context"

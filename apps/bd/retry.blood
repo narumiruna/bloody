@@ -23,7 +23,7 @@ priv fn retry_delay(failure: ai.StreamDiagnostic, retries: u64) -> u64 {
     if transient { 2 << retries } else { 0 }
 }
 
-priv fn wait_for_retry(mut app: App, mut pins: coding_agent.SkillPins, project: std.os.Fd, mut terminal: tui.Terminal, results: std.sync.Channel<Summary>,
+priv fn wait_for_retry(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, results: std.sync.Channel<Summary>,
     failure: ai.StreamDiagnostic, retry: u64, delay: u64) -> Option<tui.Key>
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, StorageError } {
@@ -34,7 +34,7 @@ priv fn wait_for_retry(mut app: App, mut pins: coding_agent.SkillPins, project: 
     render(mut app, terminal)?
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < delay * 1_000_000_000 {
-        if input(mut app, mut pins, project, mut terminal, true)? is .Some(key) { return .Some(key) }
+        if input(mut app, mut pins, mut terminal, true)? is .Some(key) { return .Some(key) }
         if poll_summary(mut app, results) {
             save_session(mut app)
             render(mut app, terminal)?

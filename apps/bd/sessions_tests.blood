@@ -15,8 +15,8 @@ test "startup accepts a full session ID before an optional prompt, never a path"
     assert options(["-p", "-r"]) == .Some(Options { prompt: "-r" })
 }
 
-test "session journal appends model history once and advances UUIDv7 on /new within one millisecond" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+test "session journal appends model history once across reload and advances UUIDv7 on /new within one millisecond" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -41,6 +41,14 @@ test "session journal appends model history once and advances UUIDv7 on /new wit
         app.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
         submit(mut app, "not sent", true)
         stop(mut app, "Stopped")
+        app.home = home.path().clone()
+        save_login(app.dir, app.settings, fake_key())?
+        let pins = coding_agent.SkillPins.new()
+        defer pins.close()
+        submit(mut app, "/reload", false)
+        assert app.lifecycle is .Reload { .. }
+        rebuild(mut app, mut pins, home.path().clone(), true)
+        assert app.journal.saved == 2 && app.journal.name == "$id.jsonl"
         save_session(mut app)
         save_session(mut app)
         assert app.journal.name == "$id.jsonl" && std.sys.Fs.list(root)?.len() == 1

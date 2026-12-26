@@ -139,7 +139,7 @@ test "exit preserves completed calls and rejects replies published after cancell
         finish_jobs(mut app, [trace.clone(), trace], mut done)
         on_key(mut app, .Eof)
         save_session(mut app)
-        assert app.quit && app.active.is_none() && app.siblings.is_empty()
+        assert app.lifecycle is .Quit && app.active.is_none() && app.siblings.is_empty()
         let resumed = reopen(app.dir)
         assert resumed.session.history[4] is .Output { call_id: "a", output: "kept" }
         assert resumed.session.history[5] is .Output { call_id: "b", output } && output == agent.INTERRUPTED
