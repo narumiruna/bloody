@@ -360,6 +360,8 @@ def compaction_round(t):
     assert not (t.root / "summary-request").exists()
     t.respond(result(message("hidden checkpoint")), prefix="summary-")
     t.expect("Context 0%")
+    # A foreground reply without usage can reset the percentage before the checkpoint commits.
+    t.expect("Auto · Context compacted")
     t.respond(result(message("second foreground reply")))
     t.expect("second foreground reply")
     t.send("resume now\r")
