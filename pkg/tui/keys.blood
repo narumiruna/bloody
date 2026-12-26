@@ -21,7 +21,7 @@ priv fn ctrl_letter(letter: u8) -> Option<Key> {
         'j' => .Some(.ShiftEnter)
         'k' => .Some(.KillEnd)
         'o' => .Some(.ToggleTools)
-        'q' => .Some(.AltEnter)
+        'q' => .Some(.CtrlQ)
         'u' => .Some(.KillStart)
         'w' => .Some(.DeleteWord)
         'l' | 'n' | 'p' | 'r' | 't' | 'x' | 'y' => shortcut("Ctrl+", letter)

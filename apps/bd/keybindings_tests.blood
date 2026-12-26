@@ -18,6 +18,24 @@ test "Linux and WSL prefer different labels for the same physical chat shortcuts
     }
 }
 
+test "Ctrl+Q never submits a hidden API key or callback in any encoding" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        let keyboard = tui.Keyboard.new()
+        for screen in [Screen.ApiKey, .Callback] {
+            app.screen = screen
+            app.editor.apply_hidden(.Text("sk-partial"))
+            for key in keyboard.feed("\x11\x1b[113;5u\x1b[27;5;113~") {
+                let mapped = bound_key(app, key)
+                assert mapped is .CtrlQ
+                on_key(mut app, mapped)
+                assert app.screen == screen && app.editor.text == "sk-partial"
+            }
+            let _ = app.editor.take()
+        }
+    }
+}
+
 test "chat overrides replace entire alias groups and allow an atomic swap" {
     let app = sample_app()
     app.keys = parse_keys(r#"{"follow_up":"Ctrl+R","take_queue":"Alt+T","undo":"Alt+Z","complete":"Shift+Enter","newline":"Tab"}"#, true)?

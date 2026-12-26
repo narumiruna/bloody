@@ -10,8 +10,12 @@ EDIT = b"\x07"
 UNDO = b"\x1bz"
 PASTE = "\n".join(f"line {n} 記" for n in range(11))
 EDITOR = """#!/usr/bin/python3
-import os, stat, sys, termios
+import os, signal, stat, sys, termios
 from pathlib import Path
+assert signal.getsignal(signal.SIGINT) != signal.SIG_IGN
+parent = int(Path('/mock/pid').read_text())
+assert parent == os.getppid()
+os.kill(parent, signal.SIGINT)
 assert os.tcgetpgrp(0) == os.getpgrp()
 assert all(os.isatty(fd) for fd in range(3))
 assert termios.tcgetattr(0)[3] & termios.ICANON
@@ -22,6 +26,9 @@ assert stat.S_IMODE(p.parent.lstat().st_mode) == 0o700
 Path('/mock/received').write_bytes(p.read_bytes())
 print('editor ready', flush=True)
 mode = input()
+if mode == 'return':
+    os.kill(parent, signal.SIGINT)
+    sys.exit(1)
 if mode == 'cancel':
     p.write_text('discard this')
     flags = termios.tcgetattr(0)
@@ -73,6 +80,8 @@ os.execvp('real-bd', ['bd'])
 
 def check_restored(t):
     pid = (t.root / "pid").read_text()
+    status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+    assert not (int(status["SigIgn"], 16) | int(status["SigCgt"], 16)) & 2, "SIGINT not restored"
     assert not list(Path(f"/proc/{pid}/root/tmp").iterdir()), "editor files left behind"
     assert not termios.tcgetattr(t.slave)[3] & termios.ICANON
     assert not (t.root / "request").exists()
@@ -101,7 +110,7 @@ def editor_round(t):
     t.expect("→ Sign in with an account")
     t.send(smoke["DOWN"] + smoke["ENTER"])
     t.expect("API key (hidden)")
-    t.send("private-field")
+    t.send(b"sk-partial\x11\x1b[113;5u\x1b[27;5;113~private-field")
     t.chat_frame("••••••")
     t.send(EDIT)
     t.chat_frame("••••••", "External editor unavailable")
@@ -116,14 +125,17 @@ def editor_round(t):
     t.send(EDIT)
     t.chat_frame("retain me", "Run when idle")
     assert not (t.root / "received").exists()
+    t.send(EDIT + b" after refusal")
+    t.chat_frame("retain me after refusal")
     t.respond(smoke["result"](smoke["message"]("Ready for edits")))
-    t.chat_frame("Ready for edits", "retain me")
+    t.chat_frame("Ready for edits", "retain me after refusal")
     t.send(b"\x03")
     t.chat_frame("Ask bd to work")
     t.send("\x1b[200~" + PASTE + "\x1b[201~")
     t.chat_frame("[paste 11 lines]")
-    for mode in ("cancel", "interrupt", "replace", "symlink", "permissions", "invalid"):
-        notice = "Edit cancelled" if mode in ("cancel", "interrupt") else "Invalid or replaced draft"
+    cancelled = ("cancel", "interrupt", "return")
+    for mode in (*cancelled, "replace", "symlink", "permissions", "invalid"):
+        notice = "Edit cancelled" if mode in cancelled else "Invalid or replaced draft"
         edit(t, mode, "[paste 11 lines]", notice)
     edit(t, "empty", "Ask bd to work")
     t.send(UNDO)

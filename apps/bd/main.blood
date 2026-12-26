@@ -39,7 +39,7 @@ priv fn project_location(project: std.os.Fd) -> str needs { std.sys.Fs } {
 }
 
 priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, busy: bool) -> Option<tui.Key>
-    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
     let foreground = !app.working.is_empty()
     let keys = loop {
         if poll_paths(mut app, mut scan) { render(mut app, terminal)? }
@@ -70,15 +70,14 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
         if foreground && stops_work(app, key) { return .Some(move key) }
         if key is .External && app.screen is .Chat {
             if foreground || app.session.busy() {
-                app.notice = "Run when idle"
-                render(mut app, terminal)?
-            } else {
-                dismiss_completion(mut app)
-                app.notice = ""
-                external_editor(mut app, mut terminal)?
-                check_config(app)?
-                render(mut app, terminal)?
+                app.notice = BUSY_COMMAND.clone()
+                continue
             }
+            dismiss_completion(mut app)
+            app.notice = ""
+            external_editor(mut app, mut terminal)?
+            check_config(app)?
+            render(mut app, terminal)?
             return .None
         }
         let confirming = app.screen is .ConfirmShell
@@ -123,7 +122,7 @@ priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Fi
 priv fn run_attempt(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, project: std.os.Fd, jobs: [Job],
     results: std.sync.Channel<Summary>, mut done: Map<u64, Finished>) -> Option<tui.Key>
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
-            std.sys.Process, std.sys.Env, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
+            std.sys.Process, std.sys.Env, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     render(mut app, terminal)?
     let cancel: Option<tui.Key> = .None
     let replies = std.sync.Channel.new<Finished>(jobs.len())
@@ -176,7 +175,7 @@ priv fn run_attempt(mut app: App, mut pins: coding_agent.SkillPins, mut terminal
 
 priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
-            std.sys.Process, std.sys.Env, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
+            std.sys.Process, std.sys.Env, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     check_config(app)?
     if app.session.busy() { let _ = tick(mut app) }
     let jobs = dispatch(app.session, move job, project)
@@ -246,7 +245,7 @@ priv fn branch_name() -> str needs { std.sys.Process } {
 
 priv fn run(mut app: App, prompt: str, trust: bool) needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } fails { std.sys.IoError, StorageError } {
     let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move project)
@@ -372,7 +371,7 @@ priv fn options(args: Vec<str>) -> Option<Options> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, EditorSignals } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [-r ID] [-p TEXT]

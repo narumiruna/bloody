@@ -279,6 +279,25 @@ test "chat arrows recall only submitted messages and restore the draft and curso
     }
 }
 
+test "clearing recalled input leaves the parked draft and cursor recoverable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.sent = ["last"]
+        on_key(mut app, .Text("草稿"))
+        on_key(mut app, .Left)
+        on_key(mut app, .Up)
+        assert app.editor.text == "last"
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .CtrlD)
+        assert app.editor.text.is_empty() && app.lifecycle is .Running
+        on_key(mut app, .Undo)
+        assert app.editor.text == "last"
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Down)
+        assert app.editor.text == "草稿" && app.editor.position() == "草".len()
+    }
+}
+
 test "read passes original image bytes through the worker to the next model request" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-image") { root =>

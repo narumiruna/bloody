@@ -183,7 +183,7 @@ priv fn recall(mut app: App, older: bool) {
     // Recall is not a paste or an undoable edit. Preserve exact Skill arguments.
     let saved = app.sent[app.sent.len() - app.history_offset]
     app.editor = tui.Editor.new()
-    app.editor.text = saved.clone()
+    app.editor.text = chat_literal(saved.clone())
 }
 
 priv fn reset_recall(mut app: App) {
@@ -282,7 +282,8 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             app.login = .None
         } else if key is .Interrupt {
             dismiss_completion(mut app)
-            if app.editing_follow.is_none() { reset_recall(mut app) }
+            // Keep the parked draft reachable with Down, even after clearing recall.
+            if app.editing_follow.is_none() && app.draft.text.is_empty() { reset_recall(mut app) }
             app.editor.apply(.Clear)
         } else if suggesting(app) || app.file_menu {
             dismiss_completion(mut app)

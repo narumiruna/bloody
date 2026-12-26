@@ -125,10 +125,11 @@ test "Ctrl+D is not EOF and LF and Ctrl+J are not submit in any encoding" {
 
 test "queue aliases consume Alt prefixes across reads without emitting Escape" {
     let k = Keyboard.new()
-    assert k.feed("\x11\x1bq\x1b\r") == [Key.AltEnter, .TakeQueue, .AltEnter]
+    assert k.feed("\x11\x1bq\x1b\r") == [Key.CtrlQ, .TakeQueue, .AltEnter]
     assert k.feed("\n\x1b\n") == [Key.AltEnter]
     for input in ["\x1bq", "\x1b[1;3A", "\x1b[57352;3u", "\x1b[113;67u", "\x1b[27;3;113~"] { split_key(input, .TakeQueue) }
-    for input in ["\x1b\r", "\x1b[113;5u", "\x1b[27;5;113~"] { split_key(input, .AltEnter) }
+    split_key("\x1b\r", .AltEnter)
+    for input in ["\x1b[113;5u", "\x1b[27;5;113~"] { split_key(input, .CtrlQ) }
     assert k.feed("\x1b[1;3:2A\x1b[1;3:3A\x1b[113;3:3u\x1b[113;5:2u").is_empty()
     assert k.feed("\x1b!\x1b?\x1b[1;8A").is_empty()
 }

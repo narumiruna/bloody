@@ -3,7 +3,7 @@ namespace tui
 @derive(Eq)
 pub enum Key {
     Text(str), Paste(str), Backspace, Delete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
-    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, CtrlD, Eof,
+    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, CtrlD, CtrlQ, Eof,
     TakeQueue, External, Undo, WordLeft, WordRight, DeleteWord, KillEnd, KillStart, Shortcut(str)
 }
 

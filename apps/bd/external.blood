@@ -10,14 +10,19 @@ priv fn editor_argv(visual: str, editor: str) -> Vec<str> {
     move argv
 }
 
-priv fn run_editor(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+@c_fn("bd_editor_interrupt", signal_safe: true)
+priv fn editor_interrupt(_signal: i32) {}
+
+priv extern service EditorSignals {
+    @c_symbol("bd_editor_interrupt")
+    fn handler() -> std.ffi.CFn<fn(i32) -> ()>
+}
+
+priv fn run_editor(argv: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     // Keep the foreground process group: the editor must be able to read /dev/tty.
     let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
     })?
-    // A terminal interrupt belongs to the editor, not to the waiting parent.
-    let previous = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_IGN)
-    defer { let _ = std.sys.ProcSys.signal(std.os.SIGINT, previous) }
     child.wait()? == .Code { code: 0 }
 }
 
@@ -34,7 +39,7 @@ priv fn edited_text(path: str, file: std.os.Fd, limit: u64) -> Option<str> needs
 }
 
 priv fn external_editor(mut app: App, mut terminal: tui.Terminal)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.ProcSys, EditorSignals } fails { std.sys.IoError } {
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() {
         app.notice = "Edit only in idle chat"
         return
@@ -44,6 +49,11 @@ priv fn external_editor(mut app: App, mut terminal: tui.Terminal)
         app.notice = "Set VISUAL or EDITOR"
         return
     }
+    // Cover both mode transitions and cleanup. SIG_IGN would also disable
+    // Ctrl+C in the child; exec resets a caught signal to its default.
+    let previous = std.sys.ProcSys.signal(std.os.SIGINT, EditorSignals.handler().raw())
+    if previous == std.u64.MAX { app.notice = "Cannot prepare editor"; return }
+    defer { let _ = std.sys.ProcSys.signal(std.os.SIGINT, previous) }
     app.notice = "Cannot create private draft"
     let uuid = std.Uuid.v4() ?? return
     let dir = "/tmp/bd-editor-${uuid.text()}"

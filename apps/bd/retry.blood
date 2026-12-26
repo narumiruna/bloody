@@ -25,7 +25,7 @@ priv fn retry_delay(failure: ai.StreamDiagnostic, retries: u64) -> u64 {
 
 priv fn wait_for_retry(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, results: std.sync.Channel<Summary>,
     failure: ai.StreamDiagnostic, retry: u64, delay: u64) -> Option<tui.Key>
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, StorageError } {
     // A failed preview must not be appended to the next attempt or the journal.
     app.streaming = ""

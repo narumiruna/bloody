@@ -1,7 +1,7 @@
 Package {
     name: "bd"
     entry: "bd.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["bd_editor_interrupt"] }
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "ai", caps: [.Clock, .Process, .Random] }

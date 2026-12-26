@@ -42,6 +42,7 @@ priv fn physical_key(label: str) -> tui.Key fails { StorageError } {
     // Only spare chords and the actions in the table are assignable. An
     // alias must not mask a fixed control such as Ctrl+D or navigation.
     let letter = tui.Key.letter_chord(label)
+    if letter is .Some(.CtrlQ) { return .AltEnter }
     if letter is .Some(.Shortcut(name)) { return .Shortcut(name.clone()) }
     for entry in chat_bindings(false) {
         if entry.label == label || (letter is .Some(key) && key == entry.action) { return entry.action.clone() }
@@ -97,6 +98,8 @@ priv fn use_chat_keys(app: App) -> bool {
 
 priv fn bound_key(app: App, key: tui.Key) -> tui.Key {
     if !use_chat_keys(app) { return key.clone() }
+    // Only chat aliases Ctrl+Q to Alt+Enter. Hidden input accepts Alt+Enter.
+    if key is .CtrlQ { return bound_key(app, .AltEnter) }
     let replaced = false
     for entry in app.keys.entries {
         if entry.physical == key { return entry.action.clone() }

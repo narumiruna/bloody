@@ -107,12 +107,12 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 | Ctrl+- or Alt+Z | Undo an edit, including completion, paste and clear. The current draft keeps up to 100 edits and 2 MiB of deleted text and paste metadata. A larger deletion resets undo. |
 | Ctrl+G | Edit the full draft in an external editor while idle. |
 | PgUp / PgDn or mouse wheel | Navigate the open picker or suggestions; otherwise scroll the conversation. |
-| Ctrl+C | Clear chat input, even while busy. It no longer stops a task or exits. In sign-in or a picker, cancel. |
+| Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. |
 | Esc | Close suggestions or a picker first. In chat, stop the current task and retrieve pending inputs. Completed actions are not undone. |
 | Ctrl+O | Toggle all tool details, including commands in the active group and previous text results. |
 | Ctrl+D | Delete the character under the cursor. Exit only at an empty, idle chat prompt with no pending drafts or shell output. Terminal disconnection still interrupts work. |
 
-**Moving from earlier versions:** use Esc instead of Ctrl+C to stop work and Ctrl+D to exit. Enter must send CR or a distinct Enter sequence. A CRLF pair submits once. A terminal that sends only LF for Enter cannot distinguish it from Ctrl+J; configure it to send CR or bind `submit` to a spare key. Shift+Enter also requires a distinct terminal sequence. On WSL the hints prefer Ctrl+Q, Alt+Q and Alt+Z. If a shortcut does not reach bd, check the host terminal's keybindings.
+**Moving from earlier versions:** use Esc instead of Ctrl+C to stop work and Ctrl+D to exit. Enter must send CR or a distinct Enter sequence. A CRLF pair submits once. A terminal that sends only LF for Enter cannot distinguish it from Ctrl+J; configure it to send CR or bind `submit` to a spare key. Shift+Enter also requires a distinct terminal sequence. On WSL the hints prefer Ctrl+Q, Alt+Q and Alt+Z. Ctrl+Q only acts as Alt+Enter in chat. If a shortcut does not reach bd, check the host terminal's keybindings.
 
 ### Pending messages and drafts
 
