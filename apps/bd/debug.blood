@@ -32,6 +32,7 @@ priv struct Trace {
     started: u64 = 0
     issue: Option<ai.StreamIssue> = .None
     position_reason: Option<ai.TextPositionReason> = .None
+    text_range: Option<ai.TextRange> = .None
     retry_after_ms: Option<u64> = .None
     duration_ms: Option<u64> = .None
     turn_id: Option<u64> = .None
@@ -49,6 +50,7 @@ priv fn trace_reply(mut trace: Trace, reply: Reply) {
         .Error(failure) => {
             trace.issue = failure.issue
             trace.position_reason = failure.position_reason
+            trace.text_range = failure.text_range
         }
         .Model(response) => {
             trace.usage = response.usage
@@ -107,6 +109,8 @@ priv struct DebugLine {
     @std.Json(omit_empty)
     position_reason: Option<ai.TextPositionReason> = .None
     @std.Json(omit_empty)
+    text_range: Option<ai.TextRange> = .None
+    @std.Json(omit_empty)
     status: Option<u64> = .None
     @std.Json(omit_empty)
     usage: Option<ai.Usage> = .None
@@ -153,7 +157,12 @@ priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clo
     }
     entry.event.push(".finish")
     entry.issue = trace.issue
-    if trace.operation is .Model && trace.issue == .Some(.TextPosition) { entry.position_reason = trace.position_reason }
+    if trace.operation is .Model && trace.issue == .Some(.TextPosition) {
+        entry.position_reason = trace.position_reason
+        if outcome is .Provider(.InvalidResponse) && trace.position_reason == .Some(.ContentOutOfRange) {
+            entry.text_range = trace.text_range
+        }
+    }
     if trace.retry_after_ms.is_some() { entry.retry_after_ms = trace.retry_after_ms }
     entry.usage = trace.usage
     entry.tool_calls = trace.tool_calls

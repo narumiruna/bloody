@@ -237,6 +237,16 @@ def check_debug_log(path):
                         assert row["error"] == "invalid_response" and row["issue"] == "text_position"
                         assert row["position_reason"] in ("invalid_field", "no_unique_message", "unknown_item",
                                                           "item_conflict", "content_out_of_range")
+                    if row.get("position_reason") == "content_out_of_range":
+                        fields.add("text_range")
+                        detail = row["text_range"]
+                        keys = {"event", "check", "output_index", "output_source", "content_index", "content_source"}
+                        if "part_count" in detail:
+                            keys.update(("part_count", "sealed_by"))
+                            assert type(detail["part_count"]) is int and detail["part_count"] >= 0
+                        assert set(detail) == keys
+                        for field in ("output_index", "content_index"):
+                            assert type(detail[field]) is int and detail[field] >= 0
                     if "retry_after_ms" in row:
                         fields.add("retry_after_ms")
                         assert kind == "model" and row["retry_after_ms"] in (2000, 4000, 8000)
@@ -460,6 +470,10 @@ def position_round(t, log):
     assert [row["position_reason"] for row in attempts] == [
         "invalid_field", "no_unique_message", "item_conflict", "content_out_of_range",
     ]
+    assert attempts[-1]["text_range"] == {
+        "event": "output_text_done", "check": "part_snapshot", "output_index": 1, "output_source": "inferred",
+        "content_index": 1, "content_source": "explicit", "part_count": 1, "sealed_by": "output_item_done",
+    }
     assert [row.get("retry_after_ms") for row in attempts] == [2000, 4000, 8000, None]
     assert len({row["turn_id"] for row in attempts}) == 1
 
@@ -485,6 +499,51 @@ def position_round(t, log):
     t.close()
     last = check_debug_log(log)[-1]
     assert last["error"] == "refused" and "retry_after_ms" not in last and "position_reason" not in last
+
+
+def range_round(t, log):
+    def reply(text, index):
+        item = {"id": "position-private-id", **message(text)}
+        opened = {**item, "status": "in_progress", "content": []}
+        return (event("output_item.added", output_index=0, item=opened)
+                + event("output_text.delta", output_index=0, content_index=0, delta=text)
+                + event("output_text.annotation.added", item_id=item["id"], content_index=index,
+                        annotation={"text": "position-private-annotation"})
+                + event("output_item.done", output_index=0, item=item)
+                + event("completed", response=result(item))).decode()
+
+    start = len(check_debug_log(log))
+    t.start("/mock/project", "-p", "check a single part")
+    t.request()
+    t.respond(reply("position-private-first", 0))
+    t.expect("position-private-first")
+    t.send("check after tool\r")
+    history = json.loads(t.request()[1])["input"]
+    assert [m["content"][0]["text"] for m in history if m.get("role") == "assistant"] == ["position-private-first"]
+    t.respond(result(call("bash", "position-private-once", command="printf x >> range-count")))
+    original = t.request()[1]
+    assert json.loads(original)["input"][-1]["call_id"] == "position-private-once"
+    t.respond(reply("position-private-end", 1))
+    t.expect("Retry 1/3 in 2s")
+    assert t.request()[1] == original
+    t.respond(reply("position-private-end", 0))
+    t.expect("position-private-end")
+    t.send("continue\r")
+    history = json.loads(t.request()[1])["input"]
+    assert [m["content"][0]["text"] for m in history if m.get("role") == "assistant"] == [
+        "position-private-first", "position-private-end",
+    ]
+    t.respond(result(message("finished checking")))
+    t.expect("finished checking")
+    t.close()
+    assert (t.root / "project/range-count").read_text() == "x"
+    attempts = [row for row in check_debug_log(log)[start:] if row["event"] == "model.finish"]
+    assert [row["result"] for row in attempts] == ["ok", "ok", "error", "ok", "ok"]
+    assert attempts[2]["retry_after_ms"] == 2000
+    assert attempts[2]["text_range"] == {
+        "event": "output_item_done", "check": "pending_annotation", "output_index": 0, "output_source": "inferred",
+        "content_index": 1, "content_source": "explicit", "part_count": 1, "sealed_by": "output_item_done",
+    }
 
 
 def compaction_round(t):
@@ -1018,6 +1077,7 @@ def run(t):
     settings.write_text(json.dumps(saved))
     retry_round(t, log)
     position_round(t, log)
+    range_round(t, log)
     (home / "trust.json").touch(mode=0o600)
     (home / "trust.json").write_text("{}\n")
     t.start("/mock/parent/project")

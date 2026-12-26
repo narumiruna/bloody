@@ -38,6 +38,7 @@ priv fn feed_event(mut e: Events) fails { Error } {
     if provider_stop(stop, probe.stage) {
         e.stream.stage = probe.stage
         e.stream.position_reason = .None
+        e.stream.text_range = .None
         fail stop
     }
 }
@@ -86,9 +87,10 @@ priv fn parse_stream(raw: [u8]) -> Completion fails { Error } {
     finish_events(mut events, raw)?
 }
 
-priv fn stream_failure(error: Error, stage: StreamIssue, position_reason: Option<TextPositionReason> = .None) -> StreamDiagnostic {
+priv fn stream_failure(error: Error, stage: StreamIssue, position_reason: Option<TextPositionReason> = .None,
+    text_range: Option<TextRange> = .None) -> StreamDiagnostic {
     if error is .InvalidResponse || (error is .Incomplete && stage == .UnexpectedEnd) {
-        return StreamDiagnostic { error, issue: .Some(stage), position_reason }
+        return StreamDiagnostic { error, issue: .Some(stage), position_reason, text_range }
     }
     StreamDiagnostic { error }
 }
@@ -120,6 +122,8 @@ priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Com
             fail stream_failure(e, .HttpStatus)
         }
     }
-    if failure is .Some(error) { fail stream_failure(error, events.stream.stage, events.stream.position_reason) }
-    finish_events(mut events, bytes.view_of()) catch { e => fail stream_failure(e, events.stream.stage, events.stream.position_reason) }
+    if failure is .Some(error) { fail stream_failure(error, events.stream.stage, events.stream.position_reason, events.stream.text_range) }
+    finish_events(mut events, bytes.view_of()) catch {
+        e => fail stream_failure(e, events.stream.stage, events.stream.position_reason, events.stream.text_range)
+    }
 }
