@@ -71,6 +71,21 @@ test "stream diagnostics identify validation failures without copying upstream d
     }
 }
 
+test "a failed transfer retains an earlier provider decision without changing the original error" {
+    provide { std.sys.SystemProcess } {
+        let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
+        let timeout = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 28"])
+        let refusal = sse(r#"{"type":"response.refusal.delta","delta":"SECRET"}"#)
+        let incomplete = sse(r#"{"type":"response.incomplete"}"#)
+        let refused = try stream_curl(disconnect, refusal) { _ => assert false }
+        assert refused is .Err(f) && f.error == .TransportFailed && f.issue == .Some(.Refusal)
+        let stopped = try stream_curl(timeout, incomplete) { _ => assert false }
+        assert stopped is .Err(f) && f.error == .Timeout && f.issue == .Some(.ProviderIncomplete)
+        let interrupted = try stream_curl(timeout, "data: [DONE]\n\n") { _ => assert false }
+        assert interrupted is .Err(f) && f.error == .Timeout && f.issue.is_none()
+    }
+}
+
 test "stream diagnostics separate invalid history from a failed response without changing the original API" {
     provide { std.sys.Clock.Fixed, std.sys.Process.Test } {
         let model = Provider.OpenAI.model("gpt-6.1-sol")?

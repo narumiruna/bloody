@@ -79,7 +79,7 @@ If a foreground model request fails, `bd` shows the cause and, when applicable, 
 
 - `bd` retries connection failures, timeouts, unexpected stream endings, invalid streamed replies and HTTP 408, 429, 500, 502, 503, 504, 520 or 524.
 - Each retry sends the same model input, including completed tool results. It can incur additional charges. It does not rerun tools, consume queued prompts, retry a failed sign-in or retry a failed token refresh.
-- Refusals, explicit incomplete replies, invalid local history and size limits stop the request immediately. A tool failure goes back to the model so it can try a correction.
+- Refusals, explicit incomplete replies, invalid local history and size limits stop the request immediately. A refusal or explicit incomplete reply still stops retries if the connection subsequently drops. A tool failure goes back to the model so it can try a correction.
 
 If the request ultimately fails or you cancel it, `bd` shows which queued prompts did not run. Stopping does not undo changes.
 

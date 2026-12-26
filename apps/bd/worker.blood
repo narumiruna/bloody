@@ -9,12 +9,10 @@ priv enum Job {
 priv enum Reply {
     Model(ai.Completion)
     Tool(coding_agent.ToolResult)
-    Login(ai.Credential)
+    Login(Result<ai.Credential, ai.Error>)
     Storage(StorageError)
     Error(ai.StreamFailure)
 }
-
-priv fn request_error(error: ai.Error) -> Reply { .Error(ai.StreamFailure { error }) }
 
 priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
     pending.with { mut text => text.push(delta) }
@@ -35,10 +33,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
             }
         }
         .Tool { call, approval } => .Tool(approval.run(call, project, dir))
-        .Login { login, callback } => match try ai.finish_login(login, callback) {
-            .Ok(credential) => .Login(move credential)
-            .Err(e) => request_error(e)
-        }
+        .Login { login, callback } => .Login(try ai.finish_login(login, callback))
     }
 }
 
@@ -63,7 +58,15 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             stop(mut app, reason)
             .Provider(failure.error)
         }
-        .Login(credential) => signed_in(mut app, credential)
+        .Login(.Ok(credential)) => signed_in(mut app, credential)
+        .Login(.Err(e)) => {
+            let reason = match e {
+                .Http { status } => "OpenAI sign-in failed (HTTP $status). Check your account and try /login again."
+                _ => explain(e)
+            }
+            stop(mut app, reason)
+            .Provider(e)
+        }
         .Model(response) => {
             if app.compact.sent_generation == app.session.generation() {
                 app.compact.measured_at = app.session.history.len()

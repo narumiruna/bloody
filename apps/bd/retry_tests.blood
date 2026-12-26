@@ -21,6 +21,10 @@ test "model retries are bounded and distinguish a broken stream from a provider 
         assert retry_delay(ai.StreamFailure { error }, 0) == 0
         assert !explain(error).contains("Error.")
     }
+    for issue in [ai.StreamIssue.Refusal, .ProviderIncomplete] {
+        assert retry_delay(ai.StreamFailure { error: .TransportFailed, issue: .Some(issue) }, 0) == 0
+        assert retry_delay(ai.StreamFailure { error: .Timeout, issue: .Some(issue) }, 0) == 0
+    }
     for issue in [ai.StreamIssue.History, .HttpStatus] {
         assert retry_delay(ai.StreamFailure { error: .InvalidResponse, issue: .Some(issue) }, 0) == 0
     }

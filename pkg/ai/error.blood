@@ -23,7 +23,7 @@ pub enum Error {
     ResponseFailed
 }
 
-/// The validation step that rejected a stream. Never store event names or payloads.
+/// The failed validation step or a provider decision observed before a transfer failure.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum StreamIssue {
@@ -40,6 +40,8 @@ pub enum StreamIssue {
     Usage
     ReusedCall
     UnexpectedEnd
+    Refusal
+    ProviderIncomplete
 }
 
 @derive(Copy, Eq, Show)

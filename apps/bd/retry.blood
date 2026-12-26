@@ -6,6 +6,7 @@ priv const MAX_RETRIES: u64 = 3
 // incomplete response (for example a token limit) is not a dropped stream.
 priv fn retry_delay(failure: ai.StreamFailure, retries: u64) -> u64 {
     if retries >= MAX_RETRIES { return 0 }
+    if failure.issue is .Some(.Refusal) || failure.issue is .Some(.ProviderIncomplete) { return 0 }
     let transient = match failure.error {
         .Timeout | .TransportFailed => true
         .Http { status } => match status {

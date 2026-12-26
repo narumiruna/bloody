@@ -78,7 +78,15 @@ priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Com
     }
     let bytes = match move body {
         .Ok(data) => move data
-        .Err(e) => fail stream_failure(e, .HttpStatus)
+        .Err(e) => {
+            // Preserve the original transport error for respond_stream, but don't
+            // lose a provider decision when the connection subsequently fails.
+            if failure is .Some(.Refused) { fail StreamFailure { error: e, issue: .Some(.Refusal) } }
+            if failure is .Some(.Incomplete) && events.stream.stage != .UnexpectedEnd {
+                fail StreamFailure { error: e, issue: .Some(.ProviderIncomplete) }
+            }
+            fail stream_failure(e, .HttpStatus)
+        }
     }
     if failure is .Some(error) { fail stream_failure(error, events.stream.stage) }
     finish_events(mut events, bytes.view_of()) catch { e => fail stream_failure(e, events.stream.stage) }

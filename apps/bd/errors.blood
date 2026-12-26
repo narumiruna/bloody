@@ -15,6 +15,8 @@ priv fn stream_message(issue: ai.StreamIssue) -> str {
         .Usage => "bd could not read the token counts in the OpenAI response."
         .ReusedCall => "OpenAI reused an earlier tool call ID. bd rejected the reply."
         .UnexpectedEnd => "The OpenAI stream ended before the reply was complete."
+        .Refusal => "The model declined the request before the transfer failed. Try rephrasing it."
+        .ProviderIncomplete => "OpenAI marked the reply incomplete before the transfer failed. Try a shorter request."
     }
 }
 

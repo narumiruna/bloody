@@ -1,5 +1,20 @@
 namespace bd
 
+priv fn request_error(error: ai.Error) -> Reply { .Error(ai.StreamFailure { error }) }
+
+test "OAuth HTTP failures give sign-in guidance rather than model selection" {
+    provide { std.sys.MemFs } {
+        let statuses: Vec<u64> = [403, 404]
+        for status in statuses {
+            let app = sample_app()
+            let outcome = receive(mut app, .Login(.Err(.Http { status })))
+            assert outcome is .Provider(.Http { status: code }) && code == status
+            assert app.transcript.contains("sign-in failed (HTTP $status)") && app.transcript.contains("/login")
+            assert !app.transcript.contains("/model") && program_status(app) == .Error
+        }
+    }
+}
+
 priv fn sample_app() -> App {
     App {
         dir: "/config", config_path: "/config", binding: .Some(identity(fake_key()))
