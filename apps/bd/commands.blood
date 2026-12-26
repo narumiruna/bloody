@@ -123,13 +123,14 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
     } else {
         record_queue(mut app, .Queued { content: text.clone(), follow })
     }
-    let label = match delivery {
-        .Start => "› "
-        .Steer => "  steer  "
-        .FollowUp => "  queued  "
+    let tag = match delivery {
+        .Start => ""
+        .Steer => "steer  "
+        .FollowUp => "queued  "
     }
     app.sent.push(text.clone())
-    line(mut app, label, text)
+    app.transcript.push_prompt(text, tag)
+    restore_preview(mut app)
 }
 
 priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {

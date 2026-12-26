@@ -14,6 +14,7 @@ pub struct Transcript {
     priv expanded: bool = false
     priv gaps: Set<u64> = Set.new()
     priv tight: bool = false
+    priv prompts: Map<u64, u64> = Map.new()
     priv prose: Set<u64> = Set.new()
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
@@ -45,8 +46,16 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let indent: u64 = 0
     let url = false
     let prose = false
+    let prompt_end: u64 = 0
+    let prompt_first: u64 = 0
+    let padding: u64 = 0
     while at < t.text.len() {
         if t.tight && t.gaps.contains(at) { at += 2; continue }
+        if t.prompts.lookup(at) is .Some(stop) {
+            prompt_end = stop
+            prompt_first = t.starts.len()
+            padding = t.cols
+        }
         if t.prose.contains(at) { prose = true }
         t.starts.push(at)
         if !t.expanded && t.groups.lookup(at) is .Some(group) { at = group.stop; continue }
@@ -76,6 +85,17 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
             }
             left -= std.num.min(left, glyph.width)
             at = glyph.end
+        }
+        // Shift the prompt as one block, preserving its continuation indents.
+        if row < prompt_end {
+            padding = std.num.min(padding, left)
+            if at == prompt_end && padding > 0 {
+                for i in prompt_first..t.starts.len() {
+                    let pos = t.starts[i]
+                    let extra = t.indents.lookup(pos) ?? 0
+                    t.indents.insert(pos, padding + extra)
+                }
+            }
         }
     }
     if !t.live.is_empty() { t.wrap_live() }
@@ -128,13 +148,14 @@ priv fn Transcript.gap(mut t: Transcript) {
     t.text.push("\r\n")
 }
 
-pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
+pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "") {
     t.dismiss_preview()
     let start = t.text.len()
     t.gap()
     let label = t.text.len()
     t.lists.insert(label, 2)
     t.text.push("▌ ")
+    if !tag.is_empty() { t.text.push(single_line(tag)) }
     t.spans.push(Span { start: label, end: t.text.len(), style: .Prompt })
     let base = t.text.len()
     let clean = plain(text)
@@ -149,6 +170,7 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str) {
         first = false
     }
     t.spans.push(Span { start: base, end: t.text.len(), style: .Primary })
+    t.prompts.insert(label, t.text.len() + 2) // Include finish_entry's CRLF.
     t.finish_entry(start)
     t.latest = label
     t.message_end = t.text.len()

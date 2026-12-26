@@ -77,8 +77,11 @@ priv fn preview_reply(mut app: App, delta: str) {
 
 priv fn line(mut app: App, label: str, text: str) {
     app.transcript.dismiss_preview()
-    if label == "› " { app.transcript.push_prompt(text) }
-    else { app.transcript.push(label, text) }
+    app.transcript.push(label, text)
+    restore_preview(mut app)
+}
+
+priv fn restore_preview(mut app: App) {
     if app.active.is_some() { preview_tools(mut app) }
     else if !app.streaming.is_empty() {
         app.transcript.append_preview(ASSISTANT, app.streaming)

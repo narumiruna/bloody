@@ -1,15 +1,28 @@
 namespace tui
 
-test "prompts stay left aligned across resizes and appends" {
+test "prompts align as right-side blocks across resizes and appends" {
     let log = Transcript.new()
     log.push_prompt("你好\nx")
     log.push("", "reply")
     let wide = log.render(10, 8)
-    assert wide.starts_with("${PROMPT}▌ ") && wide.contains("\r\n${sgr(.Primary)}  x")
+    assert wide.starts_with("    ${PROMPT}▌ ") && wide.contains("\r\n    ${sgr(.Primary)}  x")
     assert wide.ends_with("\r\nreply")
     assert log.render(6, 8).starts_with("${PROMPT}▌ ")
+    assert log.render(10, 8) == wide
     log.push_prompt("ok")
-    assert log.render(6, 8).contains("\r\n${PROMPT}▌ ")
+    assert log.render(10, 8).contains("\r\n      ${PROMPT}▌ ")
+}
+
+test "prompt alignment uses the widest row and leaves room for the scrollbar" {
+    let log = Transcript.new()
+    log.push("", "before")
+    log.push_prompt("x\n👩‍💻e\u{301}")
+    let page = log.render_scrollable(9, 2)
+    assert page.starts_with("   ${PROMPT}▌ ") && page.contains("\r\n   ${sgr(.Primary)}  👩‍💻e\u{301}")
+    assert page.contains("\x1b[9G")
+    let full = log.render_scrollable(9, 3)
+    assert full.starts_with("before\r\n    ${PROMPT}▌ ")
+    assert log.render_scrollable(9, 2) == page
 }
 
 test "wide prose wraps by display cells while fenced code keeps the viewport width" {

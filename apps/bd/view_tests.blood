@@ -473,6 +473,20 @@ test "comfortable chrome, compact fallback, history updates and opt-in native fi
     }
 }
 
+test "new tasks, steering and queued messages all sit on the right" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "你好", false)
+        submit(mut app, "now", false)
+        submit(mut app, "next", true)
+        let rows = app.transcript.render_scrollable(20, 6).split("\r\n")
+        assert rows.len() == 3
+        assert rows[0].starts_with("${std.text.repeat(" ", 14)}\x1b[") && rows[0].contains("你好")
+        assert rows[1].starts_with("        \x1b[") && rows[1].contains("▌ steer  ")
+        assert rows[2].starts_with("      \x1b[") && rows[2].contains("▌ queued  ")
+    }
+}
+
 test "turn clock survives job transitions, respects motion preference and leaves history alone" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
         let app = sample_app()
