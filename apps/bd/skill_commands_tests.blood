@@ -36,7 +36,7 @@ test "only Enter on Trust adds project commands; Escape and Ctrl+C skip even wit
             let _ = frame(mut app, 100, 24)
             if !(key is .Enter) { chat_key(mut app, pins, .Down) }
             chat_key(mut app, pins, key)
-            assert app.screen is .Chat && !app.quit && app.skills.items.len() == 2
+            assert app.screen is .Chat && app.lifecycle is .Running && app.skills.items.len() == 2
             assert !app.skills.prompt().contains("project-only")
         }
         refresh_skills(mut app, mut pins, false, true)
@@ -253,10 +253,12 @@ test "recalling a deleted skill cannot invoke a surviving prefix match after rel
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
         schedule(mut app)
         std.sys.Fs.remove("${app.home}/.agents/skills/check/SKILL.md")?
-        write_private("${app.dir}/settings.json", std.json.encode(app.settings))?
+        save_login(app.dir, app.settings, fake_key())?
         submit(mut app, "/reload", false)
-        assert app.rescan_skills
-        refresh_skills(mut app, mut pins, false, true)
+        assert app.lifecycle is .Reload { .. }
+        let cwd = app.cwd.clone()
+        rebuild(mut app, mut pins, move cwd, true)
+        assert app.skill_commands.get_view(1) == .Some("/skill:check")
         assert app.skills.items.len() == 1 && app.skills.items[0].name == "check-workspace"
         for key in [tui.Key.Delete, .Text(""), .End] {
             on_key(mut app, .Up)

@@ -3,6 +3,8 @@ namespace bd
 @derive(Copy, Eq)
 priv enum Screen { Chat, Login, ApiKey, Callback, Models, Thinking, Settings, Threshold, Approval, Debug, Resumes, TrustSkills }
 
+priv enum Lifecycle { Running, Reload { settings: Settings }, ReviewingSkills, Quit }
+
 priv struct App {
     dir: str
     config_path: str
@@ -14,7 +16,6 @@ priv struct App {
     skill_commands: Map<u64, str> = Map.new()
     skill_sources: Vec<SkillSource> = []
     managing_trust: bool = false
-    rescan_skills: bool = false
     trust_offset: u64 = 0
     trust_next: Option<u64> = .None
     trust_decision: Option<SkillTrust> = .None
@@ -56,7 +57,7 @@ priv struct App {
     motion: bool = true
     working: str = ""
     streaming: str = ""
-    quit: bool = false
+    lifecycle: Lifecycle = .Running
 }
 
 priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {

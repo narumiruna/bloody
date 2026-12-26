@@ -1,0 +1,69 @@
+namespace bd
+
+priv fn bootstrap(dir: str, home: str, move settings: Settings, binding: Option<[u8; 32]>) -> App needs { std.sys.Env } {
+    let app = App { dir: dir.clone(), config_path: std.path.join(home, ".bd"), home: home.clone(), settings, binding }
+    app.file_links = std.sys.Env.var_non_empty("BD_FILE_LINKS") == .Some("1")
+    let density = std.sys.Env.var_non_empty("BD_DENSITY")
+    app.compact_ui = density == .Some("compact")
+    app.detailed_ui = density == .Some("detailed")
+    let theme = std.sys.Env.var_non_empty("BD_THEME") ?? "auto"
+    app.light = light_theme(theme, std.sys.Env.var_non_empty("COLORFGBG") ?? "")
+    if theme == "mint" { app.accent = "\x1b[38;2;115;217;176m" }
+    app.motion = std.sys.Env.var_non_empty("BD_REDUCED_MOTION").is_none() &&
+        std.sys.Env.var_non_empty("TERM") != .Some("dumb")
+    move app
+}
+
+// Validate before leaving the worker scope. A failed reload must not cancel
+// an in-flight summary or replace the pinned skill directories.
+priv fn request_reload(mut app: App) needs { std.sys.Fs } {
+    if app.session.queued() > 0 || app.session.pending_call(0).is_some() || app.compact.waiting {
+        return line(mut app, "  ! ", BUSY_COMMAND)
+    }
+    let next = load_settings(app.dir) catch {
+        StorageError.StorageBusy => return line(mut app, "  ! ", BUSY_MESSAGE)
+        e => return line(mut app, "  ! ", "Cannot reload settings. ${storage_message(e)} Settings unchanged.")
+    }
+    if next.provider != app.settings.provider {
+        return line(mut app, "  ! ", "Provider changed. Settings unchanged. Restart bd to use the new provider.")
+    }
+    let binding = saved_identity(app.dir, next.provider) catch {
+        e => return line(mut app, "  ! ", storage_message(e))
+    }
+    if binding != app.binding {
+        app.binding = .None
+        invalidate_compaction(mut app)
+        return line(mut app, "  ! ", storage_message(.LoginChanged))
+    }
+    app.lifecycle = .Reload { settings: move next }
+}
+
+priv fn rebuild(mut app: App, mut pins: coding_agent.SkillPins, move cwd: str, ask: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let .Reload { settings } = std.mem.replace(mut app.lifecycle, .Running) else { return }
+    let next = bootstrap(app.dir, app.home, move settings, app.binding)
+    let old = std.mem.replace(mut app, move next)
+    app.lifecycle = .ReviewingSkills
+    app.compact.epoch = old.compact.epoch + 1
+    app.session.history = move old.session.history
+    app.session.checkpoint = move old.session.checkpoint
+    app.session_ids = move old.session_ids
+    app.journal = move old.journal
+    app.skill_commands = move old.skill_commands
+    app.skill_sources = move old.skill_sources
+    app.transcript = move old.transcript
+    app.sent = move old.sent
+    app.editor = move old.editor
+    app.draft = move old.draft
+    app.history_offset = old.history_offset
+    app.reported = old.reported
+    if app.settings.debug && !old.settings.debug { log_event(mut app, .Enabled) }
+    initialize_project(mut app, mut pins, move cwd, false, ask)
+}
+
+priv fn initialize_project(mut app: App, mut pins: coding_agent.SkillPins, move cwd: str, trust: bool, ask: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    app.cwd = move cwd
+    app.branch = branch_name()
+    refresh_skills(mut app, mut pins, trust, ask)
+}

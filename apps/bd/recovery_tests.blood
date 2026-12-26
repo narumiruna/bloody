@@ -33,7 +33,7 @@ test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
                 for key in keyboard.feed("\x04") { on_key(mut app, key) }
             }
             save_session(mut app)
-            assert app.quit && !app.session.busy() && app.session.history.len() == 7
+            assert app.lifecycle is .Quit && !app.session.busy() && app.session.history.len() == 7
             let resumed = reopen(app.dir)
             assert resumed.session.next() is .Idle && resumed.journal.saved == 7
             let first = if between { "done" } else { agent.INTERRUPTED }
@@ -48,7 +48,7 @@ test "Ctrl+D during a tool and EOF between tools close only outstanding calls" {
             let size = resumed.journal.bytes
             on_key(mut resumed, .Eof)
             save_session(mut resumed)
-            assert resumed.quit && resumed.journal.bytes == size && resumed.journal.saved == 9
+            assert resumed.lifecycle is .Quit && resumed.journal.bytes == size && resumed.journal.saved == 9
         }
     }
 }

@@ -700,6 +700,8 @@ def skills_round(t):
     cwd = location(project / "src")
     t.start(cwd)
     t.expect("/login to sign in")
+    t.send("/reload\r")
+    t.expect("Settings reloaded")
     log = login_with_debug(t)
     t.close()
     assert b"bd -r " not in t.pending
@@ -730,9 +732,21 @@ def skills_round(t):
     t.respond(result(message("References checked")))
     t.expect("References checked")
 
+    journal, = (home / ".bd/sessions").glob("*.jsonl")
+    settings = home / ".bd/settings.json"
+    saved = settings.read_bytes()
+    settings.write_text("{}")
+    t.send("/reload\r")
+    t.expect("Invalid settings")
+    settings.write_bytes(saved)
     guide = skill(project_file, "Updated project summary", "smoke-body-updated")
     t.send("/reload\r")
     t.expect("Settings reloaded")
+    t.send("/reload\r")
+    t.expect("Settings reloaded")
+    t.expect("Settings reloaded")  # Both notices in the new frame.
+    assert t.proc.poll() is None and b"\x1b[?1049l" not in t.transcript[t.start_offset:]
+    assert list((home / ".bd/sessions").glob("*.jsonl")) == [journal]
     arguments = "smoke-args two words"
     command = f"/skill:project-guide {arguments}"
     t.send("/skill:proj")
@@ -923,7 +937,7 @@ def skills_round(t):
     (moved / ".agents/skills").rename(moved / "previous")
     replacement = moved / ".agents/skills/new/SKILL.md"
     skill(replacement, "Replacement project", "smoke-body-replaced")
-    t.send("/reload\r")
+    t.send(b"/reload\r" + DOWN + ENTER)
     t.expect(trust)
     t.expect(location(replacement.parent.parent))
     t.send(ENTER)
