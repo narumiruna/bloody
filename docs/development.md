@@ -33,13 +33,13 @@ Cold check and first call each start a fresh worker and include compilation. Res
 
 ## Why does CodeMode use its own interpreter?
 
-Blood 0.0.22 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2299) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/eval/interp.blood#L2762) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
+Blood 0.0.23 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2314) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2772) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
 
-The [compiler package](https://github.com/anomalyco/blood/blob/v0.0.22/compiler/package.blood) also requires capabilities the core does not have. To reproduce this boundary, run the following in a new, empty temporary directory with Blood 0.0.22. The final command should reject the dependency because it requires `.Net`.
+The [compiler package](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/package.blood) also requires capabilities the core does not have. To reproduce this boundary, run the following in a new, empty temporary directory with Blood 0.0.23. The final command should reject the dependency because it requires `.Net`.
 
 ```sh
-curl -fsSL https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.22 -o source.tar.gz
-tar xzf source.tar.gz --strip-components=1 blood-0.0.22/compiler blood-0.0.22/pkg/core blood-0.0.22/pkg/binfmt blood-0.0.22/pkg/diff blood-0.0.22/pkg/verify
+curl -fsSL https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.23 -o source.tar.gz
+tar xzf source.tar.gz --strip-components=1 blood-0.0.23/compiler blood-0.0.23/pkg/core blood-0.0.23/pkg/binfmt blood-0.0.23/pkg/diff blood-0.0.23/pkg/verify
 mkdir probe
 echo 'Workspace { members: ["compiler", "pkg/*", "probe"] }' > workspace.blood
 echo 'Package { name: "probe", caps: [], deps: [Dep { name: "blood" }] }' > probe/package.blood

@@ -32,7 +32,7 @@ test "model retries are bounded and distinguish a broken stream from a provider 
 }
 
 test "text failures identify the failed check without logging the reply or queued steer" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "private question", false)
         submit(mut app, "private steer", false)

@@ -303,7 +303,7 @@ The [example host](../pkg/host/worker.blood) enforces one five-second deadline a
 
 ## Run the CLI on WASI
 
-Blood 0.0.22 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
+Blood 0.0.23 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
 
 ```sh
 blood pkg fetch
