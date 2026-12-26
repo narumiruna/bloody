@@ -284,11 +284,19 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             if app.screen is .Chat && blocked_command(app, app.editor.text) {
                 return line(mut app, "  ! ", BUSY_COMMAND)
             }
-            reset_recall(mut app)
             app.suggestions.labels.clear()
             let text = app.editor.take()
-            if app.screen is .Chat { submit(mut app, prompt_text(text), key is .AltEnter) }
-            else { submit_secret(mut app, text.trim()) }
+            if app.screen is .Chat {
+                let prompt = prompt_text(text)
+                if prompt == "/reload" && app.history_offset > 0 {
+                    app.editor = std.mem.replace(mut app.draft, tui.Editor.new())
+                }
+                reset_recall(mut app)
+                submit(mut app, prompt, key is .AltEnter)
+            } else {
+                reset_recall(mut app)
+                submit_secret(mut app, text.trim())
+            }
         } else {
             // Editor keys insert, remove or move. No-op keys must not
             // reopen a dismissed completion menu.

@@ -25,17 +25,24 @@ test "reload rebuilds even with identical settings and no saved conversation" {
         let events = app.journal.unsaved.len()
         assert events > 0
         app.journal.failed = true
-        app.editor.apply(.Text("draft"))
+        on_key(mut app, .Text("draft"))
+        on_key(mut app, .Left)
         for _ in 0..2 {
             let epoch = app.compact.epoch
             app.compact.failures = 2
-            submit(mut app, "/reload", false)
+            on_key(mut app, .Up)
+            assert app.history_offset == 1
+            on_key(mut app, .Clear)
+            on_key(mut app, .Text("/reload"))
+            on_key(mut app, .Enter)
             let cwd = app.cwd.clone()
             rebuild(mut app, mut pins, move cwd, true)
             assert app.compact.epoch > epoch && app.compact.failures == 0
             assert app.session.history.len() == count && app.session.history[1] is .Message(m) && m.content == "in memory"
             assert app.editor.text == "draft" && app.journal.failed && app.journal.unsaved.len() == events
         }
+        on_key(mut app, .Text("!"))
+        assert app.editor.text == "draf!t"
     }
 }
 
