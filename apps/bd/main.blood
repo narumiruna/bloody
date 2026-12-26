@@ -245,6 +245,7 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
         }
         interactive = true
         if app.lifecycle is .ReviewingSkills {
+            report_status(mut app)
             render(mut app, terminal)?
             let _ = input(mut app, mut pins, mut terminal, false)?
             continue
