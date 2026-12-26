@@ -8,9 +8,10 @@ This workspace also contains [bd](#bd-terminal-coding-agent), a separate termina
 
 ## Quick start
 
-On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. Run these commands from the repository root:
+On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. From the repository root, fetch the dependencies pinned in `package.lock` before checking or building a fresh checkout:
 
 ```sh
+blood pkg fetch
 blood check
 blood build cli.main
 blood build host.main
@@ -310,6 +311,7 @@ The [example host](pkg/host/worker.blood) enforces one five-second deadline acro
 From the repository root:
 
 ```sh
+blood pkg fetch
 blood build bd.main
 ./bd
 ```
@@ -505,6 +507,7 @@ A reply can contain text, calls, or both. Keep assistant text in the history and
 Blood 0.0.22 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
 
 ```sh
+blood pkg fetch
 blood build cli.main
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
