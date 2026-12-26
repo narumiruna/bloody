@@ -7,6 +7,7 @@ if [ "$status" -ne 0 ]; then
     exit "$status"
 fi
 
-if printf '%s\n' "$output" | grep -Eq '(^|: )(warning|advice)(:|[[:space:]]|$)'; then
-    exit 1
-fi
+# Only grep's no-match status is clean. A match or a search error blocks the commit.
+scan=0
+printf '%s\n' "$output" | grep -Eq '(^|: )(warning|advice)(:|[[:space:]]|$)' || scan=$?
+[ "$scan" -eq 1 ]
