@@ -147,6 +147,8 @@ Run `/reload` to apply the whole file. A conflict, invalid key or unknown action
 - `!` attaches the command, status and bounded output as user-provided data to your next message, **not** a separate request. Esc detaches it before you send. Once sent, the data is part of model history and the plaintext journal, and may be summarized. Recalling the prompt does not attach the output again, even after `/resume`.
 - `!!` displays the result only in this terminal. bd excludes it from input history, model requests, summaries, the journal and debug logs.
 
+If space permits, the header shows the current Git branch. bd checks it again when a Bash command finishes or stops.
+
 Both modes start in the original project directory, with your permissions, no standard input, a 600-second timeout and a 2,000-line / 50 KiB output limit. Esc stops the process group. The command can still modify files outside the project or leave external logs. These confirmations do not change the Auto or YOLO policy for **model** tool calls.
 
 ### Activity and results

@@ -237,6 +237,7 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
 priv fn branch_name() -> str needs { std.sys.Process } {
     // Read only the ref; background status scans can invoke checkout-specific filters.
     let cmd = std.sys.argv_command(["/usr/bin/git", "symbolic-ref", "--quiet", "--short", "HEAD"])
+    cmd.stdout = .Capture
     cmd.timeout_ns = 250_000_000
     let result = std.sys.Process.run(cmd) ?? return ""
     tui.label(result.stdout.trim(), 32)

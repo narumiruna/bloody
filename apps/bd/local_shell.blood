@@ -123,6 +123,7 @@ priv fn run_shell(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd)
         }
     }
     app.working = ""
+    app.branch = branch_name()
     check_config(app)?
     report_status(mut app)
 }

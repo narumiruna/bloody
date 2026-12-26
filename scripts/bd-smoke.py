@@ -75,6 +75,8 @@ class Terminal:
         if cwd == "/mock/aliases":
             src = self.root / "aliases/src"
             mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
+        if (self.root / "mock-git").is_file():
+            mounts.extend(["--ro-bind", self.root / "mock-git", "/usr/bin/git"])
         if wsl:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
         self.proc = subprocess.Popen(
@@ -1055,6 +1057,35 @@ def shell_round(t):
         t.close()
     for artifact in (first, second, summary, resumed, journal.read_text(), log.read_text()):
         assert not any(s in artifact for s in ("shell-count", "private-result", "detached-output"))
+
+    # Simulate the Git ref without checking out or altering a repository.
+    git = t.root / "mock-git"
+    git.write_text("""#!/bin/sh
+case "$1" in
+    symbolic-ref) read -r branch < /mock/ref; echo "$branch" ;;
+    switch) echo "$2" > /mock/ref ;;
+    *) exit 1 ;;
+esac
+""")
+    git.chmod(0o700)
+    ref = t.root / "ref"
+    ref.write_text("before\n")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.start()
+    t.chat_frame("⎇ before")
+    review("!!", "git switch changed")
+    t.send(DOWN + ENTER)
+    t.chat_frame("⎇ changed", "Exit status: 0")
+    review("!!", "git switch interrupted; sleep 30")
+    t.send(DOWN + ENTER)
+    t.expect("Running Bash")
+    deadline = time.monotonic() + 5
+    while ref.read_text().strip() != "interrupted":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    t.send(ESC)
+    t.chat_frame("Bash stopped.", "⎇ interrupted")
+    t.close()
 
 
 def skill_request(t, *expected):
