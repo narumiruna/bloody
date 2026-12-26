@@ -5,7 +5,7 @@ test "streaming requests opt into SSE with the same tool and reasoning settings 
         for provider in providers() {
             let model = provider.model("gpt-6.1-sol")?
             let credential = if provider is .OpenAI { key() } else { oauth() }
-            let (req, _, _) = request(model, credential, [], functions(), false, .Some(.High), false, true, true)?
+            let (req, _, _) = request(model, credential, [], functions(), false, .Some(.High), .Parallel, true)?
             assert req.headers.contains("Accept: text/event-stream") && !req.headers.contains("Accept: application/json")
             assert curl_command(req.timeout_s).args.contains("--no-buffer")
             let body = std.json.Cursor.new(req.body)

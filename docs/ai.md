@@ -61,6 +61,14 @@ let input: Vec<ai.Item> = [.Message(ai.Message { role: .User, content: "Read REA
 let reply = ai.respond(model, credential, input, tools)?
 ```
 
+Use the same `ai.ToolMode` in `ai.fits(model, input, tools, effort, mode)` and `ai.respond(model, credential, input, tools, fit_history, effort, mode)`. This replaces the trailing `disable_tools` and `multiple_calls` flags:
+
+| Previous flags | Mode | Request |
+| --- | --- | --- |
+| Both omitted or `false, false` | `.Single` (default) | Request at most one tool call. |
+| `false, true` | `.Parallel` | Allow multiple tool calls. |
+| `true` with either value of the second flag | `.Disabled` | Keep tool definitions, prohibit calls and require the full history. |
+
 For incremental text on either provider, use `ai.respond_stream(model, credential, input, tools, effort, multiple_calls) { delta => … }`. The callback receives provisional text fragments, not tool arguments. Replace the preview with the returned `Completion.text` rather than appending it. Only the successful return value contains verified calls and usage.
 
 For more detail on a failed stream, use `ai.respond_stream_detailed` with the same arguments. It fails with `ai.StreamFailure` instead of `ai.Error`. The `error` field holds the original error. The optional `issue` field identifies a validation step, such as `.ToolCall`, `.Usage` or `.UnexpectedEnd`, without exposing the response body. If the transfer fails after a refusal or an explicit incomplete response, `error` keeps the transfer failure and `issue` records `.Refusal` or `.ProviderIncomplete`. Both functions send at most one request. The [bd retry policy](bd.md#model-request-retries) is separate from the library.

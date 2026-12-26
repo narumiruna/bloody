@@ -27,7 +27,6 @@ priv fn operation(job: Job) -> Operation {
 @derive(Copy)
 priv enum Outcome { Ok, Cancelled, Skipped, ToolError, StorageError, Provider(ai.Error) }
 
-@derive(Copy)
 priv struct Trace {
     operation: Operation
     started: u64 = 0
@@ -61,7 +60,7 @@ priv fn trace_reply(mut trace: Trace, reply: Reply) {
 }
 
 @derive(Copy)
-priv enum DebugEvent { Startup, Enabled, Start(Trace), Finish { trace: Trace, outcome: Outcome } }
+priv enum DebugEvent { Startup, Enabled, Start(view Trace), Finish { trace: view Trace, outcome: Outcome } }
 
 @derive(std.Json)
 priv struct DebugLine {

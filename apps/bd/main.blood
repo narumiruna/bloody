@@ -81,9 +81,9 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, project: std.os.Fd
     .None
 }
 
-priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>, retries: u64 = 0) needs { std.sys.Fs, std.sys.Clock } {
-    for i in 0..traces.len() {
-        let trace = traces[i]
+priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Finished>, retries: u64 = 0) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    for trace in move traces {
         if i > 0 { app.active = app.siblings.pop_front() }
         let outcome = if done.remove(i) is .Some(item) {
             if app.settings.debug {
@@ -99,6 +99,7 @@ priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>,
             receive(mut app, .Tool(coding_agent.ToolResult { output: agent.INTERRUPTED.clone(), status: .Interrupted }))
         } else { Outcome.Cancelled }
         log_event(mut app, .Finish { trace, outcome })
+        i += 1
     }
 }
 
@@ -187,11 +188,10 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
         if key.is_none() && jobs[0] is .Model { .. } && done.get_view(0) is .Some(item) && item.reply is .Error(failure) {
             let delay = retry_delay(failure, retries)
             if delay > 0 {
-                let trace = traces[0]
-                trace.duration_ms = .Some(item.duration_ms)
-                trace.issue = failure.issue
-                trace.retry_after_ms = .Some(delay * 1000)
-                log_event(mut app, .Finish { trace, outcome: .Provider(failure.error) })
+                traces[0].duration_ms = .Some(item.duration_ms)
+                traces[0].issue = failure.issue
+                traces[0].retry_after_ms = .Some(delay * 1000)
+                log_event(mut app, .Finish { trace: traces[0], outcome: .Provider(failure.error) })
                 retries += 1
                 let interrupt = wait_for_retry(mut app, mut pins, project, mut terminal, results, failure, retries, delay)?
                 if interrupt.is_some() { break move interrupt }
@@ -201,7 +201,7 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
                 continue
             }
         }
-        finish_jobs(mut app, traces, mut done, retries)
+        finish_jobs(mut app, move traces, mut done, retries)
         break move key
     }
     if jobs[0] is .Tool { call, .. } && call.name == "bash" { app.branch = branch_name() }
@@ -263,7 +263,7 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
             let background = fork {
                 loop {
                     let snapshot = jobs.recv() ?? break
-                    let _ = results.try_send(summarize(dir, snapshot))
+                    let _ = results.try_send(summarize(dir, move snapshot))
                 }
             }
             defer background.cancel()
@@ -286,14 +286,12 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
                     let trigger: CompactTrigger = if snapshot.ticket.manual { .Manual }
                         else if app.compact.waiting { .Capacity } else { .Threshold }
                     let trace = start_trace(mut app, .Compact(trigger))
-                    app.compact.trace = .Some(trace)
-                    let ticket = snapshot.ticket
-                    if jobs.try_send(move snapshot) is .Err(_) {
-                        finish_compaction(mut app, Summary { ticket, response: .None })
-                        app.compact.trace = .None
+                    if jobs.try_send(move snapshot) is .Err(.Full { item }) | .Err(.Closed { item }) {
+                        finish_compaction(mut app, Summary { ticket: item.ticket, response: .None })
                         log_event(mut app, .Finish { trace, outcome: .Cancelled })
                         continue
                     }
+                    app.compact.trace = .Some(trace)
                 }
                 if app.job.take() is .Some(job) {
                     run_job(mut app, mut pins, mut terminal, project, move job, results)?

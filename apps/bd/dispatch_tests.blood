@@ -136,7 +136,7 @@ test "exit preserves completed calls and rejects replies published after cancell
         let done: Map<u64, Finished> = Map.new()
         collect_replies(replies, mut done)
         let trace = Trace { operation: .Tool(.Read) }
-        finish_jobs(mut app, [trace, trace], mut done)
+        finish_jobs(mut app, [trace.clone(), trace], mut done)
         on_key(mut app, .Eof)
         save_session(mut app)
         assert app.quit && app.active.is_none() && app.siblings.is_empty()

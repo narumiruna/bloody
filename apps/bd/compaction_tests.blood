@@ -9,7 +9,7 @@ priv fn at_capacity(tokens: u64) -> App {
 }
 
 priv fn handoff_result(ticket: Ticket) -> Summary {
-    Summary { ticket, response: .Some(ai.Completion { text: "summary only", usage: .None }) }
+    Summary { ticket: ticket.clone(), response: .Some(ai.Completion { text: "summary only", usage: .None }) }
 }
 
 test "/compact works with auto compact off and only summarizes new history once" {
@@ -132,7 +132,7 @@ test "summary failure backs off without changing foreground state" {
     let app = at_capacity(163200)
     schedule(mut app)
     let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
-    finish_compaction(mut app, Summary { ticket: snapshot.ticket, response: .None })
+    finish_compaction(mut app, Summary { ticket: snapshot.ticket.clone(), response: .None })
     assert app.job.is_some() && app.session.busy() && app.session.generation() == 0
     let model = ai.Provider.OpenAI.model(app.settings.model)?
     app.compact.now = 29999999999
@@ -178,7 +178,7 @@ test "lock contention, rate limits and timeouts exhaust background retries witho
         defer std.sys.Fs.close_quiet(move lock)
         schedule(mut app)
         let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
-        let busy = summarize(app.dir, snapshot)
+        let busy = summarize(app.dir, move snapshot)
         assert busy.failure is .StorageError && busy.response.is_none()
         finish_compaction(mut app, move busy)
         let model = ai.Provider.OpenAI.model(app.settings.model)?

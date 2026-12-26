@@ -327,7 +327,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     out.push("\x1b[${row};1H")
     let field_cols = if framed { cols - 2 } else { cols }
     if extra > 0 { out.push(app.editor.multiline_field(field_cols, extra + 1, hint, framed)) }
-    else { out.push(app.editor.field(hidden, field_cols, placeholder, hint, framed)) }
+    else { out.push(app.editor.field(hidden, field_cols, placeholder, hint, if framed { .Framed } else { .Plain })) }
     out
 }
 
