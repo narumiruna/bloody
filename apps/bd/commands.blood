@@ -59,6 +59,7 @@ priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs
 
 priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock } {
     if text.is_empty() { return }
+    app.startup_notices = false
     app.transcript.follow()
     if text.starts_with("/") && (app.session.busy() || !app.working.is_empty() || app.job.is_some()) {
         line(mut app, "  ! ", "Finish the task or press Ctrl+C before using slash commands.")

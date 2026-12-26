@@ -9,6 +9,7 @@ priv struct App {
     binding: Option<[u8; 32]> = .None
     settings: Settings
     debug_warned: bool = false
+    startup_notices: bool = false
     skills: coding_agent.Skills = coding_agent.Skills.new()
     skill_commands: Map<u64, str> = Map.new()
     skill_roots: Vec<coding_agent.SkillRoot> = []

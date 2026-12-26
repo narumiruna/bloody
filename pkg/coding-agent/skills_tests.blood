@@ -152,6 +152,54 @@ test "a declined project nested in a personal skill gets neither a catalog entry
     }
 }
 
+test "a root replaced during consent cannot inherit its enclosing skill's access" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-replace") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let repo = "$home/.agents/skills/repo"
+            let project = "$repo/.agents/skills"
+            let config = "$home/.bd"
+            std.sys.Fs.create_dir("$home/project")?
+            fixture(repo, "description: Personal")?
+            fixture("$project/inner", "description: Original")?
+            std.sys.Fs.create_dir("$repo/.git")?
+            std.sys.Fs.create_dir("$repo/src")?
+            let roots = pins.discover("$repo/src", home, config)
+            let approved = load_skills(roots, config)
+            assert approved.items.len() == 2 && approved.prompt().contains("Original")
+            assert approved.expand("inner", "", config).is_ok()
+            std.sys.Fs.rename(project, "$repo/saved")?
+            fixture("$project/inner", "description: Replacement")?
+            let skills = load_skills(roots, config)
+            assert skills.items.len() == 1 && skills.prompt().contains("Personal")
+            assert !skills.prompt().contains("Replacement") && !skills.prompt().contains("Original")
+            for path in ["$project/inner/SKILL.md", "$repo/saved/inner/SKILL.md"] {
+                let args = "{\"path\":\"$path\"}"
+                assert skill_call(approved, home, "read", args)?.starts_with("Error:")
+                assert skill_call(skills, home, "read", args)?.starts_with("Error:")
+            }
+            assert skills.for_read(call("read", "{\"path\":\"$project/inner/new.md\"}"), .Yolo).is_none()
+        }?
+    }
+}
+
+test "manual-only skills retain failed-read guidance without a catalog" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-hidden") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let config = "$home/.bd"
+            fixture("$home/.agents/skills/private-guide", "description: Never advertised\ndisable-model-invocation: true")?
+            let skills = load_skills(pins.discover(home, home, config), config)
+            assert skills.expand("private-guide", "", config).is_ok()
+            let text = skills.prompt()
+            assert !text.contains("<available_skills>") && !text.contains("Never advertised") && !text.contains("private-guide")
+            assert text.contains("If reading fails, report it; do not bypass it with Bash.")
+        }?
+    }
+}
+
 test "the skill scan stops during enumeration and rejects a partial directory" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-budget") { path =>

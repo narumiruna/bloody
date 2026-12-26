@@ -37,6 +37,8 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
         if cols != app.cols || rows != app.rows {
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
+            // Input collected before a resize referred to the previous page.
+            if app.screen is .TrustSkills && events.contains(.Enter) { return }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.turn_start.is_some() {
@@ -84,7 +86,7 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
     let pending = std.sync.Mutex.new<str>("")
     defer { let _ = std.sync.Mutex.into_inner(move pending) }
     let dir = app.dir.clone()
-    let skill: Option<coding_agent.SkillRead> = if job is .Tool { call, approval } { app.skills.for_read(call, approval) } else { .None }
+    let skill: Option<coding_agent.Skill> = if job is .Tool { call, approval } { app.skills.for_read(call, approval) } else { .None }
     scope {
         let worker = fork { let _ = replies.try_send(work(job, project, dir, pending, skill)) }
         defer worker.cancel()

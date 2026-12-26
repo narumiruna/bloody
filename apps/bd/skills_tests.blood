@@ -118,6 +118,14 @@ test "a short terminal pages through project sources before Allow is actionable"
         assert first.contains("$repo/child/nested/.agents/skills") && first.contains("$repo/child/.agents/skills")
         assert first.contains("Next sources") && !first.contains("Allow")
         chat_key(mut app, .Down)
+        assert frame(mut app, cols, 6).contains("→ Next sources")
+        let larger = frame(mut app, cols, 7)
+        assert larger.contains("Allow for this process") && larger.contains("→ Skip")
+        chat_key(mut app, .Enter)
+        assert app.screen is .Chat && !app.skills.prompt().contains("Trusted")
+        refresh_skills(mut app, mut pins, false, true)
+        let _ = frame(mut app, cols, 6)
+        chat_key(mut app, .Down)
         chat_key(mut app, .Enter)
         chat_key(mut app, .Down)
         chat_key(mut app, .Enter)
@@ -140,8 +148,12 @@ test "a startup skill notice preserves the debug failure and Bash disclosures" {
         std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "broken")?
         app.debug_warned = true
         refresh_skills(mut app, mut pins, false, true)
-        assert app.transcript.contains(LOG_WARNING) && app.transcript.contains("No sandbox.")
-        assert app.transcript.contains("Invalid, unsafe or oversized skill")
+        let small = frame(mut app, 80, 3)
+        assert small.contains(LOG_WARNING) && small.contains("No sandbox.") && small.contains("outside the project")
+        let wide = frame(mut app, 100, 24)
+        assert wide.contains(LOG_WARNING) && wide.contains("No sandbox.") && wide.contains("Invalid, unsafe or oversized skill")
+        submit(mut app, "/unknown", false)
+        assert !app.startup_notices && frame(mut app, 100, 24).contains("Commands:")
     }
 }
 

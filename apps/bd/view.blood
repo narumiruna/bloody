@@ -31,7 +31,7 @@ priv fn progress(app: App, cells: u64) -> str {
 priv fn header(app: App, cells: u64) -> str {
     let state = if !app.working.is_empty() { tui.label(app.working, cells) }
         else if app.session.busy() { "Busy" }
-        else if app.debug_warned && app.transcript.is_empty() { LOG_WARNING }
+        else if app.debug_warned && (app.transcript.is_empty() || app.startup_notices) { LOG_WARNING }
         else { "Ready" }
     let history = app.transcript.scrolled()
     let right = if history {
@@ -243,7 +243,10 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
 }
 
 priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
-    if width != app.cols { app.trust_offset = 0 }
+    if app.screen is .TrustSkills && (width != app.cols || height_hint != app.rows) {
+        app.menu.index = 0
+        if width != app.cols { app.trust_offset = 0 }
+    }
     app.cols = width
     app.rows = height_hint
     let cols: u64 = if width == 0 { 80 } else { width }
@@ -259,7 +262,8 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         else { std.num.min(available, app.menu.labels.len() + 3) }
     let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
     let height = available - controls - count
-    let warning = if app.transcript.is_empty() { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
+    let welcome_notices = app.startup_notices && app.screen is .Chat && count == 0
+    let warning = if app.transcript.is_empty() || welcome_notices { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
     // Give the startup warning space before the header and footer, never the input.
     if app.screen is .Chat && count == 0 && height < warning.len() {
         top = 1
@@ -283,14 +287,20 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         app.progress_row = top + height
         out.push(progress(app, cells))
     }
+    // Keep the disclosures separate from scrollable startup diagnostics.
+    if top == 1 && app.debug_warned && !warning.is_empty() && warning[0].len() + 1 + LOG_WARNING.len() <= cells {
+        warning[0].push(" $LOG_WARNING")
+    }
+    let intro = if warning.is_empty() { 0 } else if welcome_notices { std.num.min(height, warning.len() + 1) } else { height }
+    height -= intro
     if app.file_links { app.transcript.file_links(app.cwd) }
     // Keep the sign-in URL soft-wrapped so it can be copied intact.
     let content = if app.screen is .Callback { app.transcript.render(cols, height) }
         else { app.transcript.render_scrollable(cols, height) }
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 { out.push("\x1b[2;1H$DIVIDER${std.text.repeat("─", cells)}$RESET") }
-    if height > 0 && !warning.is_empty() { out.push(welcome(warning, top, height, cells)) }
-    else { out.push("\x1b[${top};1H$content") }
+    if intro > 0 { out.push(welcome(warning, top, intro, cells)) }
+    if height > 0 { out.push("\x1b[${top + intro};1H$content") }
     let row = rows + 1 - controls - extra
     if !editing {
         out.push("\x1b[${row};1H${app.menu.render(cols, controls)}")

@@ -54,7 +54,11 @@ priv fn catalog_entry(skill: Skill) -> str {
 
 pub fn Skills.prompt(skills: Skills) -> str {
     let base = prompt()
-    if skills.catalog.is_empty() { return move base }
+    if skills.items.is_empty() { return move base }
+    if skills.catalog.is_empty() {
+        base.push("\n\nFor a manually selected skill, resolve references relative to its SKILL.md. If reading fails, report it; do not bypass it with Bash.")
+        return move base
+    }
     base.push("""
 
 

@@ -109,7 +109,7 @@ pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: s
 }
 
 pub fn Approval.execute_with_status(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
-    mut image: Option<ai.Image>, mut truncated: bool, skill: Option<SkillRead> = .None) -> str needs { std.sys.Fs, std.sys.Process } {
+    mut image: Option<ai.Image>, mut truncated: bool, skill: Option<Skill> = .None) -> str needs { std.sys.Fs, std.sys.Process } {
     image = .None
     truncated = false
     let args = arguments(call, approval) ?? return INVALID

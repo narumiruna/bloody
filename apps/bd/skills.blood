@@ -39,7 +39,7 @@ priv fn decide_skills(mut app: App, allow: bool) needs { std.sys.Fs, std.os.Libc
         update_percent(mut app)
     }
     let warnings = std.mem.take(mut app.skills.warnings)
-    if !warnings.is_empty() { disclose_startup_access(mut app) }
+    if app.transcript.is_empty() && !warnings.is_empty() { app.startup_notices = true }
     for warning in warnings { line(mut app, "  ! ", tui.single_line(warning)) }
 }
 
@@ -79,12 +79,4 @@ priv fn trust_page(mut app: App, cols: u64, rows: u64) -> str {
     }
     out.push(app.menu.render(cols, 4))
     move out
-}
-
-// A notice replaces the empty-chat welcome screen, including its disclosure.
-priv fn disclose_startup_access(mut app: App) {
-    if !app.transcript.is_empty() { return }
-    if app.debug_warned { line(mut app, "  ! ", LOG_WARNING) }
-    line(mut app, "  ! ", "Project files can be changed automatically.")
-    for text in bash_warning(app.settings.approval, 80, 2) { line(mut app, "  ! ", text) }
 }

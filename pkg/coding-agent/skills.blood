@@ -4,12 +4,19 @@ priv const SKILL_CHANGED: str = "Error: skill unavailable or changed. Use /reloa
 priv const HEADER_LIMIT: u64 = 16 * 1024
 priv const SKILL_LIMIT: u64 = 256 * 1024
 
+// A parent source must not grant access through another source. Only the
+// latter's own pinned identity can authorize its contents, even on reload.
+priv struct SkillSource {
+    root: SkillRoot
+    blocked: Vec<SkillRoot>
+}
+
 pub struct Skill {
     pub name: str
     pub description: str
     pub location: str
     priv manual: bool
-    priv root: SkillRoot
+    priv source: SkillSource
     priv directory: std.sys.FileId
     priv file: std.sys.Stat
     priv body: u64
@@ -19,7 +26,6 @@ pub struct Skills {
     pub items: Vec<Skill> = []
     pub warnings: Vec<str> = []
     priv catalog: str = ""
-    priv declined: Vec<SkillRoot> = []
 }
 
 pub fn Skills.new() -> Skills { Skills {} }
@@ -66,7 +72,7 @@ priv fn frontmatter(bytes: Vec<u8>, file_len: u64) -> Option<(yaml.Doc, u64)> {
     .None
 }
 
-priv fn index_skill(root: SkillRoot, path: str, dir: std.os.Fd, ids: [std.sys.FileId]) -> Option<Skill> needs { std.sys.Fs } {
+priv fn index_skill(source: SkillSource, path: str, dir: std.os.Fd, ids: [std.sys.FileId]) -> Option<Skill> needs { std.sys.Fs } {
     let location = "$path/SKILL.md"
     if !skill_path(location) { return .None }
     let directory = (std.sys.Fs.stat_fd(dir) ?? return .None).file_id() ?? return .None
@@ -87,7 +93,7 @@ priv fn index_skill(root: SkillRoot, path: str, dir: std.os.Fd, ids: [std.sys.Fi
         if length > 1024 || (c < 32 && c != '\n' && c != '\t' && c != '\r') || c == 127 { return .None }
     }
     let manual = if doc.get(top, "disable-model-invocation") is .Some(id) { doc.as_bool(id) ?? return .None } else { false }
-    .Some(Skill { name, description, location, manual, root: root.clone(), directory, file, body })
+    .Some(Skill { name, description, location, manual, source: source.clone(), directory, file, body })
 }
 
 priv fn Skills.warn(mut skills: Skills, message: str) {
@@ -135,7 +141,7 @@ priv fn skill_entries(dir: std.os.Fd, mut remaining: u64) -> Option<Vec<str>> ne
     .Some(move entries)
 }
 
-priv fn scan_skills(mut skills: Skills, root: SkillRoot, path: str, dir: std.os.Fd, ids: [std.sys.FileId], depth: u64, mut remaining: u64)
+priv fn scan_skills(mut skills: Skills, source: SkillSource, path: str, dir: std.os.Fd, ids: [std.sys.FileId], depth: u64, mut remaining: u64)
     needs { std.sys.Fs, std.os.Libc } {
     let entries = skill_entries(dir, mut remaining) ?? {
         skills.warn(if remaining == 0 { "Skill scan limit reached at $path." } else { "Cannot list skills in $path." })
@@ -146,38 +152,44 @@ priv fn scan_skills(mut skills: Skills, root: SkillRoot, path: str, dir: std.os.
         if name == "SKILL.md" {
             if depth == 0 { continue }
             if (try std.sys.Fs.lstat("${fd_path(dir)}/SKILL.md")) is .Ok(st) && st.kind == .File &&
-                index_skill(root, path, dir, ids) is .Some(skill) { skills.register(move skill) }
+                index_skill(source, path, dir, ids) is .Some(skill) { skills.register(move skill) }
             else { skills.warn("Invalid, unsafe or oversized skill: $path/SKILL.md.") }
         } else { children.push(name.clone()) }
     }
     children.sort()
     for name in children {
         if depth >= 16 || remaining == 0 { skills.warn("Skill scan limit reached at $path."); return }
-        if excluded(skills, "$path/$name") { continue }
+        if excluded(source, "$path/$name") { continue }
         let child = walk_dir(fd_path(dir), name, ids) ?? continue
         defer std.sys.Fs.close_quiet(move child)
-        scan_skills(mut skills, root, "$path/$name", child, ids, depth + 1, mut remaining)
+        scan_skills(mut skills, source, "$path/$name", child, ids, depth + 1, mut remaining)
     }
 }
 
-priv fn excluded(skills: Skills, path: str) -> bool {
-    for denied in skills.declined {
+priv fn excluded(source: SkillSource, path: str) -> bool {
+    for denied in source.blocked {
         if path == denied.path || std.path.is_under_in(.Posix, path, denied.path) { return true }
     }
     false
 }
 
 pub fn load_skills(roots: Vec<SkillRoot>, config_dir: str, declined: Vec<SkillRoot> = []) -> Skills needs { std.sys.Fs, std.os.Libc } {
-    let skills = Skills { declined: declined.clone() }
-    let ids = protected_ids(config_dir) ?? return Skills { warnings: ["Cannot check protected paths. Skills disabled."] }
-    for denied in declined { ids.push(denied.id) }
+    let skills = Skills {}
+    let protected = protected_ids(config_dir) ?? return Skills { warnings: ["Cannot check protected paths. Skills disabled."] }
     let remaining: u64 = 8192
     for root in roots {
         if remaining == 0 { skills.warn("Skill scan limit reached."); break }
-        if excluded(skills, root.path) { continue }
+        let source = SkillSource { root: root.clone(), blocked: declined.clone() }
+        for other in roots {
+            if other.id == root.id || std.path.is_under_in(.Posix, root.path, other.path) { continue }
+            source.blocked.push(other.clone())
+        }
+        if excluded(source, root.path) { continue }
+        let ids = protected.clone()
+        for blocked in source.blocked { ids.push(blocked.id) }
         let dir = open_skill_root(root, ids) ?? { skills.warn("Skill root changed: ${root.path}. Use /reload."); continue }
         defer std.sys.Fs.close_quiet(move dir)
-        scan_skills(mut skills, root, root.path, dir, ids, 0, mut remaining)
+        scan_skills(mut skills, source, root.path, dir, ids, 0, mut remaining)
     }
     move skills
 }
