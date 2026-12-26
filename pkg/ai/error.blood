@@ -35,6 +35,9 @@ pub enum StreamIssue {
     OutputItem
     ToolCall
     Text
+    TextPosition
+    TextOrder
+    TextMismatch
     FinalOutput
     EmptyOutput
     Usage

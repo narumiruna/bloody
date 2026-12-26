@@ -125,6 +125,8 @@ While idle, open **/settings → Debug mode**, select **On** and press Enter. Yo
 
 Model and tool events share a local `turn_id` for each user turn. Each attempt has its own `model.start` and `model.finish`. On failure, `retry_after_ms` gives the scheduled delay, if any. For validation failures, `issue` identifies the check that failed. For example, `error: "invalid_response"` with `issue: "tool_call"` means `bd` could not verify a tool call. The log does not include the response body.
 
+For streamed replies, `text` means `bd` could not read a text event. `text_position` means the message or part could not be identified, `text_order` means more text arrived for a completed part, and `text_mismatch` means a snapshot contradicted earlier text.
+
 A successful `model.finish` records `tool_calls`, the number proposed by the model (including zero), even if some never run. On `tool.finish`, `ranged` indicates a non-null read offset or limit, and `edit_count` counts requested replacements. For tools that return a result, `output_bytes` counts UTF-8 text before adding the `File contents:` label, plus any returned image bytes before base64 encoding. `truncated` means the tool cut output to fit its size limit, not just that a range was requested. Unavailable or inapplicable fields are omitted.
 
 Choose **Off** to stop writing. Other running instances keep their current setting until you run `/reload` or restart them. The log is not rotated or deleted automatically. After you stop logging in all instances, you can delete it. If `bd` cannot write the log, it warns you and continues. Use a regular file at mode `0600` with no symlinks or extra hard links.

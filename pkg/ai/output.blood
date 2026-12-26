@@ -113,6 +113,10 @@ priv struct Part {
     pending_snapshot: bool = false
 }
 
+// Each message can omit content indexes independently, even when interleaved.
+@derive(Copy)
+priv struct TextCursor { content: u64 = 0, text_done: bool = false }
+
 priv struct Stream {
     stage: StreamIssue = .Event
     parts: Map<Position, Part> = Map.new()
@@ -124,9 +128,8 @@ priv struct Stream {
     item_ids: Map<u64, str> = Map.new()
     item_indexes: Map<str, u64> = Map.new()
     output: u64 = 0
-    content: u64 = 0
+    cursors: Map<u64, TextCursor> = Map.new()
     anonymous_deltas: bool = true
-    text_done: bool = false
     previewing: bool = false
     preview: str = ""
     last_part: Position = Position { output: 0, content: 0 }
@@ -168,9 +171,13 @@ priv fn preview_text(mut stream: Stream, pos: Position, suffix: str) {
 }
 
 priv fn snapshot_part(mut stream: Stream, pos: Position, next: Part) fails { Error } {
-    if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count { fail .InvalidResponse }
+    if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count {
+        stream.stage = .TextPosition
+        fail .InvalidResponse
+    }
     let seen: u64 = 0
     if stream.parts.get_view(pos) is .Some(part) {
+        stream.stage = .TextMismatch
         check_snapshot(part, next.text)?
         if part.complete { return }
         seen = part.text.len()
@@ -180,19 +187,14 @@ priv fn snapshot_part(mut stream: Stream, pos: Position, next: Part) fails { Err
 }
 
 priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    stream.anonymous_deltas = false
     let index = doc.opt_u64("output_index")?
-    // Only a stream of anonymous deltas can span parts without identifying
-    // their boundaries. A completed snapshot always fixes those boundaries.
-    if kind != "response.output_text.delta" || index.is_some() ||
-       doc.opt_field("content_index")?.is_some() || doc.opt_field("item_id")?.is_some() {
-        stream.anonymous_deltas = false
-    }
     let output = index ?? stream.output
     if output == std.u64.MAX { fail .InvalidResponse }
     let arguments = kind.starts_with("response.function_call_arguments.")
     // Without an index a call after text starts a new item, unless this is a
     // repeated snapshot of a call we already saw.
-    if index.is_none() && (arguments || kind.starts_with("response.output_item.")) {
+    if index.is_none() {
         let id = if arguments { doc.opt_str("call_id")? } else { doc.field("item")?.opt_str("call_id")? }
         if arguments || id.is_some() {
             if stream.item_types.get_view(output) is .Some(tag) && tag != "function_call" { output += 1 }
@@ -205,55 +207,61 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
         update_arguments(mut stream, output, doc, kind == "response.function_call_arguments.delta")?
         return
     }
-    if kind == "response.output_item.done" || kind == "response.output_item.added" {
-        stream.stage = .OutputItem
-        let added = kind == "response.output_item.added"
-        let parts = output_item(mut stream, output, doc.field("item")?, added)?
-        for i in 0..parts.len() {
-            snapshot_part(mut stream, Position { output, content: i }, parts[i])?
-        }
-        if added { return }
-        stream.output = output + 1
-        stream.content = 0
-        stream.text_done = false
-        return
+    stream.stage = .OutputItem
+    let added = kind == "response.output_item.added"
+    let parts = output_item(mut stream, output, doc.field("item")?, added)?
+    for i in 0..parts.len() {
+        snapshot_part(mut stream, Position { output, content: i }, parts[i])?
     }
-    stream.stage = .Text
-    register_item(mut stream, output, "message", doc.opt_str("item_id")?)?
+    if !added { stream.output = output + 1 }
+}
+
+priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    stream.stage = .TextPosition
+    let id = doc.opt_str("item_id")?
+    let index = doc.opt_u64("output_index")?
+    let content = doc.opt_u64("content_index")?
+    // Only anonymous deltas can span parts without identifying their boundaries.
+    if kind != "response.output_text.delta" || index.is_some() || content.is_some() || id.is_some() {
+        stream.anonymous_deltas = false
+    }
+    // An explicit index must still agree with the item ID. Only infer a missing one.
+    let output = index ?? stream.output
+    if index.is_none() && id is .Some(key) { output = stream.item_indexes.lookup(key) ?? output }
+    if output == std.u64.MAX { fail .InvalidResponse }
+    register_item(mut stream, output, "message", move id)?
     if kind == "response.output_text.annotation.added" { return }
-    if kind == "response.content_part.added" {
-        let content = doc.u64_or("content_index", stream.content)?
-        if content == std.u64.MAX { fail .InvalidResponse }
-        let pos = Position { output, content }
-        let part = content_part(mut stream.stage, doc.field("part")?, true)?
-        snapshot_part(mut stream, pos, part)?
-        return
-    }
-    // Unindexed streams report parts consecutively. A content snapshot can
-    // immediately follow a text snapshot for the same part.
-    if stream.text_done && kind != "response.content_part.done" { stream.content += 1 }
-    let content = doc.u64_or("content_index", stream.content)?
-    if content == std.u64.MAX { fail .InvalidResponse }
-    let pos = Position { output, content }
-    stream.output = output
-    stream.content = content
-    stream.text_done = kind == "response.output_text.done"
+
+    // After text.done only content_part.done describes the same part. A new
+    // content_part.added must advance just like the first delta of a new part.
+    let cursor = stream.cursors.lookup(output) ?? TextCursor {}
+    if content is .Some(i) { cursor.content = i }
+    else if cursor.text_done && kind != "response.content_part.done" { cursor.content += 1 }
+    if cursor.content == std.u64.MAX { fail .InvalidResponse }
+    let pos = Position { output, content: cursor.content }
+    cursor.text_done = kind == "response.output_text.done"
+    stream.stage = .Text
     if kind == "response.output_text.delta" {
-        if stream.message_sizes.contains(output) { fail .InvalidResponse }
-        let part = stream.parts.take_or(pos, Part {})
-        if part.complete { fail .InvalidResponse }
         let delta = doc.field("delta")?.as_str()?
+        let part = stream.parts.take_or(pos, Part {})
+        if part.complete || stream.message_sizes.contains(output) {
+            stream.stage = .TextOrder
+            fail .InvalidResponse
+        }
         preview_text(mut stream, pos, delta)
         part.text.push(delta)
         stream.parts.insert(pos, move part)
-    } else if stream.text_done {
+    } else if cursor.text_done {
         let complete = snapshot_complete(mut stream.stage, doc, false)?
         snapshot_part(mut stream, pos, Part { text: doc.field("text")?.as_str()?, complete })?
     } else {
-        let part = content_part(mut stream.stage, doc.field("part")?, false)?
+        let added = kind == "response.content_part.added"
+        let part = content_part(mut stream.stage, doc.field("part")?, added)?
         snapshot_part(mut stream, pos, part)?
-        stream.content += 1
+        if !added { cursor.content += 1 }
     }
+    stream.output = output
+    stream.cursors.insert(output, cursor)
 }
 
 priv fn streamed_text(stream: Stream) -> str fails { Error } {
@@ -298,7 +306,9 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
     if stream.result.is_some() { stream.stage = .EventOrder; fail .InvalidResponse }
     if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
        kind == "response.content_part.added" || kind == "response.output_text.annotation.added" ||
-       kind == "response.content_part.done" || kind == "response.output_item.done" || kind == "response.output_item.added" ||
+       kind == "response.content_part.done" {
+        update_text(mut stream, doc, kind)?
+    } else if kind == "response.output_item.done" || kind == "response.output_item.added" ||
        kind == "response.function_call_arguments.delta" || kind == "response.function_call_arguments.done" {
         update_output(mut stream, doc, kind)?
     }
