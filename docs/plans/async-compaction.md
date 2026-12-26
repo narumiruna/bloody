@@ -99,6 +99,6 @@ commit(valid reply) = cp ← (b, summary); generation += 1
 - [ ] **接續品質**：以固定對話樣本比較未壓縮、一次及連續五次壓縮後的下一步。人工核對 60% 等精確限制、最新更正、未解決錯誤與停止條件；不得把提議當授權、把寫入成功當測試通過或重做已完成工作。記錄遺漏與誤述，不只看壓縮率。
 - [x] **摘要請求隔離**：以假 transport 驗證快照完整、提示只附在背景請求末尾、超限不截斷提交；遇到含指令的工具輸出、空摘要或模型返回 calls 時，不執行工具，無效結果不替換 checkpoint。
 - [x] 固定假時鐘與假 worker：59% 不啟動、60% 只啟動一次，失敗退避、關閉、設定往返與舊檔預設皆可驗證。
-- [x] 控制完成順序：摘要早於或晚於前景 reply、零增量、工具執行中、steering、Ctrl+C、`/new`、`/resumes`、過期結果及重複提交。確認每次請求 call/output 閉合、增量無遺失或重複。
+- [x] 控制完成順序：摘要早於或晚於前景 reply、零增量、工具執行中、steering、Ctrl+C、`/new`、`/resume`、過期結果及重複提交。確認每次請求 call/output 閉合、增量無遺失或重複。
 - [x] 模擬超大工具輸出、圖片 byte 限制、背景鎖競爭、限流與超時；確認前景不因背景錯誤停止，容量不足時可取消等待。
 - [x] 重啟後比對原始 transcript、有效輸入、journal 游標與舊版會話。執行 `blood check`、`blood build cli.main`、`blood build host.main`、`blood test`。另以 `blood build bd.main`、`python3 scripts/bd-smoke.py` 離線驗證前景與摘要請求交錯完成。

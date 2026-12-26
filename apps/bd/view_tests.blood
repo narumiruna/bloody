@@ -5,7 +5,7 @@ test "full screen keeps the header and prompt pinned, reflows on resize and hide
     app.cwd = "/tmp/demo\x1b[99J\nunsafe"
     let start = frame(mut app, 90, 24)
     assert start.contains("bd  /tmp/demo␛[99J↵unsafe") && start.contains("● Ready")
-    assert start.contains("/resumes   Continue a session") && start.contains("Project files can be changed automatically")
+    assert start.contains("/resume    Continue a session") && start.contains("Project files can be changed automatically")
     assert start.contains("\x1b[23;1H") && start.contains("\x1b[24;1H")
     assert start.contains("gpt-5.4") && start.ends_with("\x1b[5G\x1b[?25h")
     line(mut app, "  bd  ", "first\nsecond\nthird\nfourth\nlast")
@@ -29,7 +29,7 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
-        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/compact", "/new"]
+        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"]
         on_key(mut app, .Up)
         assert frame(mut app, 50, 4).contains("→ /new")
         on_key(mut app, .Down)

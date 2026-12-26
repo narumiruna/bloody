@@ -10,7 +10,7 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
-    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/compact", "/new"] {
+    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
 }
@@ -31,13 +31,13 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
                 if app.detailed_ui { app.transcript.toggle_tools() }
                 app.sent.clear()
             }
-            "/resumes" => resume_menu(mut app)
+            "/resume" => resume_menu(mut app)
             "/reload" => reload_settings(mut app)
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resumes  /compact  /new")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new")
         }
         return
     }

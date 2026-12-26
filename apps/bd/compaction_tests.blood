@@ -288,7 +288,7 @@ test "checkpoint journal cursor is independent of raw history and replay hides t
         let _ = resumed.job.take()
         receive(mut resumed, .Model(ai.Completion { text: "old chat", usage: .None }))
         schedule(mut resumed)
-        submit(mut resumed, "/resumes", false)
+        submit(mut resumed, "/resume", false)
         on_key(mut resumed, .Enter)
         assert resumed.compact.active.is_none() && resumed.compact.epoch != stale.ticket.epoch
         finish_compaction(mut resumed, handoff_result(stale.ticket))
