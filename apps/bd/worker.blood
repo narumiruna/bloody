@@ -102,14 +102,15 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
         .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
             if result.status == .Error && display.tool != "Read" { app.action_failed = true }
-            let outcome = completed(mut app.transcript, display, result.output, result.status, result.truncated)
+            let output = coding_agent.text_output(result.status, move result.output)
+            let outcome = completed(mut app.transcript, display, output, result.status, result.truncated)
             if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
                 let _ = app.changed.insert(display.file.clone())
             }
-            if move result.image is .Some(image) { app.session.image_result(move result.output, move image) }
+            if move result.image is .Some(image) { app.session.image_result(move output, move image) }
             else {
                 if !app.journal.failed { app.journal.results.push_back(ResultInfo { status: result.status, truncated: result.truncated, at: app.session.history.len() }) }
-                app.session.result(move result.output)
+                app.session.result(move output)
             }
             outcome
         }

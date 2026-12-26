@@ -49,7 +49,7 @@ test "parallel file groups respect normalized targets and categories; ordered re
                 assert input[2 + i] is .Call(c) && input[10 + i] is .Output { call_id, .. } && call_id == c.call_id
             }
             assert input[14] is .Output { output, .. } && output.starts_with("Error:")
-            assert input[15] is .Output { output: "Error: sample", .. }
+            assert input[15] is .Output { output: "File contents:\nError: sample", .. }
             assert input[16] is .Output { output: "new", .. }
             assert input[17] is .Output { output: "Skipped: the user changed the task.", .. }
             assert input[18] is .Message(m) && m.content == "stop here"
@@ -191,7 +191,7 @@ test "session replay keeps typed read status even for literal failure text" {
         let resumed = reopen(app.dir)
         let view = frame(mut resumed, 80, 24)
         assert view.contains("✓${DIM} Read notes") && !view.contains("! Read notes")
-        assert resumed.session.history[3] is .Output { output: "Error: literal", .. }
+        assert resumed.session.history[3] is .Output { output: "File contents:\nError: literal", .. }
         let legacy = std.json.decode<SessionEntry>(r#"{"type":"output","call_id":"r","output":"plain"}"#)?
         assert legacy is .Output { status: .None, truncated: false, .. }
     }

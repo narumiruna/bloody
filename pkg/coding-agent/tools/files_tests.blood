@@ -70,7 +70,15 @@ test "read and edit reject directories and invalid UTF-8; only edits reject over
             assert run(root, "write", r#"{"path":"f","content":"bad"}"#).starts_with("Error: ")
             std.sys.Fs.remove(path)?
             std.sys.write_text(path, "Error: diagnostic")?
-            assert run(root, "read", read) == "Error: diagnostic"
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let typed = Approval.Yolo.run(call("read", read), project, "$root/.bd")
+            assert typed.status == .Ok && typed.output == "Error: diagnostic"
+            assert run(root, "read", read) == "File contents:\nError: diagnostic"
+            let exact = "Error:${std.text.repeat("x", OUTPUT_LIMIT - 6)}"
+            std.sys.write_text(path, exact)?
+            let page = run(root, "read", read)
+            assert page.len() <= OUTPUT_LIMIT && page.contains("truncated") && page.contains("\nError:")
             std.sys.Fs.write(path, [255])?
             assert run(root, "read", read).starts_with("Error: ")
             assert run(root, "edit", edit).starts_with("Error: ")

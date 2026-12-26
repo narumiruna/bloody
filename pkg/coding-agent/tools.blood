@@ -16,6 +16,14 @@ pub struct ToolResult {
     pub image: Option<ai.Image> = .None
 }
 
+priv const FILE_LABEL: str = "File contents:\n"
+
+/// String-only consumers cannot distinguish a literal diagnostic from a failure.
+pub fn text_output(status: ToolStatus, move output: str) -> str {
+    if status == .Ok && output.starts_with("Error:") { return "$FILE_LABEL$output" }
+    move output
+}
+
 priv fn failed(move output: str) -> ToolResult { ToolResult { status: .Error, output } }
 priv fn interrupted() -> ToolResult { ToolResult { status: .Interrupted, output: "Interrupted." } }
 
@@ -133,7 +141,7 @@ pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: s
     mut image: Option<ai.Image>) -> str needs { std.sys.Fs, std.sys.Process } {
     let result = approval.run(call, project, config_dir)
     image = move result.image
-    move result.output
+    text_output(result.status, move result.output)
 }
 
 pub fn Approval.run(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str) -> ToolResult needs { std.sys.Fs, std.sys.Process } {

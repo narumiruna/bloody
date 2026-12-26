@@ -100,7 +100,9 @@ priv fn read_file(fd: std.os.Fd, size: u64, args: Map<str, str>) -> ToolResult n
     let header = if ranged { "Lines $offset–$last of $total\n" } else { "" }
     let length = page.end - page.start
     let bytes = std.sys.Fs.read_exact_at(fd, page.start, std.num.min(length, OUTPUT_LIMIT))?
-    if count <= LINE_LIMIT && length + header.len() <= OUTPUT_LIMIT {
+    // Reserve framing only for raw text that needs a label on export.
+    let label = if !ranged && bytes.len() >= 6 && bytes[..6] == b"Error:" { FILE_LABEL.len() } else { 0 }
+    if count <= LINE_LIMIT && length + header.len() + label <= OUTPUT_LIMIT {
         let text = std.text.from_utf8_slice(bytes) ?? return failed(INVALID_TEXT.clone())
         return ToolResult { output: "$header$text" }
     }
