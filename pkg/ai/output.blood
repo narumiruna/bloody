@@ -47,6 +47,9 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
     let text: Vec<Part> = []
     while parts.next_elem()? is .Some(part) { text.push(content_part(mut stream.stage, part, !complete)?) }
     if complete {
+        if stream.last_annotation.remove(index) is .Some(i) && i >= text.len() {
+            fail position_error(mut stream, .ContentOutOfRange)
+        }
         let extra = Position { output: index, content: text.len() }
         if !stream.anonymous_deltas && stream.parts.contains(extra) { fail .InvalidResponse }
         if stream.message_sizes.lookup(index) is .Some(count) && count != text.len() { fail .InvalidResponse }
@@ -90,8 +93,16 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
     }
     // Fall back to the stream only when there are no terminal output items.
     // An explicit message with no parts is still a snapshot to reconcile.
-    if index == 0 { text = streamed_text(stream)? }
-    else if !stream.anonymous_deltas {
+    if index == 0 {
+        // With no terminal snapshot, the streamed parts must cover every annotation.
+        for output in stream.last_annotation.keys_view() {
+            let content = stream.last_annotation.lookup(output) ?? fail .InvalidResponse
+            if !stream.parts.contains(Position { output, content }) {
+                fail position_error(mut stream, .ContentOutOfRange)
+            }
+        }
+        text = streamed_text(stream)?
+    } else if !stream.anonymous_deltas {
         if index != stream.item_types.len() || matched != stream.parts.len() { fail .InvalidResponse }
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
     if !stream.pending_items.is_empty() { fail .Incomplete }
@@ -127,6 +138,7 @@ priv struct Stream {
     pending_items: Set<u64> = Set.new()
     open_messages: Set<u64> = Set.new()
     message_sizes: Map<u64, u64> = Map.new()
+    last_annotation: Map<u64, u64> = Map.new()
     item_types: Map<u64, str> = Map.new()
     item_ids: Map<u64, str> = Map.new()
     item_indexes: Map<str, u64> = Map.new()
@@ -257,10 +269,15 @@ priv fn text_position(mut stream: Stream, doc: std.json.Cursor, kind: str) -> Op
     let output = text_output(stream, index, id)?
     register_item(mut stream, output, "message", move id) ?? fail .ItemConflict
     if kind == "response.output_text.annotation.added" {
-        if content is .Some(i) && stream.message_sizes.lookup(output) is .Some(count) && i >= count {
-            fail .ContentOutOfRange
+        // Only the highest referenced part is needed to check the eventual size.
+        // An annotation does not advance the text cursor.
+        let i = content ?? 0
+        if stream.message_sizes.lookup(output) is .Some(count) {
+            if i >= count { fail .ContentOutOfRange }
+        } else {
+            let prior = stream.last_annotation.lookup(output) ?? 0
+            stream.last_annotation.insert(output, std.num.max(prior, i))
         }
-        // An annotation identifies a message but does not advance its text cursor.
         return .None
     }
 

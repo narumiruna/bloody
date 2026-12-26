@@ -75,7 +75,9 @@ For more detail on a failed stream, use `ai.respond_stream_detailed` with the sa
 
 For text placement failures, `ai.respond_stream_with_diagnostics` takes the same arguments and fails with `ai.StreamDiagnostic`. It preserves `error` and `issue` and adds an optional `position_reason` for `.TextPosition`: `.InvalidField`, `.NoUniqueMessage`, `.UnknownItem`, `.ItemConflict` or `.ContentOutOfRange`. All three functions send at most one request. The [bd retry policy](bd.md#model-request-retries) is separate from the library.
 
-A text event's explicit output index must agree with its item ID and type. Without an index, a known ID identifies the message. If both fields are absent, the parser uses the only open message, excluding reasoning, calls and completed messages. It rejects ambiguous positions and invalid fields rather than guessing. Text deltas can still start a stream without any item events.
+A text event's explicit output index must agree with its item ID and type. Without an index, a known ID identifies the message. If both fields are absent, the parser uses the only open message, excluding reasoning, calls and completed messages. It rejects ambiguous positions and invalid fields rather than guessing. Text deltas can still start a stream without any item events. An annotation must refer to a part that exists when the message is complete.
+
+After a position error, the parser publishes no further text and cannot return a successful completion. It still checks later events for an explicit refusal or provider stop so callers can avoid retrying those requests.
 
 For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:
 

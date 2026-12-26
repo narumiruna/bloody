@@ -11,21 +11,44 @@ priv struct Events {
     scanned: u64 = 0
 }
 
+priv fn parse_event(mut stream: Stream, name: str, data: str) fails { Error } {
+    try { event(mut stream, name, data)? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+priv fn feed_event(mut stream: Stream, name: str, data: str) fails { Error } {
+    if stream.position_reason.is_none() {
+        parse_event(mut stream, name, data) catch {
+            Error.InvalidResponse if stream.position_reason.is_some() => return
+            _ => ?
+        }
+        return
+    }
+    // The reply is already invalid. Check later events in isolation only for
+    // provider stops: no text, calls or completion can reenter the stream.
+    let probe = Stream {}
+    let .Err(stop) = try parse_event(mut probe, name, data) else { return }
+    if stop is .Refused | .ResponseFailed || (stop is .Incomplete && probe.stage == .ProviderIncomplete) {
+        stream.stage = probe.stage
+        stream.position_reason = .None
+        fail stop
+    }
+}
+
 priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
     while e.scanned < raw.len() {
         let lf = std.bytes.find_byte(raw, e.scanned, raw.len(), 10)
         if lf == raw.len() { e.scanned = lf; return }
         let end = if lf > e.start && raw[lf - 1] == 13 { lf - 1 } else { lf }
-        e.stream.stage = .Encoding
+        if e.stream.position_reason.is_none() { e.stream.stage = .Encoding }
         let line = std.text.from_utf8_slice(raw[e.start..end]) ?? fail .InvalidResponse
         e.start = lf + 1
         e.scanned = e.start
         if line.is_empty() {
             if !e.data.is_empty() || !e.name.is_empty() {
-                try { event(mut e.stream, e.name, e.data)? } catch {
-                    std.json.Bad { .. } => fail .InvalidResponse
-                    _ => ?
-                }
+                feed_event(mut e.stream, e.name, e.data)?
                 e.name = ""
                 e.data = ""
             }
@@ -39,6 +62,7 @@ priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
 }
 
 priv fn finish_events(mut e: Events, body: [u8]) -> Completion fails { Error } {
+    if e.stream.position_reason.is_some() { fail .InvalidResponse }
     e.stream.stage = .UnexpectedEnd
     if e.start != body.len() {
         std.bytes.validate_utf8(body[e.start..body.len()]) ?? { e.stream.stage = .Encoding; fail .InvalidResponse }
@@ -89,5 +113,5 @@ priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Com
         }
     }
     if failure is .Some(error) { fail stream_failure(error, events.stream.stage, events.stream.position_reason) }
-    finish_events(mut events, bytes.view_of()) catch { e => fail stream_failure(e, events.stream.stage) }
+    finish_events(mut events, bytes.view_of()) catch { e => fail stream_failure(e, events.stream.stage, events.stream.position_reason) }
 }

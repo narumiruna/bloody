@@ -105,6 +105,52 @@ test "ambiguous positions cannot turn a provider decision into a retryable failu
     }
 }
 
+test "a position failure blocks further output but not a subsequent provider stop" {
+    let bad = "${open_message(0, "m")}${open_message(1, "n")}${sse(OK_DELTA)}"
+    let late = sse(r#"{"type":"response.output_text.delta","output_index":0,"delta":"late"}"#)
+    let end = terminal(completed(CALL_ITEM))
+    let raw = "$bad$late$end"
+    let events = Events { stream: Stream { previewing: true } }
+    assert (try split_stream(mut events, raw)) is .Err(.InvalidResponse)
+    assert events.stream.preview.is_empty() && events.stream.result.is_none()
+    assert events.stream.position_reason == .Some(.NoUniqueMessage)
+    let fixtures: Vec<(str, Error, StreamIssue)> = [
+        (sse(r#"{"type":"response.refusal.delta"}"#), .Refused, .Refusal),
+        (sse(r#"{"type":"response.incomplete"}"#), .Incomplete, .ProviderIncomplete),
+        (terminal(r#"{"status":"cancelled"}"#), .Incomplete, .ProviderIncomplete),
+        (sse(r#"{"type":"response.content_part.done","part":{"type":"refusal"}}"#), .Refused, .Refusal)
+    ]
+    provide { std.sys.SystemProcess } {
+        let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
+        for (stop, expected, issue) in fixtures {
+            let stopped = "$bad$late$stop"
+            assert (try parse_stream(stopped)) is .Err(e) && e == expected
+            let split = Events { stream: Stream { previewing: true } }
+            assert (try split_stream(mut split, stopped)) is .Err(e) && e == expected
+            assert split.stream.preview.is_empty() && split.stream.result.is_none()
+            let dropped = try stream_curl(disconnect, stopped) { _ => assert false }
+            assert dropped is .Err(f) && f.error == .TransportFailed && f.issue == .Some(issue) && f.position_reason.is_none()
+        }
+    }
+}
+
+test "an inferred annotation must reference a part confirmed by the final message" {
+    let prefix = reasoning_prefix()
+    let extra = sse(r#"{"type":"response.output_text.annotation.added","content_index":1,"annotation":{}}"#)
+    let valid = extra.replace("index\":1", "index\":0")
+    let end = terminal(completed("$REASONING,$OK_MESSAGE,$CALL_ITEM"))
+    let done = item_done(1, OK_MESSAGE)
+    for tail in [end.clone(), "$done$end"] {
+        reject_stream("$prefix$extra$valid$tail", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+    }
+    let raw = "$prefix$valid${sse(OK_DELTA)}$end"
+    let events = Events { stream: Stream { previewing: true } }
+    let reply = split_stream(mut events, raw)?
+    assert events.stream.preview == "ok" && reply.text == "ok" && reply.calls == [read_call()]
+    let call = item_done(1, CALL_ITEM)
+    reject_stream("$extra$call${terminal(completed(""))}", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+}
+
 test "a text event needs a unique open message even without preceding item snapshots" {
     let a = sse(r#"{"type":"response.output_text.delta","output_index":0,"delta":"A"}"#)
     let b = sse(r#"{"type":"response.output_text.delta","output_index":1,"delta":"B"}"#)

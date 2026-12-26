@@ -476,7 +476,8 @@ def position_round(t, log):
     t.send("position-private refusal\r")
     t.request()
     refusal = event("content_part.done", part={"type": "refusal", "refusal": "position-private-refusal"})
-    t.respond((opened(0) + opened(1) + refusal).decode())
+    t.chunk(opened(0) + opened(1) + event("output_text.delta", delta="position-private-ambiguous"))
+    t.respond(refusal.decode())
     t.expect("The model declined this request")
     t.close()
     last = check_debug_log(log)[-1]
