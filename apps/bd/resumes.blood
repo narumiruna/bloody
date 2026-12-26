@@ -83,6 +83,7 @@ priv struct ReviewInput {
 
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
+    results: std.VecDeque<ResultInfo> = std.VecDeque.new()
     inputs: Vec<ReviewInput> = []
     steers: std.VecDeque<u64> = std.VecDeque.new()
     followups: std.VecDeque<u64> = std.VecDeque.new()
@@ -175,8 +176,11 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             pending.push_back(call_id.clone())
             session.history.push(.Call(ai.Call { call_id, name, arguments }))
         }
-        .Output { call_id, output } => {
+        .Output { call_id, output, status, truncated } => {
             if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
+            if status is .Some(kind) {
+                recovery.results.push_back(ResultInfo { at: session.history.len(), status: kind, truncated })
+            }
             session.history.push(.Output { call_id, output })
         }
         .ImageOutput { call_id, output, image } => {
@@ -196,8 +200,8 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
     let tools: std.VecDeque<Activity> = std.VecDeque.new()
-    for item in session.history {
-        match item {
+    for index in 0..session.history.len() {
+        match session.history[index] {
             .Message(msg) => {
                 if msg.role == .User {
                     sent.push(msg.content.clone())
@@ -212,7 +216,19 @@ priv fn resume_chat(mut app: App, index: u64) needs { std.sys.Fs } {
             }
             .Output { output, .. } | .ImageOutput { output, .. } => {
                 let tool = tools.pop_front() ?? Activity { tool: "Tool", literal: "Tool" }
-                completed(mut transcript, tool, output)
+                if recovery.results.front() is .Some(r) && r.at == index {
+                    completed(mut transcript, tool, output, r.status, r.truncated)
+                    let _ = recovery.results.pop_front()
+                } else {
+                    // Only older journals and synthetic skips lack worker metadata.
+                    let status: coding_agent.ToolStatus = if output == agent.INTERRUPTED { .Interrupted }
+                        else if output.starts_with("Error:") { .Error }
+                        else if output == SKIP_FAILED || output == "Skipped: the user changed the task." ||
+                            output == "Skipped: insufficient context for more tool results." ||
+                            (tool.tool == "Bash" && output.starts_with("Skipped by model: ")) { .Skipped }
+                        else { .Ok }
+                    completed(mut transcript, tool, output, status, output.starts_with("Warning:") || output.contains("\n[output truncated: middle omitted]\n"))
+                }
             }
         }
     }

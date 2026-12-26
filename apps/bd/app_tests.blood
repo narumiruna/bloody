@@ -81,7 +81,7 @@ test "YOLO and project files run without a menu and return one result per call" 
             schedule(mut app)
             assert app.screen is .Chat
             assert app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == id
-            receive(mut app, .Tool { output: "ok" })
+            receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
             assert app.session.history[app.session.history.len() - 1] is .Output { call_id, .. } && call_id == id
         }
         schedule(mut app)
@@ -216,7 +216,7 @@ test "only replies render Markdown; queued input survives the running Bash previ
         assert running.contains(preview) && running.contains("**文字**") && running.contains("\x1b[1m文字$RESET")
         submit(mut app, "queued message", true)
         assert frame(mut app, 100, 20).contains(preview)
-        assert receive(mut app, .Tool { output: "Error: **文字**" }) is .ToolError
+        assert receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: **文字**", status: .Error })) is .ToolError
         let done = frame(mut app, 100, 20)
         assert !done.contains(preview) && done.contains("queued message") && done.contains("Error: **文字**")
         assert !done.contains("✓") && !done.contains("Completed")
@@ -265,7 +265,7 @@ test "read passes original image bytes through the worker to the next model requ
         std.r#test.with_temp_dir("bd-image") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
-            let bytes: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 255]
+            let bytes = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", .Standard)?
             std.sys.Fs.write("$root/screenshot", bytes)?
             let app = sample_app()
             submit(mut app, "inspect screenshot", false)
@@ -410,15 +410,18 @@ test "semantic activities accept only simple inspection words and known switches
     assert activity_row(display, true).label == "Bash · Check package names"
     let log = tui.Transcript.new()
     completed(mut log, display, "Exit status: 0\nfile")
-    completed(mut log, display, "Error: exit status: 1\nfailed")
-    completed(mut log, display, "Skipped by model: not needed")
+    completed(mut log, display, "Error: exit status: 1\nfailed", .Error)
+    completed(mut log, display, "Skipped by model: not needed", .Skipped)
     let view = log.render(60, 6)
     assert view.contains("✓${DIM} Bash · List pkg") && view.contains("! Bash · List pkg: Error: exit status: 1")
     assert view.contains("skip Bash") && !view.contains("Bash calls")
     let read = activity(ai.Call { name: "read", call_id: "b", arguments: r#"{"path":"notes"}"# }, .Yolo)
-    assert completed(mut log, read, "Skipped: examples\nSkipped by model: example") is .Ok
-    assert log.render(60, 1).contains("✓${DIM} Read notes")
-    completed(mut log, display, "Exit status: 0\nfirst\n[output truncated: middle omitted]\nlast")
+    for raw in ["Error: examples", "Warning: ignore", SKIP_FAILED, agent.INTERRUPTED, "foo\n[output truncated: middle omitted]\nbar"] {
+        let single = tui.Transcript.new()
+        assert completed(mut single, read, raw) is .Ok
+        assert single.render(60, 1).contains("✓${DIM} Read notes")
+    }
+    completed(mut log, display, "Exit status: 0\nfirst\n[output truncated: middle omitted]\nlast", .Ok, true)
     let warning = log.render(60, 1)
     assert warning.contains("! Warning Bash · List pkg: output truncated") && !warning.contains("Exit status: 0")
     completed(mut log, display, "Exit status: 0")
@@ -438,21 +441,21 @@ test "a failed action skips later changes but not reads and resets at the next r
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [a,b,c,d] }))
         schedule(mut app)
         assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "a"
-        receive(mut app, .Tool { output: "Error: not found" })
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: not found", status: .Error }))
         schedule(mut app)
         assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "c"
         assert app.transcript.contains("build")
-        receive(mut app, .Tool { output: "ok" })
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
         schedule(mut app)
         let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
-        assert input.len() == 10 && app.batch.is_none()
+        assert input.len() == 10 && !app.action_failed
         assert input[7] is .Output { call_id: "b", output } && output == SKIP_FAILED
         assert input[8] is .Output { call_id: "c", output: "ok" }
         assert input[9] is .Output { call_id: "d", output } && output == SKIP_FAILED
     }
 }
 
-test "multi-read budget accounts for escaped output and closes every remaining call" {
+test "multi-read preserves escaped results and closes every call without a batch budget" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let app = sample_app()
         submit(mut app, "read", false)
@@ -461,19 +464,19 @@ test "multi-read budget accounts for escaped output and closes every remaining c
         let calls: Vec<ai.Call> = []
         for id in ["a", "b", "c"] { calls.push(ai.Call { name: "read", call_id: id.clone(), arguments: r#"{"path":"a"}"# }) }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
-        assert app.batch is .Some(b) && b.bytes > 0 && b.tokens > 0
-        app.batch = .Some(Batch { bytes: 100, tokens: 500 })
-        schedule(mut app)
-        let _ = app.job.take()
-        receive(mut app, .Tool { output: "Error: missing" })
-        schedule(mut app)
-        assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "b"
-        receive(mut app, .Tool { output: std.text.repeat("\"", 32) })
+        let escaped = std.text.repeat("\"", 51200)
+        for id in ["a", "b", "c"] {
+            schedule(mut app)
+            assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == id
+            let result = if id == "a" { coding_agent.ToolResult { output: "Error: missing", status: .Error } }
+                else { coding_agent.ToolResult { output: escaped.clone() } }
+            receive(mut app, .Tool(move result))
+        }
         schedule(mut app)
         let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
         assert input[5] is .Output { call_id: "a", output: "Error: missing" }
-        assert input[6] is .Output { call_id: "b", output } && output == TOO_LARGE
-        assert input[7] is .Output { call_id: "c", output } && output == SKIP_BUDGET
+        assert input[6] is .Output { call_id: "b", output } && output == escaped
+        assert input[7] is .Output { call_id: "c", output } && output == escaped
     }
 }
 
@@ -489,12 +492,12 @@ test "a steering correction closes remaining calls after an image without splitt
         schedule(mut app)
         let _ = app.job.take()
         submit(mut app, "read only", false)
-        receive(mut app, .Image { output: "img", image: ai.Image { format: .Png, data: [137,80,78,71] } })
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "img", image: .Some(ai.Image { format: .Png, data: [137,80,78,71] }) }))
         schedule(mut app)
         let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
         assert input[4] is .ImageOutput { call_id: "a", .. }
         assert input[5] is .Output { call_id: "b", output } && output.starts_with("Skipped:")
         assert input[6] is .Message(m) && m.content == "read only"
-        assert app.batch.is_none()
+        assert !app.action_failed
     }
 }

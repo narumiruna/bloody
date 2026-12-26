@@ -13,6 +13,8 @@ priv struct App {
     compact: Compaction = Compaction {}
     journal: Journal = Journal {}
     screen: Screen = .Chat
+    foreground: Foreground = .Idle
+    reported: Option<ProgramStatus> = .None
     editor: tui.Editor = tui.Editor.new()
     sent: Vec<str> = []
     history_offset: u64 = 0
@@ -35,7 +37,7 @@ priv struct App {
     cols: u64 = 0
     rows: u64 = 0
     suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
-    batch: Option<Batch> = .None
+    action_failed: bool = false
     active: Option<Activity> = .None
     turn_start: Option<u64> = .None
     elapsed: u64 = 0
@@ -79,11 +81,15 @@ priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, 
     app.menu = tui.Menu { title: title.clone(), labels, index }
 }
 
-priv fn stop(mut app: App, reason: str) {
+@derive(Copy)
+priv enum StopCause { Failed, Cancelled }
+
+priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
+    app.foreground = if cause is .Cancelled { .Idle } else { .Error }
     app.compact.waiting = false
     app.turn_start = .None
     app.elapsed = 0
-    app.batch = .None
+    app.action_failed = false
     app.active = .None
     app.transcript.follow()
     app.transcript.dismiss_preview()

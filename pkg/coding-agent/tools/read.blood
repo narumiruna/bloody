@@ -1,0 +1,130 @@
+namespace coding_agent
+
+priv const CHUNK: u64 = 64 * 1024
+priv const CHANGED: str = "Error: file changed while reading. Retry the read."
+priv const INVALID_TEXT: str = "Error: expected UTF-8 text or a supported image."
+
+// normalize() decodes only the first GIF frame and may otherwise pass an
+// animation through unchanged. Check for a second frame before returning it.
+priv fn static_gif(data: [u8], caps: image.Caps) -> bool {
+    let reader = image.gif_open(data, caps) ?? return false
+    if (image.gif_next(data, mut reader) ?? return false).is_none() { return false }
+    (image.gif_next(data, mut reader) ?? return false).is_none()
+}
+
+priv fn read_image(move data: Vec<u8>, format: ai.ImageFormat, path: str) -> ToolResult {
+    let limits = image.Limits { max_base64_bytes: 4608 * 1024, max_pixels: 16_000_000 }
+    let caps = image.Caps { max_pixels: limits.max_pixels }
+    let original = image.probe(data, caps) ?? return failed("Error: invalid or unsupported image, or image exceeds pixel limit.")
+    if format == .Gif && !static_gif(data, caps) { return failed("Error: expected a valid static GIF.") }
+    // Decode for validation, but do not recompress an image that already fits.
+    limits.auto_resize = original.w > limits.max_width || original.h > limits.max_height || image.base64_len(data.len()) > limits.max_base64_bytes
+    match image.normalize(data, limits) {
+        .Unchanged => ToolResult {
+            output: "Read image file $path [${format.mime()}]"
+            image: .Some(ai.Image { format, data })
+        }
+        .Content { bytes, mime } => {
+            let size = image.probe(bytes, caps) ?? return failed("Error: invalid resized image.")
+            let kind: ai.ImageFormat = if mime == "image/png" { .Png } else { .Jpeg }
+            ToolResult {
+                output: "Read image file $path [$mime] (${original.w}×${original.h} → ${size.w}×${size.h})"
+                image: .Some(ai.Image { format: kind, data: move bytes })
+            }
+        }
+        .SizeError { .. } => failed("Error: image exceeds the decode or encoded output limit.")
+        .DecodeError | .Unsupported => failed("Error: invalid or unsupported image.")
+    }
+}
+
+// Scan the snapshot once. Remember offsets, not lines: even an arbitrarily
+// long first line only needs two bounded positioned reads for its preview.
+priv struct Selection {
+    total: u64 = 0
+    start: u64 = 0
+    first_end: u64 = 0
+    end: u64 = 0
+}
+
+priv fn scan(mut page: Selection, chunk: [u8], at: u64, offset: u64, limit: u64, eof: bool) {
+    let lines = std.bytes.count_byte(chunk, 10)
+    let complete = lines + if eof && chunk[chunk.len() - 1] != 10 { 1 } else { 0 }
+    let until = page.total + complete
+    if until >= offset {
+        let pos: u64 = 0
+        while page.total < until && (page.total < offset || page.total - offset + 1 < limit) {
+            let lf = std.bytes.find_byte(chunk, pos, chunk.len(), 10)
+            pos = if lf < chunk.len() { lf + 1 } else { lf }
+            page.total += 1
+            if page.total == offset - 1 { page.start = at + pos }
+            if page.total == offset { page.first_end = at + pos }
+            if page.total >= offset { page.end = at + pos }
+        }
+    } else if lines > 0 {
+        page.start = at + (std.bytes.rfind_byte(chunk, 10) ?? 0) + 1
+    }
+    page.total = until
+}
+
+priv fn read_file(fd: std.os.Fd, size: u64, args: Map<str, str>) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let offset = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return failed(INVALID.clone())
+    let limit = if args.get_view("limit") is .Some(raw) { std.num.parse_u64(raw) ?? return failed(INVALID.clone()) } else { size }
+    let page = Selection {}
+    let chunk = std.bytes.Bytes.with_capacity(std.num.min(CHUNK, size))
+    let at: u64 = 0
+    while at < size {
+        if std.tasks.scope_cancelled() { return interrupted() }
+        chunk.clear()
+        let want = std.num.min(CHUNK, size - at)
+        if std.sys.Fs.read_at(fd, at, want, mut chunk)? != want { return failed(CHANGED.clone()) }
+        if at == 0 && image_format(chunk) is .Some(format) {
+            if size > FILE_LIMIT { return failed("Error: image exceeds 8 MiB input limit.") }
+            if size > want && std.sys.Fs.read_at(fd, want, size - want, mut chunk)? != size - want { return failed(CHANGED.clone()) }
+            if std.tasks.scope_cancelled() { return interrupted() }
+            return read_image(std.bytes.Bytes.into_vec(move chunk), format, args.get_view("path") ?? return failed(INVALID.clone()))
+        }
+        // Re-read up to three bytes at a split scalar; validate even the undisplayed suffix.
+        let eof = chunk.len() == size - at
+        let n = if eof { chunk.len() } else { std.bytes.utf8_safe_prefix_len(chunk, chunk.len()) }
+        let valid = chunk.view_of()[..n]
+        if n == 0 || !std.bytes.is_valid_utf8(valid) { return failed(INVALID_TEXT.clone()) }
+        scan(mut page, valid, at, offset, std.num.min(limit, LINE_LIMIT), eof)
+        at += n
+    }
+    let ranged = args.contains("offset") || args.contains("limit")
+    if !ranged && size == 0 { return ToolResult { output: "" } }
+    let total = page.total
+    if offset > total { return ToolResult { output: "No lines at offset $offset ($total lines total)." } }
+    let count = std.num.min(limit, total - offset + 1)
+    let last = offset + count - 1
+    let header = if ranged { "Lines $offset–$last of $total\n" } else { "" }
+    let length = page.end - page.start
+    let bytes = std.sys.Fs.read_exact_at(fd, page.start, std.num.min(length, OUTPUT_LIMIT))?
+    if count <= LINE_LIMIT && length + header.len() <= OUTPUT_LIMIT {
+        let text = std.text.from_utf8_slice(bytes) ?? return failed(INVALID_TEXT.clone())
+        return ToolResult { output: "$header$text" }
+    }
+    let through = offset + std.num.min(count, LINE_LIMIT) - 1
+    let room = OUTPUT_LIMIT - page_header(offset, through, total).len()
+    if std.bytes.rfind_byte(bytes[..std.num.min(room, bytes.len())], 10) is .Some(lf) {
+        let end = lf + 1
+        let text = std.text.from_utf8_slice(bytes[..end]) ?? return failed(INVALID_TEXT.clone())
+        let shown = offset + std.bytes.count_byte(bytes[..end], 10) - 1
+        return ToolResult { output: "${page_header(offset, shown, total)}$text", truncated: true }
+    }
+    // A missing newline in a previously short first line means the file changed.
+    if page.first_end - page.start <= room { return failed(CHANGED.clone()) }
+    let note = if offset < last { " Continue with offset=${offset + 1}." } else { "" }
+    let warning = "Warning: line $offset of $total truncated (50 KiB limit).$note\n"
+    let half = (OUTPUT_LIMIT - warning.len() - OMITTED.len()) / 2
+    let head = std.text.from_utf8_slice(bytes[..std.bytes.utf8_safe_prefix_len(bytes, half)]) ?? return failed(INVALID_TEXT.clone())
+    let tail = std.sys.Fs.read_exact_at(fd, page.first_end - half, half)?
+    let start: u64 = 0
+    while start < tail.len() && tail[start] & 192 == 128 { start += 1 }
+    let suffix = std.text.from_utf8_slice(tail[start..]) ?? return failed(INVALID_TEXT.clone())
+    ToolResult { output: "$warning$head$OMITTED$suffix", truncated: true }
+}
+
+priv fn page_header(offset: u64, last: u64, total: u64) -> str {
+    "Warning: output truncated. Continue with offset=${last + 1}.\nLines $offset–$last of $total\n"
+}

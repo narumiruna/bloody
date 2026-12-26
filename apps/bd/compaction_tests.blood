@@ -26,12 +26,50 @@ test "/compact works with auto compact off and only summarizes new history once"
         submit(mut app, "/compact", false)
         let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
         assert snapshot.ticket.manual && app.job.is_none() && !app.session.busy()
+        assert program_status(app) == .Working
         submit(mut app, "/compact", false)
         assert app.compact.queued.is_none() && app.transcript.contains("already in progress")
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         assert app.session.generation() == 1 && app.transcript.contains("Context compacted")
+        assert program_status(app) == .Done
         submit(mut app, "/compact", false)
         assert app.compact.active.is_none() && app.sent.len() == 1 && app.session.history.len() == 3
+    }
+}
+
+test "a late manual summary cannot replace the status of a newer task or login" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        for action in ["failure", "new task", "cancel", "/login", "/new"] {
+            let app = sample_app()
+            submit(mut app, std.text.repeat("goal ", 100), false)
+            schedule(mut app)
+            let _ = app.job.take()
+            receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+            schedule(mut app)
+            submit(mut app, "/compact", false)
+            let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
+            assert program_status(app) == .Working
+            if action != "failure" { submit(mut app, action, false) }
+            if action == "cancel" { on_key(mut app, .Interrupt) }
+            if action == "new task" {
+                schedule(mut app)
+                let _ = app.job.take()
+                receive(mut app, .Model(ai.Completion { text: "new reply", usage: .None }))
+                schedule(mut app)
+            }
+            finish_compaction(mut app, Summary { ticket: snapshot.ticket, response: .None })
+            let expected: ProgramStatus = match action {
+                "failure" => .Error
+                "new task" => .Done
+                "/login" => .Auth
+                _ => .Idle
+            }
+            assert program_status(app) == expected
+            if action == "/login" {
+                on_key(mut app, .Escape)
+                assert program_status(app) == .Idle
+            }
+        }
     }
 }
 
@@ -67,7 +105,7 @@ test "capacity wait retains the model step, handles input, and stops safely when
         app.settings.compaction_threshold = 100
         schedule(mut app)
         let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
-        assert app.compact.waiting && app.job.is_none()
+        assert app.compact.waiting && app.job.is_none() && program_status(app) == .Working
         submit(mut app, "steer", false)
         for _ in 0..70 { schedule(mut app) }
         assert app.session.queued() == 1 && app.session.history.len() == 2
@@ -79,10 +117,14 @@ test "capacity wait retains the model step, handles input, and stops safely when
         schedule(mut interrupted)
         on_key(mut interrupted, .Interrupt)
         assert !interrupted.compact.waiting && !interrupted.session.busy()
+        let .Some(ticket) = interrupted.compact.active else { assert false; return }
+        finish_compaction(mut interrupted, handoff_result(ticket))
+        assert program_status(interrupted) == .Idle
         let off = at_capacity(260000)
         off.settings.compaction_threshold = 0
         schedule(mut off)
         assert off.job.is_none() && off.compact.active.is_none() && off.transcript.contains("disabled")
+        assert program_status(off) == .Error
     }
 }
 
@@ -116,7 +158,7 @@ test "a late handoff preserves an executing tool, queued steering and its output
         submit(mut app, "new constraint", false)
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         assert app.session.queued() == 1 && app.active.is_some()
-        receive(mut app, .Tool { output: "result" })
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "result" }))
         schedule(mut app)
         let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
         assert input.len() == 5 && input[1] is .Message(m) && m.content.contains("summary only")
@@ -165,7 +207,7 @@ test "an oversized tool delta cannot be dropped or compacted again after waiting
         receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
         schedule(mut app)
         let _ = app.job.take()
-        receive(mut app, .Tool { output: std.text.repeat("x", 900000) })
+        receive(mut app, .Tool(coding_agent.ToolResult { output: std.text.repeat("x", 900000) }))
         schedule(mut app)
         assert app.compact.waiting && app.job.is_none()
         finish_compaction(mut app, handoff_result(snapshot.ticket))

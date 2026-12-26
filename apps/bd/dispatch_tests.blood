@@ -1,0 +1,86 @@
+namespace bd
+
+test "parallel file groups respect normalized targets and categories; ordered read results precede steering" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-dispatch") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pending = std.sync.Mutex.new<str>("")
+            defer { let _ = std.sync.Mutex.into_inner(move pending) }
+            let app = sample_app()
+            submit(mut app, "tools", false)
+            let calls: Vec<ai.Call> = [
+                ai.Call { call_id: "a", name: "write", arguments: r#"{"path":"dir/a","content":"old"}"# }
+                ai.Call { call_id: "b", name: "write", arguments: r#"{"path":"dir/b","content":"Error: sample"}"# }
+                ai.Call { call_id: "c", name: "edit", arguments: r#"{"path":"./dir//a","old_text":"old","new_text":"new"}"# }
+                ai.Call { call_id: "d", name: "write", arguments: r#"{"path":"dir/d","content":"ok"}"# }
+                ai.Call { call_id: "e", name: "read", arguments: r#"{"path":"dir/missing"}"# }
+                ai.Call { call_id: "f", name: "read", arguments: r#"{"path":"dir/b"}"# }
+                ai.Call { call_id: "g", name: "read", arguments: r#"{"path":"dir/a"}"# }
+                ai.Call { call_id: "h", name: "bash", arguments: r#"{"command":"touch not-run"}"# }
+            ]
+            receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
+            for expected in [2u64, 2, 3] {
+                schedule(mut app)
+                let .Some(job) = app.job.take() else { assert false; return }
+                let jobs = dispatch(app.session, move job, project)
+                assert jobs.len() == expected
+                if expected == 3 {
+                    submit(mut app, "later", true)
+                    submit(mut app, "stop here", false)
+                }
+                let results = work_group(jobs, project, "$root/.bd", pending)
+                let at: u64 = 0
+                for item in move results {
+                    let .Tool { call, approval } = jobs[at] else { assert false; return }
+                    app.active = .Some(activity(call, approval))
+                    receive(mut app, move item.reply)
+                    at += 1
+                }
+                assert !app.action_failed
+            }
+            schedule(mut app)
+            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            assert input.len() == 19 && app.session.queued() == 1
+            for i in 0..8 {
+                assert input[2 + i] is .Call(c) && input[10 + i] is .Output { call_id, .. } && call_id == c.call_id
+            }
+            assert input[14] is .Output { output, .. } && output.starts_with("Error:")
+            assert input[15] is .Output { output: "Error: sample", .. }
+            assert input[16] is .Output { output: "new", .. }
+            assert input[17] is .Output { output: "Skipped: the user changed the task.", .. }
+            assert input[18] is .Message(m) && m.content == "stop here"
+            assert !std.sys.Fs.exists("$root/not-run")? && std.sys.Fs.read_text("$root/dir/d")? == "ok"
+        }?
+    }
+}
+
+test "absolute paths and file versus directory targets block conflicting mutations" {
+    let first = ai.Call { name: "write", call_id: "x", arguments: r#"{"path":"/project/a//./f","content":"ok"}"# }
+    let paths: Vec<str> = [mutation_target(first, .Yolo, "/project") ?? ""]
+    assert conflicts(paths, "/project/a/f") && conflicts(paths, "/project/a") && conflicts(paths, "/project/a/f/g")
+    assert !conflicts(paths, "/project/a/file")
+}
+
+test "session replay keeps typed read status even for literal failure text" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "read", false)
+        let call = ai.Call { call_id: "r", name: "read", arguments: r#"{"path":"notes"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: literal" }))
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        let view = frame(mut resumed, 80, 24)
+        assert view.contains("✓${DIM} Read notes") && !view.contains("! Read notes")
+        assert resumed.session.history[3] is .Output { output: "Error: literal", .. }
+        let legacy = std.json.decode<SessionEntry>(r#"{"type":"output","call_id":"r","output":"plain"}"#)?
+        assert legacy is .Output { status: .None, truncated: false, .. }
+    }
+}

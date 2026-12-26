@@ -1,0 +1,63 @@
+namespace bd
+
+// Bound live child processes and simultaneous image decodes, not result bytes.
+// Each group is also a cancellation, steering and failure-policy boundary.
+priv const GROUP_LIMIT: u64 = 4
+
+priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: str) -> Option<str> {
+    if root.is_empty() || (call.name != "write" && call.name != "edit") { return .None }
+    let args = coding_agent.arguments(call, approval) ?? return .None
+    let path = args.get("path") ?? return .None
+    if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.split_views("/").contains("..") { return .None }
+    let full = std.path.normalize(std.path.join(root, path))
+    if !std.path.is_under_in(.Posix, full, root) { return .None }
+    .Some(move full)
+}
+
+priv fn conflicts(paths: [str], target: str) -> bool {
+    for path in paths {
+        if path == target || std.path.is_under_in(.Posix, path, target) || std.path.is_under_in(.Posix, target, path) { return true }
+    }
+    false
+}
+
+// The pending queue remains untouched until the whole group has returned.
+// Only look ahead within a single kind; never infer dependencies from Bash text.
+priv fn dispatch(session: agent.Session, move first: Job, project: std.os.Fd) -> Vec<Job> needs { std.sys.Fs } {
+    let jobs: Vec<Job> = [move first]
+    let .Tool { call, approval } = jobs[0] else { return move jobs }
+    let kind = call.name.clone()
+    let paths: Vec<str> = []
+    let root = ""
+    if kind != "read" && kind != "bash" {
+        root = std.sys.Fs.read_link(directory_path(project)) ?? return move jobs
+        let path = mutation_target(call, approval, root) ?? return move jobs
+        paths.push(move path)
+    }
+    while jobs.len() < GROUP_LIMIT {
+        let next = session.pending_call(jobs.len()) ?? break
+        if paths.is_empty() {
+            if next.name != kind { break }
+        } else {
+            let target = mutation_target(next, approval, root) ?? break
+            if conflicts(paths, target) { break }
+            paths.push(move target)
+        }
+        jobs.push(.Tool { call: next.to_owned(), approval })
+    }
+    move jobs
+}
+
+priv struct Finished {
+    reply: Reply
+    duration_ms: u64
+}
+
+priv fn work_group(jobs: [Job], project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>) -> Vec<Finished>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(jobs.len(), GROUP_LIMIT) { i =>
+        let start = std.sys.Clock.now()
+        let reply = work(jobs[i], project, dir, pending)
+        Finished { reply, duration_ms: (std.sys.Clock.now() - start) / 1_000_000 }
+    }
+}

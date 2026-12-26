@@ -10,7 +10,7 @@ test "an edit detects replacement of the file between read and publication" {
             args.insert("old_text", "old")
             args.insert("new_text", "new")
             std.sys.write_text(path, "unrelated update")?
-            assert edit_file(path, "old text", args, snapshot)?.starts_with("Error: file changed")
+            assert edit_file(path, "old text", args, snapshot)?.output.starts_with("Error: file changed")
             assert std.sys.Fs.read_text(path)? == "unrelated update"
             assert std.sys.Fs.list(root)?.len() == 1
         }?
@@ -55,7 +55,7 @@ test "project boundaries, config directory and links are checked before file ope
     }
 }
 
-test "read and edit reject directories, invalid UTF-8 and oversized files; read truncates on a character boundary" {
+test "read and edit reject directories and invalid UTF-8; only edits reject oversized text" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-size") { root =>
             let path = "$root/f"
@@ -70,7 +70,7 @@ test "read and edit reject directories, invalid UTF-8 and oversized files; read 
             assert run(root, "write", r#"{"path":"f","content":"bad"}"#).starts_with("Error: ")
             std.sys.Fs.remove(path)?
             std.sys.write_text(path, "Error: diagnostic")?
-            assert run(root, "read", read) == "File contents:\nError: diagnostic"
+            assert run(root, "read", read) == "Error: diagnostic"
             std.sys.Fs.write(path, [255])?
             assert run(root, "read", read).starts_with("Error: ")
             assert run(root, "edit", edit).starts_with("Error: ")
@@ -86,7 +86,7 @@ test "read and edit reject directories, invalid UTF-8 and oversized files; read 
             assert std.sys.Fs.read_text(path)? == body
             assert run(root, "edit", edit).starts_with("Edited")
             std.sys.write_text(path, "${body}x")?
-            assert run(root, "read", read).starts_with("Error: ")
+            assert run(root, "read", read).ends_with("🌏xyzx")
             assert run(root, "edit", edit).starts_with("Error: ")
             assert std.sys.Fs.read_text(path)? == "${body}x"
         }?
@@ -105,7 +105,7 @@ test "read identifies image signatures and rejects oversized images without trun
             std.sys.write_text("$root/file.png", "text")?
             assert run(root, "read", args) == "text"
             std.sys.write_text("$root/file.png", "GIF89a${std.text.repeat("a", 4 * 1024 * 1024)}")?
-            assert run(root, "read", args).starts_with("Error: image exceeds")
+            assert run(root, "read", args).starts_with("Error: ")
         }?
     }
 }
@@ -128,7 +128,7 @@ test "read ranges preserve UTF-8, empty lines and original endings" {
                 assert run(root, "read", "{\"path\":\"f\",\"limit\":$bad}") == INVALID
             }
             assert run(root, "read", r#"{"path":"f","offset":null,"offset":1}"#) == INVALID
-            std.sys.write_text("$root/f", "GIF89a")?
+            std.sys.Fs.write("$root/f", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
             assert run(root, "read", r#"{"path":"f","offset":1,"limit":2}"#) == "Read image file f [image/gif]"
         }?
     }
@@ -137,7 +137,7 @@ test "read ranges preserve UTF-8, empty lines and original endings" {
 test "large reads page on complete lines and never include lines outside the request" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-pages") { root =>
-            let line = "${std.text.repeat("三", 50000)}\r\n"
+            let line = "${std.text.repeat("三", 10000)}\r\n"
             std.sys.write_text("$root/f", "first\n$line${line}last")?
             let page = run(root, "read", r#"{"path":"f"}"#)
             assert page.len() <= OUTPUT_LIMIT && page.contains("Continue with offset=3.")
@@ -148,13 +148,18 @@ test "large reads page on complete lines and never include lines outside the req
             assert ranged.ends_with("Lines 2–2 of 4\n$line") && ranged.contains("offset=3.")
             let huge = std.text.repeat("🌏", OUTPUT_LIMIT / 4 + 1)
             let body = "before\n$huge\nafter"
-            let truncated = false
-            assert read_lines(body, 1, 3, mut truncated).ends_with("Lines 1–1 of 3\nbefore\n") && truncated
-            let preview = read_lines(body, 2, 2, mut truncated)
-            assert truncated && preview.len() <= OUTPUT_LIMIT && preview.starts_with("Warning: line 2 of 3 truncated")
-            assert preview.contains("offset=3.") && !preview.contains("after")
-            assert !read_lines(body, 2, 1, mut truncated).contains("offset=") && truncated
-            assert read_lines(body, 3, 1, mut truncated) == "Lines 3–3 of 3\nafter" && !truncated
+            std.sys.write_text("$root/f", body)?
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let first = Approval.Yolo.run(call("read", r#"{"path":"f"}"#), project, "$root/.bd")
+            assert first.output.ends_with("Lines 1–1 of 3\nbefore\n") && first.truncated
+            let preview = Approval.Yolo.run(call("read", r#"{"path":"f","offset":2,"limit":2}"#), project, "$root/.bd")
+            assert preview.truncated && preview.output.len() <= OUTPUT_LIMIT && preview.output.starts_with("Warning: line 2 of 3 truncated")
+            assert preview.output.contains("offset=3.") && !preview.output.contains("after")
+            let single = Approval.Yolo.run(call("read", r#"{"path":"f","offset":2,"limit":1}"#), project, "$root/.bd")
+            assert !single.output.contains("offset=") && single.truncated
+            let last = Approval.Yolo.run(call("read", r#"{"path":"f","offset":3,"limit":1}"#), project, "$root/.bd")
+            assert last.output == "Lines 3–3 of 3\nafter" && !last.truncated
         }?
     }
 }
