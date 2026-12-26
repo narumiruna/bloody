@@ -34,6 +34,39 @@ test "streaming decodes only complete events at every UTF-8, CRLF and JSON split
     assert reply.text == "**你🌏好**!" && reply.calls == [read_call()]
 }
 
+test "a content part starts the next unindexed part after a text completion" {
+    let first = sse(r#"{"type":"response.output_text.done","text":"A"}"#)
+    let added = sse(r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#)
+    let done = sse(r#"{"type":"response.content_part.done","part":{"type":"output_text","text":"B"}}"#)
+    let end = terminal(completed(r#"{"type":"message","content":[{"type":"output_text","text":"A"},{"type":"output_text","text":"B"}]}"#))
+    provide { std.sys.SystemProcess } {
+        let preview = ""
+        let reply = stream_curl(std.sys.command("/usr/bin/cat"), "$first$added$done${end}200") { delta => preview.push(delta) }?
+        assert reply.text == "AB" && preview == "AB"
+    }
+}
+
+test "text without an output index follows a known message ID" {
+    let start = sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_1","type":"message","status":"in_progress","content":[]}}"#)
+    let delta = sse(r#"{"type":"response.output_text.delta","item_id":"msg_1","content_index":0,"delta":"In"}"#)
+    let call = item_done(0, CALL_ITEM)
+    let done = item_done(1, MESSAGE_ITEM)
+    let end = terminal(completed("$CALL_ITEM,$MESSAGE_ITEM"))
+    provide { std.sys.SystemProcess } {
+        let preview = ""
+        let reply = stream_curl(std.sys.command("/usr/bin/cat"), "$start$delta$call$done${end}200") { text => preview.push(text) }?
+        assert reply.text == "Inspecting" && preview == reply.text && reply.calls == [read_call()]
+    }
+}
+
+test "interleaved messages keep separate implicit content positions" {
+    let first = sse(r#"{"type":"response.output_text.done","item_id":"msg_a","output_index":0,"text":"A"}"#)
+    let other = sse(r#"{"type":"response.output_text.delta","item_id":"msg_b","output_index":1,"delta":"C"}"#)
+    let next = sse(r#"{"type":"response.output_text.done","item_id":"msg_a","text":"B"}"#)
+    let end = terminal(completed(""))
+    assert parse_stream("$first$other$next$end")?.text == "ABC"
+}
+
 test "streaming rejects malformed UTF-8 in complete lines and truncated tails" {
     for tail in ["\\377\\n", "\\360\\237"] {
         let raw = std.sys.argv_command(["/usr/bin/printf", ": ${tail}200"])
@@ -48,8 +81,16 @@ test "stream diagnostics identify validation failures without copying upstream d
         let echo = std.sys.command("/usr/bin/cat")
         let end = terminal(completed(MESSAGE_ITEM))
         let late = sse(r#"{"type":"response.output_text.delta","delta":"SECRET"}"#)
+        let text = sse(r#"{"type":"response.output_text.done","item_id":"SECRET","output_index":0,"content_index":0,"text":"ok"}"#)
+        let delta = sse(r#"{"type":"response.output_text.delta","item_id":"SECRET","output_index":0,"content_index":0,"delta":"no"}"#)
         let fixtures: Vec<(str, StreamIssue)> = [
             ("data: SECRET\n\n", .Event),
+            (delta.replace("\"delta\":", "\"missing\":"), .Text),
+            ("$text${delta.replace("SECRET", "other")}", .TextPosition),
+            ("$text${delta.replace("output_index\":0", "output_index\":1")}", .TextPosition),
+            ("$text$delta", .TextOrder),
+            ("$delta$text", .TextMismatch),
+            ("$text${text.replace("ok", "ok!")}", .TextMismatch),
             ("$end$late", .EventOrder),
             (item_done(0, CALL_ITEM.replace("call_id", "SECRET")), .ToolCall),
             ("$late$end", .FinalOutput),
