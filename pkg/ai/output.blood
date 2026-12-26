@@ -51,6 +51,7 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
         if !stream.anonymous_deltas && stream.parts.contains(extra) { fail .InvalidResponse }
         if stream.message_sizes.lookup(index) is .Some(count) && count != text.len() { fail .InvalidResponse }
         stream.message_sizes.insert(index, text.len())
+        let _ = stream.open_messages.remove(index)
     }
     text
 }
@@ -119,10 +120,12 @@ priv struct TextCursor { content: u64 = 0, text_done: bool = false }
 
 priv struct Stream {
     stage: StreamIssue = .Event
+    position_reason: Option<TextPositionReason> = .None
     parts: Map<Position, Part> = Map.new()
     calls: Map<u64, PendingCall> = Map.new()
     call_indexes: Map<str, u64> = Map.new()
     pending_items: Set<u64> = Set.new()
+    open_messages: Set<u64> = Set.new()
     message_sizes: Map<u64, u64> = Map.new()
     item_types: Map<u64, str> = Map.new()
     item_ids: Map<u64, str> = Map.new()
@@ -144,7 +147,10 @@ priv fn register_item(mut stream: Stream, index: u64, tag: str, move id: Option<
         // a reasoning item before the message. Never infer a call from text.
         if prior != tag && (!stream.anonymous_deltas || stream.item_ids.contains(index) ||
             prior == "function_call" || tag == "function_call") { fail .InvalidResponse }
-    } else { stream.item_types.insert(index, tag.clone()) }
+    } else {
+        stream.item_types.insert(index, tag.clone())
+        if tag == "message" { let _ = stream.open_messages.insert(index) }
+    }
     let .Some(key) = move id else { return }
     if key.trim().is_empty() { fail .InvalidResponse }
     if stream.item_ids.get_view(index) is .Some(prior) {
@@ -170,10 +176,15 @@ priv fn preview_text(mut stream: Stream, pos: Position, suffix: str) {
     stream.preview.push(suffix)
 }
 
+priv fn position_error(mut stream: Stream, reason: TextPositionReason) -> Error {
+    stream.stage = .TextPosition
+    stream.position_reason = .Some(reason)
+    .InvalidResponse
+}
+
 priv fn snapshot_part(mut stream: Stream, pos: Position, next: Part) fails { Error } {
     if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count {
-        stream.stage = .TextPosition
-        fail .InvalidResponse
+        fail position_error(mut stream, .ContentOutOfRange)
     }
     let seen: u64 = 0
     if stream.parts.get_view(pos) is .Some(part) {
@@ -216,30 +227,59 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
     if !added { stream.output = output + 1 }
 }
 
-priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
-    stream.stage = .TextPosition
-    let id = doc.opt_str("item_id")?
-    let index = doc.opt_u64("output_index")?
-    let content = doc.opt_u64("content_index")?
+// Only an absent field can be inferred. In particular, null is not an index.
+priv fn text_index(doc: std.json.Cursor, field: str) -> Option<u64> fails { TextPositionReason, std.json.Bad } {
+    let .Some(value) = doc.get_field(field)? else { return .None }
+    let index = value.as_u64()?
+    if index == std.u64.MAX { fail .InvalidField }
+    .Some(index)
+}
+
+priv fn text_output(stream: Stream, index: Option<u64>, id: Option<str>) -> u64 fails { TextPositionReason } {
+    if index is .Some(output) { return output }
+    // A text-only stream can introduce its first message without an item event.
+    if stream.item_types.is_empty() { return stream.output }
+    if id is .Some(key) { return stream.item_indexes.lookup(key) ?? fail .UnknownItem }
+    // The sequential item cursor can still point at reasoning or a tool call.
+    if stream.open_messages.len() != 1 { fail .NoUniqueMessage }
+    stream.open_messages.items_view()[0]
+}
+
+priv fn text_position(mut stream: Stream, doc: std.json.Cursor, kind: str) -> Option<Position> fails { TextPositionReason, std.json.Bad } {
+    let index = text_index(doc, "output_index")?
+    let id: Option<str> = if doc.get_field("item_id")? is .Some(value) { .Some(value.as_str()?) } else { .None }
+    if id is .Some(key) && key.trim().is_empty() { fail .InvalidField }
+    let content = text_index(doc, "content_index")?
     // Only anonymous deltas can span parts without identifying their boundaries.
     if kind != "response.output_text.delta" || index.is_some() || content.is_some() || id.is_some() {
         stream.anonymous_deltas = false
     }
-    // An explicit index must still agree with the item ID. Only infer a missing one.
-    let output = index ?? stream.output
-    if index.is_none() && id is .Some(key) { output = stream.item_indexes.lookup(key) ?? output }
-    if output == std.u64.MAX { fail .InvalidResponse }
-    register_item(mut stream, output, "message", move id)?
-    if kind == "response.output_text.annotation.added" { return }
+    let output = text_output(stream, index, id)?
+    register_item(mut stream, output, "message", move id) ?? fail .ItemConflict
+    if kind == "response.output_text.annotation.added" {
+        if content is .Some(i) && stream.message_sizes.lookup(output) is .Some(count) && i >= count {
+            fail .ContentOutOfRange
+        }
+        // An annotation identifies a message but does not advance its text cursor.
+        return .None
+    }
 
     // After text.done only content_part.done describes the same part. A new
     // content_part.added must advance just like the first delta of a new part.
     let cursor = stream.cursors.lookup(output) ?? TextCursor {}
     if content is .Some(i) { cursor.content = i }
     else if cursor.text_done && kind != "response.content_part.done" { cursor.content += 1 }
-    if cursor.content == std.u64.MAX { fail .InvalidResponse }
-    let pos = Position { output, content: cursor.content }
-    cursor.text_done = kind == "response.output_text.done"
+    if cursor.content == std.u64.MAX { fail .ContentOutOfRange }
+    .Some(Position { output, content: cursor.content })
+}
+
+priv fn update_text(mut stream: Stream, doc: std.json.Cursor, kind: str) fails { Error, std.json.Bad } {
+    let .Some(pos) = text_position(mut stream, doc, kind) catch {
+        std.json.Bad { .. } => fail position_error(mut stream, .InvalidField)
+        reason => fail position_error(mut stream, reason)
+    } else { return }
+    let output = pos.output
+    let cursor = TextCursor { content: pos.content, text_done: kind == "response.output_text.done" }
     stream.stage = .Text
     if kind == "response.output_text.delta" {
         let delta = doc.field("delta")?.as_str()?

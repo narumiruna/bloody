@@ -332,11 +332,19 @@ pub fn respond_stream(model: Model, credential: Credential, input: [Item], tools
 /// Same single request as respond_stream, with a content-free validation diagnostic.
 pub fn respond_stream_detailed(model: Model, credential: Credential, input: [Item], tools: [Tool], effort: Option<Effort>, multiple_calls: bool, preview: str -> ()) -> Completion
     needs { std.sys.Process, std.sys.Clock } fails { StreamFailure } {
+    respond_stream_with_diagnostics(model, credential, input, tools, effort, multiple_calls, preview) catch {
+        e => fail StreamFailure { error: e.error, issue: e.issue }
+    }
+}
+
+/// Like respond_stream_detailed, with an optional reason for a TextPosition failure.
+pub fn respond_stream_with_diagnostics(model: Model, credential: Credential, input: [Item], tools: [Tool], effort: Option<Effort>, multiple_calls: bool, preview: str -> ()) -> Completion
+    needs { std.sys.Process, std.sys.Clock } fails { StreamDiagnostic } {
     let mode: ToolMode = if multiple_calls { .Parallel } else { .Single }
     let (req, previous, trimmed) = request(model, credential, input, tools, false, effort, mode, true) catch {
         e => fail stream_failure(e, .History)
     }
-    let config = checked_config(req) catch { e => fail StreamFailure { error: e } }
+    let config = checked_config(req) catch { e => fail StreamDiagnostic { error: e } }
     let result = stream_curl(curl_command(req.timeout_s), config, preview)?
     checked_reply(move result, previous, trimmed, mode) catch { e => fail stream_failure(e, .ReusedCall) }
 }

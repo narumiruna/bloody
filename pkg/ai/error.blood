@@ -52,3 +52,21 @@ pub struct StreamFailure {
     pub error: Error
     pub issue: Option<StreamIssue> = .None
 }
+
+/// Bounded reasons for rejecting the position of a streamed text event.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TextPositionReason {
+    InvalidField
+    NoUniqueMessage
+    UnknownItem
+    ItemConflict
+    ContentOutOfRange
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamDiagnostic {
+    pub error: Error
+    pub issue: Option<StreamIssue> = .None
+    pub position_reason: Option<TextPositionReason> = .None
+}

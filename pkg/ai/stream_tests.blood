@@ -71,7 +71,7 @@ test "streaming rejects malformed UTF-8 in complete lines and truncated tails" {
     for tail in ["\\377\\n", "\\360\\237"] {
         let raw = std.sys.argv_command(["/usr/bin/printf", ": ${tail}200"])
         provide { std.sys.SystemProcess } {
-            assert (try stream_curl(raw, "") { _ => assert false }) is .Err(StreamFailure { error: .InvalidResponse, issue: .Some(.Encoding) })
+            assert (try stream_curl(raw, "") { _ => assert false }) is .Err(StreamDiagnostic { error: .InvalidResponse, issue: .Some(.Encoding), position_reason: .None })
         }
     }
 }
@@ -102,6 +102,12 @@ test "stream diagnostics identify validation failures without copying upstream d
             assert reply is .Err(f) && f.error == .InvalidResponse && f.issue == .Some(issue)
             assert !std.text.show(reply.err()).contains("SECRET")
         }
+        let bad = sse(r#"{"type":"response.output_text.delta","output_index":"SECRET","delta":"SECRET"}"#)
+        let invalid = try stream_curl(echo, "${bad}200") { _ => assert false }
+        assert invalid is .Err(f) && f.issue == .Some(.TextPosition) && f.position_reason == .Some(.InvalidField)
+        assert !std.text.show(invalid.err()).contains("SECRET")
+        let denied = try stream_curl(echo, "${bad}403") { _ => assert false }
+        assert denied is .Err(f) && f.error is .Http { status: 403 } && f.issue.is_none() && f.position_reason.is_none()
         let dropped = try stream_curl(echo, "${late}200") { _ => }
         assert dropped is .Err(f) && f.error == .Incomplete && f.issue == .Some(.UnexpectedEnd)
         let incomplete = sse(r#"{"type":"response.incomplete"}"#)
@@ -140,7 +146,9 @@ test "stream diagnostics separate invalid history from a failed response without
         let model = Provider.OpenAI.model("gpt-6.1-sol")?
         let history: Vec<Item> = [.Call(read_call())]
         let detailed = try respond_stream_detailed(model, key(), history, [], .None, true) { _ => assert false }
-        assert detailed is .Err(f) && f.error == .InvalidResponse && f.issue == .Some(.History)
+        assert detailed is .Err(StreamFailure { error: .InvalidResponse, issue: .Some(.History) })
+        let diagnostic = try respond_stream_with_diagnostics(model, key(), history, [], .None, true) { _ => assert false }
+        assert diagnostic is .Err(StreamDiagnostic { error: .InvalidResponse, issue: .Some(.History), position_reason: .None })
         assert (try respond_stream(model, key(), history, [], .None, true) { _ => assert false }) is .Err(.InvalidResponse)
     }
 }
@@ -169,7 +177,7 @@ test "streaming never dispatches an unfinished call or accepts a late error afte
         }
         // Even a complete SSE body cannot authorize a tool if the transfer fails.
         let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
-        assert (try stream_curl(disconnect, "$start$call${end}200") { _ => }) is .Err(StreamFailure { error: .TransportFailed, issue: .None })
+        assert (try stream_curl(disconnect, "$start$call${end}200") { _ => }) is .Err(StreamDiagnostic { error: .TransportFailed, issue: .None, position_reason: .None })
         let text = ""
         let reply = stream_curl(echo, "$start$call${end}200") { chunk => text.push(chunk) }?
         assert text == "Inspect" && reply.text == "Inspecting" && reply.calls == [read_call()]

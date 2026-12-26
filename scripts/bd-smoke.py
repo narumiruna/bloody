@@ -125,9 +125,9 @@ class Terminal:
         os.close(self.master)
         os.close(self.slave)
 
-    def request(self, prefix=""):
+    def request(self, prefix="", *, timeout=6):
         path = self.root / (prefix + "request")
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if path.exists():
                 raw = path.read_text()
@@ -228,7 +228,12 @@ def check_debug_log(path):
                                             "invalid_response", "incomplete", "response_failed", "refused")
                     if "issue" in row:
                         fields.add("issue")
-                        assert kind == "model" and row["issue"] in ("event", "unexpected_end")
+                        assert kind == "model" and row["issue"] in ("event", "unexpected_end", "text_position")
+                    if "position_reason" in row:
+                        fields.add("position_reason")
+                        assert row["error"] == "invalid_response" and row["issue"] == "text_position"
+                        assert row["position_reason"] in ("invalid_field", "no_unique_message", "unknown_item",
+                                                          "item_conflict", "content_out_of_range")
                     if "retry_after_ms" in row:
                         fields.add("retry_after_ms")
                         assert kind == "model" and row["retry_after_ms"] in (2000, 4000, 8000)
@@ -237,7 +242,8 @@ def check_debug_log(path):
                         assert type(row["status"]) is int
         assert set(row) == fields
     for secret in ("sk-", "dummy", "failed-code", "localhost", "auth.openai", "你好", "Tests passed",
-                   "Codex ready", "not now", "grep after", "note.txt", "Not requested", "Exit status:", "/mock"):
+                   "Codex ready", "not now", "grep after", "note.txt", "Not requested", "Exit status:", "/mock",
+                   "position-private", "never-written", "not authorized"):
         assert secret not in text
     return entries
 
@@ -396,6 +402,76 @@ def retry_round(t, log):
     assert attempts[1]["error"] == "invalid_response" and attempts[1]["issue"] == "event"
     assert attempts[1]["turn_id"] == attempts[2]["turn_id"] != attempts[3]["turn_id"]
     assert attempts[3]["status"] == 429 and attempts[1]["retry_after_ms"] == attempts[3]["retry_after_ms"] == 2000
+
+
+def position_round(t, log):
+    sessions = t.root / "home/.bd/sessions"
+    before = set(sessions.glob("*.jsonl"))
+    t.start("/mock/project", "-p", "position-private prompt")
+    t.request()
+    journal, = set(sessions.glob("*.jsonl")) - before
+    command = "printf x >> position-private-count; echo position-private-output"
+    t.respond(result(call("bash", "position-private-call", command=command)))
+    original = t.request()[1]
+    assert "position-private-output" in json.loads(original)["input"][-1]["output"]
+
+    def opened(index):
+        item = {"type": "message", "id": f"position-private-{index}", "content": [], "status": "in_progress"}
+        return event("output_item.added", output_index=index, item=item)
+
+    reasoning = {"type": "reasoning", "id": "position-private-r", "status": "in_progress"}
+    prefix = event("output_item.added", output_index=0, item=reasoning) + opened(1)
+    bad = event("output_text.delta", delta="position-private-invalid", output_index="bad")
+    ambiguous = opened(2) + event("output_text.delta", delta="position-private-ambiguous")
+    conflict = event("output_text.delta", output_index=0, item_id="position-private-1", delta="position-private-conflict")
+    sealed = event("output_item.done", output_index=1, item=message("position-private-preview-3"))
+    extra = sealed + event("output_text.done", item_id="position-private-1", content_index=1, text="position-private-extra")
+    unverified = call("write", "position-private-write", path="never-written", content="not authorized")
+    for attempt, failure in enumerate((bad, ambiguous, conflict, extra)):
+        start = len(t.transcript)
+        preview = f"position-private-preview-{attempt}"
+        t.chunk(prefix + event("output_text.delta", content_index=0, delta=preview))
+        t.expect(preview)
+        if attempt:
+            assert f"position-private-preview-{attempt - 1}".encode() not in t.transcript[start:]
+        t.respond((failure + event("completed", response=result(unverified))).decode())
+        if attempt < 3:
+            delay = 2 << attempt
+            t.expect(f"Retry {attempt + 1}/3 in {delay}s")
+            if not attempt:
+                t.send("position-private-queued\x1b\rposition-private-draft")
+                t.expect("queued  position-private-queued")
+            assert t.request(timeout=delay + 6)[1] == original
+    t.expect("Interrupted response")
+    t.expect("Stopped after 3 retries.")
+    t.expect("not rolled back.")
+    t.expect("Check existing results")
+    t.expect("not sent  position-private-queued")
+    t.expect("position-private-draft")
+    assert t.statuses() == ["working", "error"]
+    assert (t.root / "project/position-private-count").read_text() == "x"
+    assert not (t.root / "project/never-written").exists()
+    assert not any(json.loads(line).get("role") == "assistant" for line in journal.read_text().splitlines())
+    assert "position-private-draft" not in journal.read_text() and "position-private-preview" not in journal.read_text()
+    attempts = [row for row in check_debug_log(log) if row["event"] == "model.finish"][-4:]
+    assert [row["position_reason"] for row in attempts] == [
+        "invalid_field", "no_unique_message", "item_conflict", "content_out_of_range",
+    ]
+    assert [row.get("retry_after_ms") for row in attempts] == [2000, 4000, 8000, None]
+    assert len({row["turn_id"] for row in attempts}) == 1
+
+    t.send("\x15check results\r")
+    following = t.request()[1]
+    for marker in ("position-private-queued", "position-private-draft", "position-private-preview", "never-written"):
+        assert marker not in following
+    t.respond((prefix + event("output_text.delta", item_id="position-private-unknown", delta="not authorized")).decode())
+    # The previous turn's retry messages can still be visible. Wait for the live status.
+    t.expect("Retry 1/3 · Ctrl+C stop")
+    t.send(b"\x03")
+    t.expect("Stopped.")
+    t.close()
+    assert t.statuses()[-2:] == ["working", "idle"] and not (t.root / "request").exists()
+    assert check_debug_log(log)[-1]["position_reason"] == "unknown_item"
 
 
 def compaction_round(t):
@@ -859,6 +935,7 @@ def run(t):
     del saved["approval"]  # Simulate an upgrade from a settings file without this field.
     settings.write_text(json.dumps(saved))
     retry_round(t, log)
+    position_round(t, log)
     t.start("/mock/parent/project")
     t.expect("Bash approval: YOLO")
     t.expect("gpt-5.4  ·  Thinking:")

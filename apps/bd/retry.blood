@@ -4,7 +4,7 @@ priv const MAX_RETRIES: u64 = 3
 
 // Only a failed foreground model request can be replayed. A provider-declared
 // incomplete response (for example a token limit) is not a dropped stream.
-priv fn retry_delay(failure: ai.StreamFailure, retries: u64) -> u64 {
+priv fn retry_delay(failure: ai.StreamDiagnostic, retries: u64) -> u64 {
     if retries >= MAX_RETRIES { return 0 }
     if failure.issue is .Some(.Refusal) || failure.issue is .Some(.ProviderIncomplete) { return 0 }
     let transient = match failure.error {
@@ -24,7 +24,7 @@ priv fn retry_delay(failure: ai.StreamFailure, retries: u64) -> u64 {
 }
 
 priv fn wait_for_retry(mut app: App, mut pins: coding_agent.SkillPins, project: std.os.Fd, mut terminal: tui.Terminal, results: std.sync.Channel<Summary>,
-    failure: ai.StreamFailure, retry: u64, delay: u64) -> Option<tui.Key>
+    failure: ai.StreamDiagnostic, retry: u64, delay: u64) -> Option<tui.Key>
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, StorageError } {
     // A failed preview must not be appended to the next attempt or the journal.

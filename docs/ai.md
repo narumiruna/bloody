@@ -71,7 +71,11 @@ Use the same `ai.ToolMode` in `ai.fits(model, input, tools, effort, mode)` and `
 
 For incremental text on either provider, use `ai.respond_stream(model, credential, input, tools, effort, multiple_calls) { delta => … }`. The callback receives provisional text fragments, not tool arguments. Replace the preview with the returned `Completion.text` rather than appending it. Only the successful return value contains verified calls and usage.
 
-For more detail on a failed stream, use `ai.respond_stream_detailed` with the same arguments. It fails with `ai.StreamFailure` instead of `ai.Error`. The `error` field holds the original error. The optional `issue` field identifies a validation step, such as `.ToolCall`, `.Usage` or `.UnexpectedEnd`, without exposing the response body. If the transfer fails after a refusal or an explicit incomplete response, `error` keeps the transfer failure and `issue` records `.Refusal` or `.ProviderIncomplete`. Both functions send at most one request. The [bd retry policy](bd.md#model-request-retries) is separate from the library.
+For more detail on a failed stream, use `ai.respond_stream_detailed` with the same arguments. It fails with `ai.StreamFailure` instead of `ai.Error`. The `error` field holds the original error. The optional `issue` field identifies a validation step, such as `.ToolCall`, `.Usage` or `.UnexpectedEnd`, without exposing the response body. If the transfer fails after a refusal or an explicit incomplete response, `error` keeps the transfer failure and `issue` records `.Refusal` or `.ProviderIncomplete`.
+
+For text placement failures, `ai.respond_stream_with_diagnostics` takes the same arguments and fails with `ai.StreamDiagnostic`. It preserves `error` and `issue` and adds an optional `position_reason` for `.TextPosition`: `.InvalidField`, `.NoUniqueMessage`, `.UnknownItem`, `.ItemConflict` or `.ContentOutOfRange`. All three functions send at most one request. The [bd retry policy](bd.md#model-request-retries) is separate from the library.
+
+A text event's explicit output index must agree with its item ID and type. Without an index, a known ID identifies the message. If both fields are absent, the parser uses the only open message, excluding reasoning, calls and completed messages. It rejects ambiguous positions and invalid fields rather than guessing. Text deltas can still start a stream without any item events.
 
 For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:
 

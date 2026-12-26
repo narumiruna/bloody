@@ -121,7 +121,7 @@ If a foreground model request fails, `bd` shows the cause and, when applicable, 
 - Each retry sends the same model input, including completed tool results. It can incur additional charges. It does not rerun tools, consume queued prompts, retry a failed sign-in or retry a failed token refresh.
 - Refusals, explicit incomplete replies, invalid local history and size limits stop the request immediately. A refusal or explicit incomplete reply still stops retries if the connection subsequently drops. A tool failure goes back to the model so it can try a correction.
 
-If the request ultimately fails or you cancel it, `bd` shows which queued prompts did not run. Stopping does not undo changes.
+If the request ultimately fails or you cancel it, `bd` shows which queued prompts did not run. A **Reply validation failed** message means `bd` rejected the reply, not that earlier tools failed. Completed tool actions are not rolled back. Check the existing results before you repeat a command.
 
 ## What bd can access
 
@@ -166,6 +166,16 @@ While idle, open **/settings → Debug mode**, select **On** and press Enter. Yo
 Model and tool events share a local `turn_id` for each user turn. Each attempt has its own `model.start` and `model.finish`. On failure, `retry_after_ms` gives the scheduled delay, if any. For validation failures, `issue` identifies the check that failed. For example, `error: "invalid_response"` with `issue: "tool_call"` means `bd` could not verify a tool call. The log does not include the response body.
 
 For streamed replies, `text` means `bd` could not read a text event. `text_position` means the message or part could not be identified, `text_order` means more text arrived for a completed part, and `text_mismatch` means a snapshot contradicted earlier text.
+
+When both the output index and item ID are missing, `bd` can place text in the only open message. If placement fails, a `model.finish` entry with `issue: "text_position"` can include a `position_reason`:
+
+- `invalid_field`: an index or ID has an invalid value or type.
+- `no_unique_message`: no message or more than one message was open.
+- `unknown_item`: the event supplied an unknown ID without an index.
+- `item_conflict`: the index, ID or item type contradicts earlier events.
+- `content_out_of_range`: the part is outside the message's content range.
+
+The log omits the reason when unavailable and never includes the upstream item ID. A `compact.finish` error does not identify a foreground stream failure.
 
 A successful `model.finish` records `tool_calls`, the number proposed by the model (including zero), even if some never run. On `tool.finish`, `ranged` indicates a non-null read offset or limit, and `edit_count` counts requested replacements. For tools that return a result, `output_bytes` counts UTF-8 text before adding the `File contents:` label, plus any returned image bytes before base64 encoding. `truncated` means the tool cut output to fit its size limit, not just that a range was requested. Unavailable or inapplicable fields are omitted.
 

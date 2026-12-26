@@ -189,7 +189,7 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
             let delay = retry_delay(failure, retries)
             if delay > 0 {
                 traces[0].duration_ms = .Some(item.duration_ms)
-                traces[0].issue = failure.issue
+                trace_reply(mut traces[0], item.reply)
                 traces[0].retry_after_ms = .Some(delay * 1000)
                 log_event(mut app, .Finish { trace: traces[0], outcome: .Provider(failure.error) })
                 retries += 1

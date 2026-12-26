@@ -1,0 +1,138 @@
+namespace ai
+
+priv const REASONING: str = r#"{"type":"reasoning","id":"r","status":"completed"}"#
+priv const OK_MESSAGE: str = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"}]}"#
+priv const OK_DELTA: str = r#"{"type":"response.output_text.delta","content_index":0,"delta":"ok"}"#
+
+priv fn open_message(index: u64, id: str) -> str {
+    sse("{\"type\":\"response.output_item.added\",\"output_index\":$index,\"item\":{\"type\":\"message\",\"id\":\"$id\",\"content\":[],\"status\":\"in_progress\"}}")
+}
+
+priv fn reasoning_prefix() -> str {
+    let reasoning = sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"r","status":"in_progress"}}"#)
+    "$reasoning${open_message(1, "m")}"
+}
+
+priv fn split_stream(mut events: Events, raw: [u8]) -> Completion fails { Error } {
+    for i in 1..raw.len() + 1 { feed_events(mut events, raw[0..i])? }
+    finish_events(mut events, raw)?
+}
+
+priv fn expect_text(raw: str, text: str, preview: str) fails { Error } {
+    let buffered = parse_stream(raw)?
+    assert buffered.text == text && buffered.calls.is_empty()
+    let events = Events { stream: Stream { previewing: true } }
+    let split = split_stream(mut events, raw)?
+    assert split.text == text && split.calls.is_empty() && events.stream.preview == preview
+}
+
+priv fn expect_ok(delta: str) fails { Error } {
+    let raw = "${reasoning_prefix()}${sse(delta)}${terminal(completed("$REASONING,$OK_MESSAGE"))}"
+    expect_text(raw, "ok", "ok")?
+}
+
+test "an explicit index identifies a message after unfinished reasoning" {
+    expect_ok(r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"ok"}"#)?
+}
+
+test "a known item ID identifies a message after unfinished reasoning" {
+    expect_ok(r#"{"type":"response.output_text.delta","item_id":"m","content_index":0,"delta":"ok"}"#)?
+}
+
+test "text without an index or ID belongs to the only open message after reasoning" {
+    expect_ok(OK_DELTA)?
+}
+
+test "inferred text and repeated snapshots append once and respect final message order" {
+    let delta = sse(OK_DELTA)
+    let text = sse(r#"{"type":"response.output_text.done","text":"ok"}"#)
+    let part = sse(r#"{"type":"response.content_part.done","part":{"type":"output_text","text":"ok"}}"#)
+    let item = item_done(1, OK_MESSAGE)
+    let end = terminal(completed("$REASONING,$OK_MESSAGE"))
+    expect_text("${reasoning_prefix()}$delta$text$part$item$item$end", "ok", "ok")?
+
+    // The later message seals first. A preview cannot insert the earlier text before it.
+    let later = MESSAGE_ITEM.replace("Inspecting", "B")
+    let start = "${open_message(0, "m")}${open_message(1, "n")}${item_done(1, later)}"
+    expect_text("$start$delta${terminal(completed("$OK_MESSAGE,$later"))}", "okB", "B")?
+}
+
+test "an open call is not a message candidate and still needs a completed item" {
+    let call = item_done(0, CALL_ITEM).replace("output_item.done", "output_item.added").replace("completed", "in_progress")
+    let raw = "$call${open_message(1, "m")}${sse(OK_DELTA)}${terminal(completed("$CALL_ITEM,$OK_MESSAGE"))}"
+    let events = Events { stream: Stream { previewing: true } }
+    let split = split_stream(mut events, raw)?
+    assert events.stream.preview == "ok" && split.text == "ok" && split.calls == [read_call()]
+    let buffered = parse_stream(raw)?
+    assert buffered.text == "ok" && buffered.calls == [read_call()]
+}
+
+priv fn reject_stream(raw: str, expected: Error, stage: StreamIssue, reason: Option<TextPositionReason> = .None) {
+    assert (try parse_stream(raw)) is .Err(e) && e == expected
+    let events = Events { stream: Stream { previewing: true } }
+    assert (try split_stream(mut events, raw)) is .Err(e) && e == expected
+    assert events.stream.stage == stage && events.stream.position_reason == reason && events.stream.result.is_none()
+}
+
+test "ambiguous text cannot authorize a call even if the final snapshot fits the cursor" {
+    let first = open_message(0, "m")
+    let second = open_message(1, "n")
+    let empty = r#"{"type":"message","id":"n","content":[]}"#
+    let end = terminal(completed("$OK_MESSAGE,$empty,$CALL_ITEM"))
+    for start in ["$first$second", "$second$first"] {
+        reject_stream("$start${sse(OK_DELTA)}$end", .InvalidResponse, .TextPosition, .Some(.NoUniqueMessage))
+    }
+}
+
+test "a text event needs a unique open message even without preceding item snapshots" {
+    let a = sse(r#"{"type":"response.output_text.delta","output_index":0,"delta":"A"}"#)
+    let b = sse(r#"{"type":"response.output_text.delta","output_index":1,"delta":"B"}"#)
+    let anonymous = sse(r#"{"type":"response.output_text.delta","delta":"ok"}"#)
+    let end = terminal(completed(""))
+    reject_stream("$a$b$anonymous$end", .InvalidResponse, .TextPosition, .Some(.NoUniqueMessage))
+    expect_text("$a$b$b$end", "ABB", "ABB")?
+}
+
+test "a missing position cannot override explicit fields or identify a different item" {
+    let start = reasoning_prefix()
+    let end = terminal(completed("$REASONING,$OK_MESSAGE,$CALL_ITEM"))
+    let fixtures: Vec<(str, TextPositionReason)> = [
+        (r#""output_index":0,"item_id":"m""#, .ItemConflict),
+        (r#""output_index":1,"item_id":"r""#, .ItemConflict),
+        (r#""output_index":2,"item_id":"m""#, .ItemConflict),
+        (r#""item_id":"r""#, .ItemConflict), (r#""item_id":"unknown""#, .UnknownItem),
+        (r#""output_index":"one","item_id":"m""#, .InvalidField), (r#""output_index":null"#, .InvalidField),
+        (r#""output_index":1,"item_id":42"#, .InvalidField), (r#""item_id":null"#, .InvalidField),
+        (r#""item_id":" ""#, .InvalidField), (r#""content_index":false"#, .InvalidField),
+        (r#""content_index":null"#, .InvalidField), (r#""content_index":18446744073709551615"#, .InvalidField)
+    ]
+    for (fields, reason) in fixtures {
+        let delta = sse("{\"type\":\"response.output_text.delta\",$fields,\"delta\":\"ok\"}")
+        reject_stream("$start$delta$end", .InvalidResponse, .TextPosition, .Some(reason))
+    }
+}
+
+test "a sealed message cannot accept another part or an anonymous delta" {
+    let done = item_done(0, OK_MESSAGE)
+    let end = terminal(completed(""))
+    let call = item_done(1, CALL_ITEM)
+    let extra = sse(r#"{"type":"response.output_text.done","item_id":"m","content_index":1,"text":"extra"}"#)
+    let late = sse(r#"{"type":"response.output_text.delta","output_index":0,"delta":"late"}"#)
+    let annotation = extra.replace("output_text.done", "output_text.annotation.added")
+    for event in [extra, annotation] {
+        reject_stream("$done$event$call$end", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+    }
+    reject_stream("$done$late$call$end", .InvalidResponse, .TextOrder)
+    reject_stream("$done${sse(OK_DELTA)}$call$end", .InvalidResponse, .TextPosition, .Some(.NoUniqueMessage))
+}
+
+test "a preview never replaces terminal validation or completes a pending call" {
+    let raw = "${reasoning_prefix()}${sse(OK_DELTA)}"
+    let wrong = OK_MESSAGE.replace("ok", "different")
+    reject_stream("$raw${terminal(completed("$REASONING,$wrong,$CALL_ITEM"))}", .InvalidResponse, .FinalOutput)
+    let cancelled = sse(r#"{"type":"response.cancelled"}"#)
+    reject_stream("$raw$cancelled", .Incomplete, .ProviderIncomplete)
+    let args = sse(r#"{"type":"response.function_call_arguments.done","output_index":2,"arguments":"{}"}"#)
+    let done = "${item_done(0, REASONING)}${item_done(1, OK_MESSAGE)}"
+    reject_stream("$raw$done$args${terminal(completed(""))}", .Incomplete, .FinalOutput)
+}
