@@ -152,7 +152,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
         }
         .Threshold => {
             if (try save_preference(app.dir, .Threshold(index))) is .Err(e) {
-                line(mut app, "  ! ", "Cannot save auto compact threshold: $e.")
+                line(mut app, "  ! ", "Cannot save auto compact threshold. ${storage_message(e)}")
             } else { app.settings.compaction_threshold = index }
         }
         .Approval => select_approval(mut app, if index == 0 { .Yolo } else { .Auto })

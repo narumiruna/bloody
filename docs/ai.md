@@ -37,7 +37,7 @@ pub fn ask_codex(credential: ai.Credential, prompt: str) -> ai.Completion
 }
 ```
 
-Both examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. It uses server-sent events internally. Requests have a 120-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
+Both examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. It uses server-sent events internally. Model requests have a 600-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
 
 For a vision-capable model, attach one or more images to a user message in `ai.complete` or `ai.respond`. Supply encoded file bytes (`Vec<u8>`) in PNG, JPEG, WebP or non-animated GIF format. The library sends text first (omit it with `content: ""`), then images in order as base64 data URLs. The 8 MiB request limit includes that encoding and all conversation history. File paths in text are not read automatically.
 
@@ -62,6 +62,8 @@ let reply = ai.respond(model, credential, input, tools)?
 ```
 
 For incremental text on either provider, use `ai.respond_stream(model, credential, input, tools, effort, multiple_calls) { delta => … }`. The callback receives provisional text fragments, not tool arguments. Replace the preview with the returned `Completion.text` rather than appending it. Only the successful return value contains verified calls and usage.
+
+For more detail on a failed stream, use `ai.respond_stream_detailed` with the same arguments. It fails with `ai.StreamFailure` instead of `ai.Error`. The `error` field holds the original error. The optional `issue` field identifies a validation step, such as `.ToolCall`, `.Usage` or `.UnexpectedEnd`, without exposing the response body. If the transfer fails after a refusal or an explicit incomplete response, `error` keeps the transfer failure and `issue` records `.Refusal` or `.ProviderIncomplete`. Both functions send at most one request. The [bd retry policy](bd.md#model-request-retries) is separate from the library.
 
 For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:
 

@@ -38,7 +38,7 @@ test "program status waits for the whole queue and retains the final result unti
         on_key(mut app, .Enter)
         schedule(mut app)
         assert app.job.take() is .Some(.Model { .. })
-        receive(mut app, .Error(.Http { status: 403 }))
+        receive(mut app, request_error(.Http { status: 403 }))
         schedule(mut app)
         assert program_status(app) == .Error
         submit(mut app, "retry", false)

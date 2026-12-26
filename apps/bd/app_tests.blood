@@ -1,5 +1,24 @@
 namespace bd
 
+priv fn request_error(error: ai.Error) -> Reply { .Error(ai.StreamFailure { error }) }
+
+test "a rolled-back preference does not claim the new value is active" {
+    assert storage_message(.SettingsNotSynced).contains("restored the previous settings")
+}
+
+test "OAuth HTTP failures give sign-in guidance rather than model selection" {
+    provide { std.sys.MemFs } {
+        let statuses: Vec<u64> = [403, 404]
+        for status in statuses {
+            let app = sample_app()
+            let outcome = receive(mut app, .Login(.Err(.Http { status })))
+            assert outcome is .Provider(.Http { status: code }) && code == status
+            assert app.transcript.contains("sign-in failed (HTTP $status)") && app.transcript.contains("/login")
+            assert !app.transcript.contains("/model") && program_status(app) == .Error
+        }
+    }
+}
+
 priv fn sample_app() -> App {
     App {
         dir: "/config", config_path: "/config", binding: .Some(identity(fake_key()))
@@ -58,7 +77,7 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
         submit(mut app, "next", true)
         submit(mut app, "correction", false)
         assert app.screen is .Chat && app.session.queued() == 2
-        receive(mut app, .Error(.Http { status: 401 }))
+        receive(mut app, request_error(.Http { status: 401 }))
         schedule(mut app)
         assert app.job.is_none() && !app.session.busy()
         assert app.transcript.contains("not sent") && app.transcript.contains("correction")
@@ -189,7 +208,7 @@ test "interrupted previews remain marked on screen but cannot enter the next req
             let _ = app.job.take()
             preview_reply(mut app, "partial")
             if cancel { on_key(mut app, .Interrupt) }
-            else { receive(mut app, .Error(.TransportFailed)) }
+            else { receive(mut app, request_error(.TransportFailed)) }
             preview_reply(mut app, "late delta")
             assert app.streaming.is_empty() && !app.session.busy() && !app.transcript.contains("late delta")
             assert app.transcript.contains("partial") && app.transcript.contains("Interrupted response")
@@ -313,7 +332,7 @@ test "/reload applies saved settings only while idle and preserves the conversat
         assert app.sent == ["first"] && app.transcript.contains("Settings reloaded")
         write_private(path, "{}")?
         submit(mut app, "/reload", false)
-        assert app.settings == next && app.transcript.contains("InvalidSettings")
+        assert app.settings == next && app.transcript.contains("Invalid settings")
         write_private(path, std.json.encode(account_settings()))?
         submit(mut app, "/reload", false)
         assert app.settings == next && app.transcript.contains("Provider changed")

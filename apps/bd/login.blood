@@ -38,9 +38,7 @@ priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { st
             app.settings = Settings { approval: app.settings.approval, debug: app.settings.debug, compaction_threshold: app.settings.compaction_threshold, thinking: app.settings.thinking }
             reset_session(mut app)
         }
-        if e is .StorageBusy { line(mut app, "  ! ", BUSY_MESSAGE) }
-        else if e is .ApprovalChanged { line(mut app, "  ! ", "Bash approval changed in another session. Use /reload.") }
-        else { line(mut app, "  ! ", "Could not save login: $e. Check ~/.bd and use /login again.") }
+        line(mut app, "  ! ", "Could not save login. ${storage_message(e)}")
         app.foreground = .Error
         return .StorageError
     }

@@ -9,21 +9,9 @@ priv enum Job {
 priv enum Reply {
     Model(ai.Completion)
     Tool(coding_agent.ToolResult)
-    Login(ai.Credential)
+    Login(Result<ai.Credential, ai.Error>)
     Storage(StorageError)
-    Error(ai.Error)
-}
-
-priv fn explain(e: ai.Error) -> str {
-    match e {
-        .Http { status: 401 } | .Expired | .WrongCredential | .InvalidCredential =>
-            "Authentication failed. Use /login to sign in again."
-        .Http { status: 403 } | .Http { status: 404 } | .UnknownModel =>
-            "Check account access or choose another model with /model."
-        .RequestTooLarge => "The full request exceeds 8 MiB. Use /new to start a fresh conversation."
-        .InvalidCallback => "Invalid redirect URL. Start again with /login."
-        _ => "OpenAI request failed: $e"
-    }
+    Error(ai.StreamFailure)
 }
 
 priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
@@ -36,7 +24,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
             let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            let result = try ai.respond_stream(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
+            let result = try ai.respond_stream_detailed(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
                 buffer_text(pending, delta)
             }
             match move result {
@@ -45,36 +33,40 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
             }
         }
         .Tool { call, approval } => .Tool(approval.run(call, project, dir, skill))
-        .Login { login, callback } => match try ai.finish_login(login, callback) {
-            .Ok(credential) => .Login(move credential)
-            .Err(e) => .Error(e)
-        }
+        .Login { login, callback } => .Login(try ai.finish_login(login, callback))
     }
 }
 
 priv const SKIP_FAILED: str = "Skipped: an earlier action failed. Reassess before continuing."
 
-priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
+priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome needs { std.sys.Fs } {
     let active = app.active.take()
     if active.is_some() { app.transcript.dismiss_preview() }
     app.working = ""
     match move reply {
         .Storage(e) => {
             if e is .LoginRequired || e is .LoginChanged { app.binding = .None; invalidate_compaction(mut app) }
-            let reason = match e {
-                .StorageBusy => BUSY_MESSAGE
-                .LoginRequired => "Use /login to sign in again."
-                .LoginChanged => "The login changed. Use /login to start a fresh conversation."
-                _ => "Cannot load login: $e. Check ~/.bd or use /login."
-            }
-            stop(mut app, reason)
+            stop(mut app, storage_message(e))
             .StorageError
         }
-        .Error(e) => {
-            stop(mut app, explain(e))
+        .Error(failure) => {
+            let reason = explain(failure.error, failure.issue)
+            if retries > 0 {
+                reason.push(if retries == 1 { " Stopped after 1 retry." } else { " Stopped after $retries retries." })
+            }
+            if retry_delay(failure, 0) > 0 { reason.push(" Try again later.") }
+            stop(mut app, reason)
+            .Provider(failure.error)
+        }
+        .Login(.Ok(credential)) => signed_in(mut app, credential)
+        .Login(.Err(e)) => {
+            let reason = match e {
+                .Http { status } => "OpenAI sign-in failed (HTTP $status). Check your account and try /login again."
+                _ => explain(e)
+            }
+            stop(mut app, reason)
             .Provider(e)
         }
-        .Login(credential) => signed_in(mut app, credential)
         .Model(response) => {
             if app.compact.sent_generation == app.session.generation() {
                 app.compact.measured_at = app.session.history.len()

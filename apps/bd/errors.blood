@@ -1,0 +1,65 @@
+namespace bd
+
+priv fn stream_message(issue: ai.StreamIssue) -> str {
+    match issue {
+        .History => "Tool calls and results in this conversation do not match. Use /new to start over."
+        .HttpStatus => "bd could not read the HTTP status from curl."
+        .Encoding => "The OpenAI response contained invalid UTF-8."
+        .Event => "bd could not read an event in the OpenAI response."
+        .EventOrder => "OpenAI sent more data after the response ended."
+        .OutputItem => "bd could not verify an item in the OpenAI response."
+        .ToolCall => "bd could not verify a tool call in the OpenAI response."
+        .Text => "bd could not verify the streamed reply text."
+        .FinalOutput => "bd could not verify the final OpenAI response against the stream."
+        .EmptyOutput => "OpenAI returned no text or tool calls."
+        .Usage => "bd could not read the token counts in the OpenAI response."
+        .ReusedCall => "OpenAI reused an earlier tool call ID. bd rejected the reply."
+        .UnexpectedEnd => "The OpenAI stream ended before the reply was complete."
+        .Refusal => "The model declined the request before the transfer failed. Try rephrasing it."
+        .ProviderIncomplete => "OpenAI marked the reply incomplete before the transfer failed. Try a shorter request."
+    }
+}
+
+priv fn explain(e: ai.Error, issue: Option<ai.StreamIssue> = .None) -> str {
+    if issue is .Some(detail) { return stream_message(detail) }
+    match e {
+        .Http { status: 401 } => "Authentication failed (HTTP 401). Use /login to sign in again."
+        .Expired | .WrongCredential | .InvalidCredential | .InvalidToken =>
+            "Authentication failed. Use /login to sign in again."
+        .Http { status } if status == 403 || status == 404 =>
+            "Model unavailable (HTTP $status). Check account access or choose another model with /model."
+        .UnknownModel => "Unknown model. Choose another model with /model."
+        .Http { status: 408 } => "OpenAI timed out waiting for the request (HTTP 408)."
+        .Http { status: 429 } => "OpenAI rate or usage limit reached (HTTP 429)."
+        .Http { status } if status >= 500 => "OpenAI server error (HTTP $status)."
+        .Http { status } => "OpenAI rejected the request (HTTP $status)."
+        .UnknownProvider => "Unknown provider. Use /login to select a sign-in method."
+        .InvalidImage => "bd could not send the image. Check its format and size."
+        .RequestTooLarge => "The full request exceeds 8 MiB. Use /new to start a fresh conversation."
+        .ResponseTooLarge => "The OpenAI reply exceeds 8 MiB. Ask for a shorter reply."
+        .InvalidCallback => "Invalid redirect URL. Start again with /login."
+        .RandomFailed => "bd could not generate a secure sign-in code. Try /login again."
+        .TransportFailed => "The connection to OpenAI failed."
+        .Timeout => "The request to OpenAI timed out."
+        .InvalidResponse => "bd could not validate the OpenAI response."
+        .Incomplete => "OpenAI did not complete the reply. Try a shorter request."
+        .Refused => "The model declined this request. Try rephrasing it."
+        .ResponseFailed => "OpenAI reported a failure while generating the reply."
+    }
+}
+
+priv fn storage_message(e: StorageError) -> str {
+    match e {
+        .StorageBusy => BUSY_MESSAGE
+        .UnsafePermissions => "Check ~/.bd permissions: directory 0700, files 0600, no links."
+        .ConfigChanged => "The ~/.bd directory changed. Restart bd."
+        .InvalidSettings => "Invalid settings. Check ~/.bd/settings.json."
+        .ApprovalChanged => "Bash approval changed in another session. Use /reload."
+        .SettingsNotSynced => "bd could not sync ~/.bd and restored the previous settings."
+        .InvalidAuth => "Invalid saved credentials. Check ~/.bd/auth.json."
+        .LoginRequired => "Use /login to sign in again."
+        .LoginUncertain => "bd could not confirm the saved login. Use /login again."
+        .LoginChanged => "The login changed. Use /login to start a fresh conversation."
+        .StorageUnavailable => "bd could not access the required data in ~/.bd."
+    }
+}

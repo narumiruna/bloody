@@ -1,0 +1,50 @@
+namespace bd
+
+test "model retries are bounded and distinguish a broken stream from a provider decision" {
+    let transient: Vec<ai.StreamFailure> = [
+        ai.StreamFailure { error: .Timeout }, ai.StreamFailure { error: .TransportFailed },
+        ai.StreamFailure { error: .Http { status: 408 } }, ai.StreamFailure { error: .Http { status: 429 } },
+        ai.StreamFailure { error: .Http { status: 503 } },
+        ai.StreamFailure { error: .InvalidResponse, issue: .Some(.FinalOutput) },
+        ai.StreamFailure { error: .Incomplete, issue: .Some(.UnexpectedEnd) }
+    ]
+    for failure in transient {
+        assert retry_delay(failure, 0) == 2 && retry_delay(failure, 1) == 4
+        assert retry_delay(failure, 2) == 8 && retry_delay(failure, 3) == 0
+    }
+    let terminal: Vec<ai.Error> = [
+        .Http { status: 400 }, .Http { status: 401 }, .Http { status: 403 }, .Http { status: 501 },
+        .Expired, .InvalidCredential, .InvalidToken, .RequestTooLarge, .ResponseTooLarge,
+        .InvalidResponse, .Incomplete, .ResponseFailed, .Refused
+    ]
+    for error in terminal {
+        assert retry_delay(ai.StreamFailure { error }, 0) == 0
+        assert !explain(error).contains("Error.")
+    }
+    for issue in [ai.StreamIssue.Refusal, .ProviderIncomplete] {
+        assert retry_delay(ai.StreamFailure { error: .TransportFailed, issue: .Some(issue) }, 0) == 0
+        assert retry_delay(ai.StreamFailure { error: .Timeout, issue: .Some(issue) }, 0) == 0
+    }
+    for issue in [ai.StreamIssue.History, .HttpStatus] {
+        assert retry_delay(ai.StreamFailure { error: .InvalidResponse, issue: .Some(issue) }, 0) == 0
+    }
+}
+
+test "the final error names the failed validation step, stops the turn and logs only its category" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "private question", false)
+        submit(mut app, "private follow-up", true)
+        let trace = Trace { operation: .Model }
+        let reply = Reply.Error(ai.StreamFailure { error: .InvalidResponse, issue: .Some(.ToolCall) })
+        trace_reply(mut trace, reply)
+        let outcome = receive(mut app, move reply, 3)
+        assert app.transcript.contains("could not verify a tool call") && app.transcript.contains("Stopped after 3 retries")
+        assert !app.transcript.contains("InvalidResponse") && app.transcript.contains("not sent  private follow-up")
+        assert !app.session.busy() && program_status(app) == .Error
+        let entry = debug_line(app, .Finish { trace, outcome })
+        assert entry.error == "invalid_response" && entry.issue == .Some(.ToolCall) && entry.retry_after_ms.is_none()
+        let json = std.json.encode(entry)
+        assert json.contains(r#""issue":"tool_call""#) && !json.contains("private")
+    }
+}

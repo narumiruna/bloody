@@ -81,7 +81,7 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, project: std.os.Fd
     .None
 }
 
-priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>, retries: u64 = 0) needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..traces.len() {
         let trace = traces[i]
         if i > 0 { app.active = app.siblings.pop_front() }
@@ -94,7 +94,7 @@ priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>)
                 a.duration_ms = item.duration_ms
                 app.active = .Some(move a)
             }
-            receive(mut app, move item.reply)
+            receive(mut app, move item.reply, retries)
         } else if app.active.is_some() {
             receive(mut app, .Tool(coding_agent.ToolResult { output: agent.INTERRUPTED.clone(), status: .Interrupted }))
         } else { Outcome.Cancelled }
@@ -102,31 +102,12 @@ priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>)
     }
 }
 
-priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
+priv fn run_attempt(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, project: std.os.Fd, jobs: [Job],
+    results: std.sync.Channel<Summary>, mut done: Map<u64, Finished>) -> Option<tui.Key>
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
-    check_config(app)?
-    if app.session.busy() { let _ = tick(mut app) }
-    let jobs = dispatch(app.session, move job, project)
-    app.working = match jobs[0] {
-        .Model { .. } => "Thinking"
-        .Tool { .. } => if jobs.len() > 1 { "Running ${jobs.len()} tools" }
-            else if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
-        .Login { .. } => "Signing in"
-    }
-    let (ranged, edits): (Option<bool>, Option<u64>) = if app.active is .Some(a) { (a.ranged, a.edit_count) } else { (.None, .None) }
-    let traces: Vec<Trace> = [start_trace(mut app, operation(jobs[0]), ranged, edits)]
-    for i in 1..jobs.len() {
-        if jobs[i] is .Tool { call, approval } {
-            let display = activity(call, approval)
-            traces.push(start_trace(mut app, operation(jobs[i]), display.ranged, display.edit_count))
-            app.siblings.push_back(move display)
-        }
-    }
-    if !app.siblings.is_empty() { preview_tools(mut app) }
     render(mut app, terminal)?
     let cancel: Option<tui.Key> = .None
-    let done: Map<u64, Finished> = Map.new()
     let replies = std.sync.Channel.new<Finished>(jobs.len())
     defer std.sync.Channel.release(move replies)
     // Coalesce text between terminal polls without blocking the worker on
@@ -172,7 +153,57 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
     }
     check_config(app)?
     let _ = tick(mut app)
-    finish_jobs(mut app, traces, mut done)
+    move cancel
+}
+
+priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+            std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
+    check_config(app)?
+    if app.session.busy() { let _ = tick(mut app) }
+    let jobs = dispatch(app.session, move job, project)
+    app.working = match jobs[0] {
+        .Model { .. } => "Thinking"
+        .Tool { .. } => if jobs.len() > 1 { "Running ${jobs.len()} tools" }
+            else if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
+        .Login { .. } => "Signing in"
+    }
+    let (ranged, edits): (Option<bool>, Option<u64>) = if app.active is .Some(a) { (a.ranged, a.edit_count) } else { (.None, .None) }
+    let traces: Vec<Trace> = [start_trace(mut app, operation(jobs[0]), ranged, edits)]
+    for i in 1..jobs.len() {
+        if jobs[i] is .Tool { call, approval } {
+            let display = activity(call, approval)
+            traces.push(start_trace(mut app, operation(jobs[i]), display.ranged, display.edit_count))
+            app.siblings.push_back(move display)
+        }
+    }
+    if !app.siblings.is_empty() { preview_tools(mut app) }
+    // Keep the original input frozen, including completed tool results. Do not
+    // advance the session, consume queued prompts or redispatch tools on retry.
+    let retries: u64 = 0
+    let cancel = loop {
+        let done: Map<u64, Finished> = Map.new()
+        let key = run_attempt(mut app, mut pins, mut terminal, project, jobs, results, mut done)?
+        if key.is_none() && jobs[0] is .Model { .. } && done.get_view(0) is .Some(item) && item.reply is .Error(failure) {
+            let delay = retry_delay(failure, retries)
+            if delay > 0 {
+                let trace = traces[0]
+                trace.duration_ms = .Some(item.duration_ms)
+                trace.issue = failure.issue
+                trace.retry_after_ms = .Some(delay * 1000)
+                log_event(mut app, .Finish { trace, outcome: .Provider(failure.error) })
+                retries += 1
+                let interrupt = wait_for_retry(mut app, mut pins, project, mut terminal, results, failure, retries, delay)?
+                if interrupt.is_some() { break move interrupt }
+                check_config(app)?
+                app.working = "Thinking · Retry $retries/$MAX_RETRIES"
+                traces[0] = start_trace(mut app, .Model)
+                continue
+            }
+        }
+        finish_jobs(mut app, traces, mut done, retries)
+        break move key
+    }
     if jobs[0] is .Tool { call, .. } && call.name == "bash" { app.branch = branch_name() }
     let .Some(key) = cancel else { return }
     on_key(mut app, key)
@@ -374,7 +405,7 @@ Example:
                 1
             }
             e => {
-                std.sys.Stdio.eprintln("Check ~/.bd: $e")
+                std.sys.Stdio.eprintln(storage_message(e))
                 1
             }
         }

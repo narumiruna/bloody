@@ -113,7 +113,7 @@ test "Working clears on failure and Ctrl+C" {
         assert !frame(mut app, 80, 24).contains("Working…")
         submit(mut app, "second", false)
         assert frame(mut app, 80, 24).contains("Working…")
-        receive(mut app, .Error(.Http { status: 500 }))
+        receive(mut app, request_error(.Http { status: 500 }))
         assert !frame(mut app, 80, 24).contains("Working…")
     }
 }
