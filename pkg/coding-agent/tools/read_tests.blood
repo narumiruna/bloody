@@ -32,6 +32,22 @@ test "streamed ranges count across chunks, validate the suffix and stop at 2000 
     }
 }
 
+test "a compact continuation header preserves a complete first line near 50 KiB" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-page-header") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let first = "${std.text.repeat("x", 51139)}\n"
+            let last = std.text.repeat("y", 100)
+            std.sys.write_text("$root/f", "$first$last")?
+            let page = Approval.Yolo.run(call("read", r#"{"path":"f"}"#), project, "$root/.bd")
+            assert page.status == .Ok && page.truncated && page.output.len() <= OUTPUT_LIMIT
+            assert page.output.ends_with(first) && page.output.contains("Continue with offset=2.")
+            assert run(root, "read", r#"{"path":"f","offset":2}"#) == "Lines 2–2 of 2\n$last"
+        }?
+    }
+}
+
 test "read normalizes large images and preserves originals and small files" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-resize") { root =>

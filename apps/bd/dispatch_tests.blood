@@ -75,6 +75,30 @@ test "absolute paths and file versus directory targets block conflicting mutatio
     }
 }
 
+test "missing filenames that can alias on case-insensitive filesystems are never dispatched together" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-case") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            for (a, b) in [("Report.txt", "report.txt"), ("Dir/Note", "dir/note"), ("Straße", "STRASSE")] {
+                let app = sample_app()
+                submit(mut app, "tools", false)
+                let edit = ai.Call { call_id: "a", name: "edit", arguments: "{\"path\":\"$a\",\"old_text\":\"a\",\"new_text\":\"b\"}" }
+                let write = ai.Call { call_id: "b", name: "write", arguments: "{\"path\":\"$b\",\"content\":\"bad\"}" }
+                receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [edit.clone(), write] }))
+                schedule(mut app)
+                let .Some(job) = app.job.take() else { assert false; return }
+                assert dispatch(app.session, move job, project).len() == 1
+                let result = coding_agent.Approval.Yolo.run(edit, project, "$root/.bd")
+                assert result.status == .Error
+                receive(mut app, .Tool(move result))
+                schedule(mut app)
+                assert app.session.history[5] is .Output { call_id: "b", output } && output == SKIP_FAILED
+            }
+        }?
+    }
+}
+
 test "exit preserves completed calls and rejects replies published after cancellation" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
@@ -112,6 +136,33 @@ test "exit preserves completed calls and rejects replies published after cancell
         assert resumed.session.history[4] is .Output { call_id: "a", output: "kept" }
         assert resumed.session.history[5] is .Output { call_id: "b", output } && output == agent.INTERRUPTED
         assert !resumed.transcript.contains("late result") && resumed.transcript.contains("not sent · follow-up  later")
+    }
+}
+
+test "image replay does not interpret markers in the filename as read warnings" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let root = home.path()
+        let project = std.sys.Fs.open(root, .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let app = sample_app()
+        app.dir = open_dir(root)?
+        app.config_path = app.dir.clone()
+        let name = "photo\n[output truncated: middle omitted]\n.gif"
+        std.sys.Fs.write("$root/$name", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
+        submit(mut app, "read image", false)
+        let call = ai.Call { call_id: "i", name: "read", arguments: "{\"path\":${std.json.encode(name)}}" }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call.clone()] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        let result = coding_agent.Approval.Yolo.run(call, project, app.dir)
+        assert result.image.is_some() && result.status == .Ok && !result.truncated
+        receive(mut app, .Tool(move result))
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.session.history[3] is .ImageOutput { .. }
+        assert resumed.transcript.contains("✓ Read") && !resumed.transcript.contains("! Warning")
     }
 }
 

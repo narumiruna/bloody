@@ -185,6 +185,8 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
         }
         .ImageOutput { call_id, output, image } => {
             if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
+            // Only successful reads carry images. Their filenames are not status markers.
+            recovery.results.push_back(ResultInfo { at: session.history.len(), status: .Ok, truncated: false })
             session.history.push(.ImageOutput { call_id, output, image: decode_image(image)? })
         }
     }

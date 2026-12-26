@@ -113,8 +113,15 @@ priv fn read_file(fd: std.os.Fd, size: u64, args: Map<str, str>) -> ToolResult n
         return ToolResult { output: "${page_header(offset, shown, total)}$text", truncated: true }
     }
     // A missing newline in a previously short first line means the file changed.
-    if page.first_end - page.start <= room { return failed(CHANGED.clone()) }
+    let first = page.first_end - page.start
+    if first <= room { return failed(CHANGED.clone()) }
     let note = if offset < last { " Continue with offset=${offset + 1}." } else { "" }
+    // A line offset cannot recover a missing middle. Try a shorter header first.
+    let compact = "Warning: line $offset of $total.$note\n"
+    if first <= OUTPUT_LIMIT - compact.len() {
+        let text = std.text.from_utf8_slice(bytes[..first]) ?? return failed(INVALID_TEXT.clone())
+        return ToolResult { output: "$compact$text", truncated: first < length }
+    }
     let warning = "Warning: line $offset of $total truncated (50 KiB limit).$note\n"
     let half = (OUTPUT_LIMIT - warning.len() - OMITTED.len()) / 2
     let head = std.text.from_utf8_slice(bytes[..std.bytes.utf8_safe_prefix_len(bytes, half)]) ?? return failed(INVALID_TEXT.clone())
