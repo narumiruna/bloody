@@ -27,7 +27,7 @@ priv fn sample_app() -> App {
 }
 
 test "slash commands stay local; cancelled sign-in never exposes credentials or changes the model" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         for command in ["/login", "/settings", "/model", "/unknown"] {
             submit(mut app, command, false)
@@ -47,7 +47,7 @@ test "slash commands stay local; cancelled sign-in never exposes credentials or 
 }
 
 test "/new clears the conversation and recall history but keeps the account and model" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "first", false)
         submit(mut app, "/new", false)
@@ -68,7 +68,7 @@ test "/new clears the conversation and recall history but keeps the account and 
 }
 
 test "busy commands do not alter model, steers and follow-ups are cancelled on failure" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "read first", false)
         schedule(mut app)
@@ -86,7 +86,7 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
 }
 
 test "YOLO and project files run without a menu and return one result per call" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "change", false)
         schedule(mut app)
@@ -109,7 +109,7 @@ test "YOLO and project files run without a menu and return one result per call" 
 }
 
 test "Auto skip and invalid calls continue the same task without extra model turns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-loop") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -175,7 +175,7 @@ test "summaries validate the active schema and never print file bodies or invali
 }
 
 test "streaming is display-only across queue notices and replaces partial Markdown exactly once" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "task", false)
         schedule(mut app)
@@ -200,7 +200,7 @@ test "streaming is display-only across queue notices and replaces partial Markdo
 }
 
 test "interrupted previews remain marked on screen but cannot enter the next request" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc } {
         for cancel in [true, false] {
             let app = sample_app()
             submit(mut app, "task", false)
@@ -221,7 +221,7 @@ test "interrupted previews remain marked on screen but cannot enter the next req
 }
 
 test "only replies render Markdown; queued input survives the running Bash preview" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "**文字**", false)
         schedule(mut app)
@@ -245,7 +245,7 @@ test "only replies render Markdown; queued input survives the running Bash previ
 }
 
 test "chat arrows recall only submitted messages and restore the draft and cursor" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Up)
         assert app.editor.text.is_empty()
@@ -280,7 +280,7 @@ test "chat arrows recall only submitted messages and restore the draft and curso
 }
 
 test "read passes original image bytes through the worker to the next model request" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-image") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -306,7 +306,7 @@ test "read passes original image bytes through the worker to the next model requ
 }
 
 test "/reload applies saved settings only while idle and preserves the conversation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -351,7 +351,7 @@ test "startup prompt accepts one nonblank message or no arguments" {
 }
 
 test "recall refreshes dismissed or busy slash suggestions for the restored draft only" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         for busy in [false, true] {
             let app = sample_app()
             submit(mut app, "prior", false)
@@ -394,7 +394,7 @@ test "inspection summaries recognize literal quotes, discovery and read-only Git
         assert activity_row(a, true).label.starts_with("Bash · ")
         assert activity_row(a, false).label == "Bash · $action"
     }
-    let app = shell_preview("rg -n 'fn main' pkg")
+    let app = provide { std.os.Libc } { shell_preview("rg -n 'fn main' pkg") }
     assert frame(mut app, 80, 16).contains("Bash · Searching for fn main in pkg -n")
     app.transcript.toggle_tools()
     assert frame(mut app, 80, 16).contains("rg -n 'fn main' pkg")
@@ -417,7 +417,7 @@ test "semantic activities accept only simple inspection words and known switches
         assert a.action.is_empty() && activity_row(a, true).label == tui.single_line(command)
     }
     for command in ["rg -n ToolArgTooLarge pkg/ai", "grep -i ToolArgTooLarge pkg/ai"] {
-        let app = shell_preview(command)
+        let app = provide { std.os.Libc } { shell_preview(command) }
         let compact = frame(mut app, 60, 16)
         assert compact.contains("Bash · Searching for ToolArgTooLarge in pkg/ai -")
         app.transcript.toggle_tools()
@@ -448,7 +448,7 @@ test "semantic activities accept only simple inspection words and known switches
 }
 
 test "a failed action skips later changes but not reads and resets at the next response" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "change", false)
         schedule(mut app)
@@ -475,7 +475,7 @@ test "a failed action skips later changes but not reads and resets at the next r
 }
 
 test "multi-read preserves escaped results and closes every call without a batch budget" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "read", false)
         schedule(mut app)
@@ -500,7 +500,7 @@ test "multi-read preserves escaped results and closes every call without a batch
 }
 
 test "a steering correction closes remaining calls after an image without splitting the batch" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "inspect", false)
         schedule(mut app)

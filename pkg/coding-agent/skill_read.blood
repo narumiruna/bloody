@@ -18,7 +18,7 @@ pub fn Skills.for_read(skills: Skills, call: ai.Call, approval: Approval) -> Opt
     move best
 }
 
-priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let root = open_skill_root(skill.source.root, ids)?
     defer std.sys.Fs.close_quiet(move root)
     let base = std.path.parent(skill.location) ?? fail std.sys.io(.Denied, skill.location)
@@ -29,8 +29,20 @@ priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs 
     move dir
 }
 
+// Keep the existing tool API and its capabilities unchanged for callers
+// that do not use skills.
+pub fn Approval.run_with_skill(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str, skill: Option<Skill>)
+    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if call.name == "read" && skill is .Some(entry) {
+        if std.tasks.scope_cancelled() { return interrupted() }
+        let args = arguments(call, approval) ?? return failed(INVALID.clone())
+        return read_skill(entry, args, config_dir) ?? failed(SKILL_CHANGED.clone())
+    }
+    approval.run(call, project, config_dir)
+}
+
 priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str)
-    -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let path = args.get_view("path") ?? return failed(INVALID.clone())
     let base = std.path.parent(skill.location) ?? return failed(INVALID.clone())
     if !skill_path(path) || !std.path.is_under_in(.Posix, path, base) || excluded(skill.source, path) { return failed(INVALID.clone()) }
@@ -46,7 +58,7 @@ priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str)
     apply_file("read", args, "${fd_path(folder)}/$leaf", ids, expected, .Some(skill.source.root.mount))?
 }
 
-pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
     for skill in skills.items {
         if skill.name != name { continue }
         let ids = protected_ids(config_dir) ?? return .Err(SKILL_CHANGED)

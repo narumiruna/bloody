@@ -144,12 +144,9 @@ pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: s
     text_output(result.status, move result.output)
 }
 
-pub fn Approval.run(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str, skill: Option<Skill> = .None) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+pub fn Approval.run(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
     if std.tasks.scope_cancelled() { return interrupted() }
     let args = arguments(call, approval) ?? return failed(INVALID.clone())
-    if call.name == "read" && skill is .Some(entry) {
-        return read_skill(entry, args, config_dir) ?? failed(SKILL_CHANGED.clone())
-    }
     let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
         if approval is .Auto {

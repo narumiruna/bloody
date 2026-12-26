@@ -158,7 +158,7 @@ test "a startup skill notice preserves the debug failure and Bash disclosures" {
 }
 
 test "command suggestions start below the two Bash disclosure rows" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Text("/"))
         let screen = frame(mut app, 80, 14)

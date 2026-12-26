@@ -41,7 +41,14 @@ priv fn skill_credentials(args: str) -> bool {
     false
 }
 
-priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs } {
+// A skill argument may end in Markdown whitespace or a final newline.
+priv fn prompt_text(text: str) -> str {
+    let start = std.text.trim_start_view(text)
+    if start.starts_with(SKILL_PREFIX) { return start.to_owned() }
+    text.trim()
+}
+
+priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
     let end = text.len()
     let start = end
     for pair in std.text.char_indices(text) {
@@ -57,7 +64,7 @@ priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs
     app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
 }
 
-priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if text.is_empty() { return }
     app.startup_notices = false
     app.transcript.follow()
@@ -185,7 +192,7 @@ priv fn reset_recall(mut app: App) {
     app.draft = tui.Editor.new()
 }
 
-priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if app.foreground is .Done || app.foreground is .Error { app.foreground = .Idle }
     if key is .Eof {
         if app.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.", .Cancelled) }
@@ -264,9 +271,9 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         if key is .Enter || key is .AltEnter {
             reset_recall(mut app)
             app.suggestions.labels.clear()
-            let text = app.editor.take().trim()
-            if app.screen is .Chat { submit(mut app, text, key is .AltEnter) }
-            else { submit_secret(mut app, text) }
+            let text = app.editor.take()
+            if app.screen is .Chat { submit(mut app, prompt_text(text), key is .AltEnter) }
+            else { submit_secret(mut app, text.trim()) }
         } else {
             if key is .ShiftEnter {
                 if app.screen != .Chat { return }

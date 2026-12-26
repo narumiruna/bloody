@@ -5,6 +5,29 @@ priv fn fixture(folder: str, meta: str, body: str = "BODY_MARKER") needs { std.s
     std.sys.write_text("$folder/SKILL.md", "---\n$meta\n---\n$body\n")?
 }
 
+test "discovery and skill reads do not need to list a searchable checkout ancestor" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-traverse") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let repo = "$home/parent/repo"
+            let config = "$home/.bd"
+            let guide = "$repo/.agents/skills/local"
+            fixture(guide, "description: Read me")?
+            std.sys.Fs.create_dir("$home/project")?
+            let parent = std.sys.Fs.open("$home/parent", .Read)?
+            defer std.sys.Fs.close_quiet(move parent)
+            std.sys.set_file_mode(parent, 0o111)?
+            defer { let _ = try std.sys.set_file_mode(parent, 0o700) }
+            let roots = pins.discover(repo, home, config)
+            assert roots.len() == 1 && !roots[0].personal
+            let skills = pins.load(roots, config)
+            assert skills.expand("local", "", config).is_ok()
+            assert skill_call(skills, home, "read", "{\"path\":\"$guide/SKILL.md\"}")?.contains("BODY_MARKER")
+        }?
+    }
+}
+
 test "the portable Blood skills load from a nested Git checkout with no changes to the examples" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-example") { home =>
@@ -74,11 +97,11 @@ test "Git boundary, nearest first, lexical collisions, malformed YAML and manual
     }
 }
 
-priv fn skill_call(skills: Skills, home: str, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn skill_call(skills: Skills, home: str, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let project = std.sys.Fs.open("$home/project", .Read)?
     defer std.sys.Fs.close_quiet(move project)
     let request = call(name, args)
-    let result = Approval.Yolo.run(request, project, "$home/.bd", skills.for_read(request, .Yolo))
+    let result = Approval.Yolo.run_with_skill(request, project, "$home/.bd", skills.for_read(request, .Yolo))
     text_output(result.status, move result.output)
 }
 

@@ -13,7 +13,7 @@ priv fn handoff_result(ticket: Ticket) -> Summary {
 }
 
 test "/compact works with auto compact off and only summarizes new history once" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.settings.compaction_threshold = 0
         submit(mut app, "/compact", false)
@@ -38,7 +38,7 @@ test "/compact works with auto compact off and only summarizes new history once"
 }
 
 test "a late manual summary cannot replace the status of a newer task or login" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         for action in ["failure", "new task", "cancel", "/login", "/new"] {
             let app = sample_app()
             submit(mut app, std.text.repeat("goal ", 100), false)
@@ -74,7 +74,7 @@ test "a late manual summary cannot replace the status of a newer task or login" 
 }
 
 test "threshold freezes once, isolates prompt, ignores stale usage and invalidates old tickets" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let below = at_capacity(163199)
         schedule(mut below)
         assert below.compact.active.is_none() && below.job.is_some()
@@ -100,7 +100,7 @@ test "threshold freezes once, isolates prompt, ignores stale usage and invalidat
 }
 
 test "capacity wait retains the model step, handles input, and stops safely when disabled" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = at_capacity(260000)
         app.settings.compaction_threshold = 100
         schedule(mut app)
@@ -146,7 +146,7 @@ test "summary failure backs off without changing foreground state" {
 }
 
 test "a late handoff preserves an executing tool, queued steering and its output exactly once" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = at_capacity(163200)
         schedule(mut app)
         let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
@@ -238,7 +238,7 @@ test "threshold preference validates integer range and defaults old files" {
 }
 
 test "resume skips invalid optional checkpoints but never hides a split tool exchange" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = at_capacity(163200)
@@ -266,7 +266,7 @@ test "resume skips invalid optional checkpoints but never hides a split tool exc
 }
 
 test "checkpoint journal cursor is independent of raw history and replay hides the handoff" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = at_capacity(163200)

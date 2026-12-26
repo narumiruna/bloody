@@ -320,7 +320,7 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
 priv fn initial_prompt(args: Vec<str>) -> Option<str> {
     if args.is_empty() { return .Some("") }
     if args.len() != 2 || (args[0] != "--prompt" && args[0] != "-p") { return .None }
-    let text = args[1].trim()
+    let text = prompt_text(args[1])
     if text.is_empty() { return .None }
     .Some(move text)
 }

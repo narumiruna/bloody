@@ -31,7 +31,7 @@ test "model retries are bounded and distinguish a broken stream from a provider 
 }
 
 test "the final error names the failed validation step, stops the turn and logs only its category" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "private question", false)
         submit(mut app, "private follow-up", true)

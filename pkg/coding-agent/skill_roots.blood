@@ -61,24 +61,31 @@ priv fn reserved_child(bounds: ProjectBoundaries, parent: std.os.Fd, part: str, 
     false
 }
 
+// Linux O_PATH requires search but not read permission on ancestors.
+// Only the bounded directory cursor needs read access for enumeration.
+priv fn child_dir(parent: std.os.Fd, part: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.sys.Fs.native_fd(parent).is_none() { fail std.sys.io(.Denied, part) }
+    let flags = 0x0020_0000i32 | std.os.o_directory() | std.os.o_nofollow()
+    std.os.openat(parent, part, flags, 0) ?? fail std.sys.io(.Denied, part)
+}
+
 // Walk one component at a time from an open directory. Never re-resolve an
 // earlier component after checking it, even for read-only skill directories.
 priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], mount: Option<u64> = .None,
                  boundaries: ProjectBoundaries = ProjectBoundaries {}) -> std.os.Fd
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move dir)
     if protected(std.sys.Fs.stat_fd(dir)?, ids) { fail std.sys.io(.Denied, anchor) }
-    for part in relative.split_views("/") {
+    for part in relative.split("/") {
         if part == "." || part.is_empty() { continue }
         if part == ".." { fail std.sys.io(.Denied, relative) }
-        let path = "${fd_path(dir)}/$part"
-        let next = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        let next = child_dir(dir, part)?
         let previous = std.mem.replace(mut dir, move next)
         defer std.sys.Fs.close_quiet(move previous)
         let stat = std.sys.Fs.stat_fd(dir)?
         if stat.kind != .Dir || protected(stat, ids) || reserved_child(boundaries, previous, part, stat)? {
-            fail std.sys.io(.Denied, path)
+            fail std.sys.io(.Denied, part)
         }
     }
     if mount.is_some() && skill_mount(dir) != mount { fail std.sys.io(.Denied, relative) }
@@ -177,7 +184,7 @@ pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: 
     move roots
 }
 
-priv fn open_skill_root(root: SkillRoot, ids: [std.sys.FileId]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn open_skill_root(root: SkillRoot, ids: [std.sys.FileId]) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if root.link_stat is .Some(entry) {
         let parent = std.path.parent(root.link) ?? fail std.sys.io(.Denied, root.link)
         let dir = walk_dir("/", parent, ids, .Some(root.mount))?

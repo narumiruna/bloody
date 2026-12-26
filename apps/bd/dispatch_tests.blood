@@ -1,7 +1,7 @@
 namespace bd
 
 test "parallel file groups respect normalized targets and categories; ordered read results precede steering" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         std.r#test.with_temp_dir("bd-dispatch") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -78,7 +78,7 @@ test "absolute paths and file versus directory targets block conflicting mutatio
 test "missing paths with ambiguous spellings are never dispatched together" {
     assert may_alias("abcdefghijk/one", "abcdefgh/two")
     assert !may_alias("dir/first-file.blood", "dir/second-file.blood")
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-case") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -108,7 +108,7 @@ test "missing paths with ambiguous spellings are never dispatched together" {
 }
 
 test "exit preserves completed calls and rejects replies published after cancellation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
@@ -148,7 +148,7 @@ test "exit preserves completed calls and rejects replies published after cancell
 }
 
 test "image replay does not interpret markers in the filename as read warnings" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let root = home.path()
@@ -175,7 +175,7 @@ test "image replay does not interpret markers in the filename as read warnings" 
 }
 
 test "session replay keeps typed read status even for literal failure text" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()

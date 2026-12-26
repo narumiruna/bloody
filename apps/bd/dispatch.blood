@@ -120,7 +120,7 @@ priv struct Finished {
 
 priv fn work_group(jobs: [Job], project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, replies: std.sync.Channel<Finished>,
     grants: Vec<Option<coding_agent.Skill>> = [])
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     let _ = std.tasks.for_n_bounded(jobs.len(), GROUP_LIMIT) { i =>
         let start = std.sys.Clock.now()
         let reply = work(jobs[i], project, dir, pending, grants.get_cloned(i) ?? .None)

@@ -129,7 +129,8 @@ test "the model receives one expansion; the picker, transcript and recall restor
         let pins = coding_agent.SkillPins.new()
         defer pins.close()
         app.settings.debug = true
-        let command = "/skill:check task-list  你好\n  ARG_MARKER"
+        let command = "/skill:check task-list  你好\n  ARG_MARKER  \n"
+        assert initial_prompt(["-p", command.clone()]) == .Some(command.clone())
         on_key(mut app, .Text(command.clone()))
         assert app.suggestions.labels.is_empty()
         on_key(mut app, .Enter)
@@ -138,7 +139,7 @@ test "the model receives one expansion; the picker, transcript and recall restor
         assert input.len() == 2
         let .Message(user) = input[1] else { assert false; return }
         assert user.role == .User && user.content.contains("check/SKILL.md") && user.content.contains("PACKAGE_BODY")
-        assert user.content.contains("task-list  你好\n  ARG_MARKER") && !user.content.contains("description:")
+        assert user.content.ends_with("task-list  你好\n  ARG_MARKER  \n") && !user.content.contains("description:")
         assert app.transcript.contains("/skill:check task-list") && !app.transcript.contains("PACKAGE_BODY")
         let trace = start_trace(mut app, .Model)
         let outcome = receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
