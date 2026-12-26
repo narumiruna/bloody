@@ -48,7 +48,7 @@ test "reload replaces only the skill catalog and invalidates an outstanding hand
         assert app.session.generation() == 1 && input.len() == 2
         assert input[0] is .Message(m) && m.role == .Developer && m.content.split("<available_skills>").len() == 2
         on_key(mut app, .Text("/skill:"))
-        assert app.suggestions.labels == ["/skill:updated", "/skill:check-workspace"]
+        assert app.suggestions.labels == ["/skill:check-workspace", "/skill:updated"]
         on_key(mut app, .Clear)
         std.sys.Fs.remove(guide)?
         refresh_skills(mut app, mut pins, false, true)

@@ -22,7 +22,7 @@ test "the portable Blood skills load from a nested Git checkout with no changes 
             let roots = pins.discover(cwd, home, "$home/.bd")
             let skills = pins.load(roots, "$home/.bd")
             assert skills.items.len() == 2 && skills.warnings.is_empty()
-            assert skills.items[0].name == "blood" && skills.items[1].name == "blood-cookbook"
+            assert skills.items[0].name == "blood-cookbook" && skills.items[1].name == "blood"
             assert !skills.prompt().contains("# Blood cookbook")
             assert skills.expand("blood-cookbook", "how?", "$home/.bd") is .Ok(text) && text.contains("# Blood cookbook") && text.ends_with("how?")
         }?
@@ -205,7 +205,41 @@ test "a late case variant of a project directory is not a personal skill or refe
     }
 }
 
-test "a frontmatter-only or blank skill cannot shadow a working one" {
+test "collision precedence uses the whole relative path including directory separators" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-order") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let root = "$home/.agents/skills"
+            let config = "$home/.bd"
+            fixture("$root/a/x", "name: demo\ndescription: Later")?
+            fixture("$root/a-b/y", "name: demo\ndescription: First")?
+            fixture("$root/b", "name: nested\ndescription: Parent")?
+            fixture("$root/b/0", "name: nested\ndescription: Child")?
+            let roots = pins.discover(home, home, config)
+            let skills = pins.load(roots, config)
+            assert skills.items.len() == 2 && skills.warnings.len() == 2
+            assert skills.items[0].location == "$root/a-b/y/SKILL.md"
+            assert skills.items[1].location == "$root/b/0/SKILL.md"
+        }?
+    }
+}
+
+test "manual expansion preserves indentation and trailing spaces in Markdown" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-indent") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let body = "    first line\n    second line  "
+            fixture("$home/.agents/skills/demo", "description: Code block", body)?
+            let roots = pins.discover(home, home, "$home/.bd")
+            let skills = pins.load(roots, "$home/.bd")
+            assert skills.expand("demo", "", "$home/.bd") is .Ok(text) && text.contains("\n\n$body\n")
+        }?
+    }
+}
+
+test "invalid skill names, missing instructions and bad encoding cannot shadow a working skill" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-empty") { home =>
             let pins = SkillPins.new()
@@ -220,11 +254,12 @@ test "a frontmatter-only or blank skill cannot shadow a working one" {
             invalid.push_str("---\nname: check\ndescription: Broken encoding\n---\n${std.text.repeat("x", HEADER_LIMIT)}")
             invalid.push_byte(255)
             std.sys.Fs.write("$root/c/SKILL.md", std.bytes.Bytes.into_vec(move invalid))?
-            fixture("$root/d", "name: check\ndescription: Working")?
+            fixture("$root/d", "name: ' check '\ndescription: Padded")?
+            fixture("$root/e", "name: check\ndescription: Working")?
             let roots = pins.discover(home, home, config)
             let skills = pins.load(roots, config)
             assert skills.items.len() == 1 && skills.items[0].description == "Working"
-            assert skills.warnings.len() == 3 && skills.expand("check", "", config).is_ok()
+            assert skills.warnings.len() == 4 && skills.expand("check", "", config).is_ok()
         }?
     }
 }

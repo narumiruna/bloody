@@ -43,9 +43,7 @@ priv fn skill_name(s: str) -> bool {
 priv fn yaml_text(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
     if doc.kind(id) != .Scalar || doc.is_null(id) || doc.as_bool(id).is_some() ||
         doc.as_i64(id).is_some() || doc.as_f64(id).is_some() { return .None }
-    let s = (doc.as_str(id) ?? return .None).trim()
-    if s.is_empty() { return .None }
-    .Some(move s)
+    doc.as_str(id)
 }
 
 // Locate Markdown delimiters only. Quoting, block scalars and value types
@@ -94,7 +92,8 @@ priv fn index_skill(source: SkillSource, path: str, dir: std.os.Fd, ids: [std.sy
     let name = if doc.get(top, "name") is .Some(id) { yaml_text(doc, id) ?? return .None }
         else { std.path.file_name(path) ?? return .None }
     if !skill_name(name) { return .None }
-    let description = yaml_text(doc, doc.get(top, "description") ?? return .None) ?? return .None
+    let description = (yaml_text(doc, doc.get(top, "description") ?? return .None) ?? return .None).trim()
+    if description.is_empty() { return .None }
     let length: u64 = 0
     for c in description.chars() {
         length += 1
@@ -141,11 +140,13 @@ priv fn skill_entries(dir: std.os.Fd, mut remaining: u64) -> Option<Vec<str>> ne
         if remaining == 0 { return .None }
         remaining -= 1
         let name = std.text.from_utf8_slice(buf.view_range(d.name_off, d.name_off + d.name_len)) ?? continue
-        if name == "SKILL.md" || d.dtype == 4 ||
-            (d.dtype == 0 && (try std.sys.Fs.lstat("$anchor/$name")) is .Ok(st) && st.kind == .Dir) {
-            entries.push(move name)
-        }
+        // Sort the actual path prefixes: a-b/ sorts before a/, and a
+        // child such as 0/ sorts before this directory's SKILL.md.
+        if d.dtype == 4 || (d.dtype == 0 && (try std.sys.Fs.lstat("$anchor/$name")) is .Ok(st) && st.kind == .Dir) {
+            entries.push("$name/")
+        } else if name == "SKILL.md" { entries.push(move name) }
     }
+    entries.sort()
     .Some(move entries)
 }
 
@@ -155,23 +156,23 @@ priv fn scan_skills(mut skills: Skills, source: SkillSource, path: str, dir: std
         skills.warn(if remaining == 0 { "Skill scan limit reached at $path." } else { "Cannot list skills in $path." })
         return
     }
-    let children: Vec<str> = []
-    for name in entries {
-        if name == "SKILL.md" {
+    let limited = false
+    for entry in entries {
+        if entry == "SKILL.md" {
             if depth == 0 { continue }
             if (try std.sys.Fs.lstat("${fd_path(dir)}/SKILL.md")) is .Ok(st) && st.kind == .File &&
                 index_skill(source, path, dir, ids) is .Some(skill) { skills.register(move skill) }
             else { skills.warn("Invalid, unsafe or oversized skill: $path/SKILL.md.") }
-        } else { children.push(name.clone()) }
-    }
-    children.sort()
-    for name in children {
-        if depth >= 16 || remaining == 0 { skills.warn("Skill scan limit reached at $path."); return }
+            continue
+        }
+        if depth >= 16 || remaining == 0 { limited = true; continue }
+        let name = entry[..entry.len() - 1].clone()
         if excluded(source, "$path/$name") { continue }
         let child = walk_dir(fd_path(dir), name, ids, .Some(source.root.mount), source.boundaries) ?? continue
         defer std.sys.Fs.close_quiet(move child)
         scan_skills(mut skills, source, "$path/$name", child, ids, depth + 1, mut remaining)
     }
+    if limited { skills.warn("Skill scan limit reached at $path.") }
 }
 
 priv fn excluded(source: SkillSource, path: str) -> bool {
