@@ -22,3 +22,28 @@ pub enum Error {
     Refused
     ResponseFailed
 }
+
+/// The validation step that rejected a stream. Never store event names or payloads.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StreamIssue {
+    History
+    HttpStatus
+    Encoding
+    Event
+    EventOrder
+    OutputItem
+    ToolCall
+    Text
+    FinalOutput
+    EmptyOutput
+    Usage
+    ReusedCall
+    UnexpectedEnd
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamFailure {
+    pub error: Error
+    pub issue: Option<StreamIssue> = .None
+}

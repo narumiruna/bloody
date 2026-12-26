@@ -213,7 +213,14 @@ def check_debug_log(path):
                 assert type(row["duration_ms"]) is int and row["duration_ms"] >= 0
                 if row["result"] == "error":
                     fields.add("error")
-                    assert row["error"] in ("storage", "tool", "http", "auth", "timeout", "transport", "provider")
+                    assert row["error"] in ("storage", "tool", "http", "auth", "timeout", "transport", "provider",
+                                            "invalid_response", "incomplete", "response_failed", "refused")
+                    if "issue" in row:
+                        fields.add("issue")
+                        assert kind == "model" and row["issue"] in ("event", "unexpected_end")
+                    if "retry_after_ms" in row:
+                        fields.add("retry_after_ms")
+                        assert kind == "model" and row["retry_after_ms"] in (2000, 4000, 8000)
                     if row["error"] == "http":
                         fields.add("status")
                         assert type(row["status"]) is int
@@ -328,15 +335,56 @@ def stream_round(t):
     t.expect("disconnected text")
     assert b"not authorized" not in t.transcript
     t.respond("")  # EOF without a terminal event, even though HTTP succeeded.
-    t.expect("Interrupted response")
-    t.expect("Incomplete")
-    assert t.statuses() == ["idle", "working", "done", "working", "error"]
+    t.expect("stream ended before the reply was complete")
+    t.expect("Retry 1/3 in 2s")
+    t.send("hold this\x1b\r")
+    t.expect("queued  hold this")
+    t.send(b"\x03")
+    t.expect("not sent  hold this")
+    assert t.statuses() == ["idle", "working", "done", "working", "idle"]
     entries = [json.loads(line) for line in journal.read_text().splitlines()]
     assert [m["content"] for m in entries if m.get("role") == "assistant"] == [final]
     assert not any(m["type"] == "call" for m in entries)
     assert not (t.root / "project/never-written").exists()
     t.send("/new\r")
     t.expect("What would you like to build?")
+
+
+def retry_round(t, log):
+    t.start("/mock/project", "-p", "retry after a tool")
+    t.request()
+    t.respond(result(call("bash", "once", command="printf x >> retry-count")))
+    original = t.request()[1]
+    assert json.loads(original)["input"][-1]["call_id"] == "once"
+    t.chunk(unfinished("discarded preview"))
+    t.expect("discarded preview")
+    t.respond("data: dummy-private-event\n\n")
+    t.expect("could not read an event")
+    t.expect("Retry 1/3 in 2s")
+    t.send("queued request\x1b\r")
+    t.expect("queued  queued request")
+    assert t.request()[1] == original
+    assert t.statuses() == ["working"]
+    t.respond(result(message("recovered reply")))
+    t.expect("recovered reply")
+    following = t.request()[1]
+    assert "discarded preview" not in following and "never-written" not in following
+    assert json.loads(following)["input"][-1]["content"][0]["text"] == "queued request"
+    assert (t.root / "project/retry-count").read_text() == "x"
+    assert not (t.root / "project/never-written").exists()
+    t.respond("{}", 429)
+    t.expect("HTTP 429")
+    t.expect("Retry 1/3 in 2s")
+    t.send(b"\x03")
+    t.expect("Stopped.")
+    assert t.statuses() == ["working", "idle"]
+    assert b"dummy-private-event" not in t.transcript and b"Error.InvalidResponse" not in t.transcript
+    t.close()
+    attempts = [row for row in check_debug_log(log) if row["event"] == "model.finish"][-4:]
+    assert [row["result"] for row in attempts] == ["ok", "error", "ok", "error"]
+    assert attempts[1]["error"] == "invalid_response" and attempts[1]["issue"] == "event"
+    assert attempts[1]["turn_id"] == attempts[2]["turn_id"] != attempts[3]["turn_id"]
+    assert attempts[3]["status"] == 429 and attempts[1]["retry_after_ms"] == attempts[3]["retry_after_ms"] == 2000
 
 
 def compaction_round(t):
@@ -519,6 +567,7 @@ def run(t):
     assert log.read_bytes() == before_restart
     del saved["approval"]  # Simulate an upgrade from a settings file without this field.
     settings.write_text(json.dumps(saved))
+    retry_round(t, log)
     t.start("/mock/parent/project")
     t.expect("Bash approval: YOLO")
     t.expect("gpt-5.4  ·  Thinking:")

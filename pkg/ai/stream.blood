@@ -16,6 +16,7 @@ priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
         let lf = std.bytes.find_byte(raw, e.scanned, raw.len(), 10)
         if lf == raw.len() { e.scanned = lf; return }
         let end = if lf > e.start && raw[lf - 1] == 13 { lf - 1 } else { lf }
+        e.stream.stage = .Encoding
         let line = std.text.from_utf8_slice(raw[e.start..end]) ?? fail .InvalidResponse
         e.start = lf + 1
         e.scanned = e.start
@@ -38,8 +39,9 @@ priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
 }
 
 priv fn finish_events(mut e: Events, body: [u8]) -> Completion fails { Error } {
+    e.stream.stage = .UnexpectedEnd
     if e.start != body.len() {
-        std.bytes.validate_utf8(body[e.start..body.len()]) ?? fail .InvalidResponse
+        std.bytes.validate_utf8(body[e.start..body.len()]) ?? { e.stream.stage = .Encoding; fail .InvalidResponse }
         fail .Incomplete
     }
     if !e.data.is_empty() || !e.name.is_empty() { fail .Incomplete }
@@ -52,11 +54,18 @@ priv fn parse_stream(raw: [u8]) -> Completion fails { Error } {
     finish_events(mut events, raw)?
 }
 
+priv fn stream_failure(error: Error, stage: StreamIssue) -> StreamFailure {
+    if error is .InvalidResponse || (error is .Incomplete && stage == .UnexpectedEnd) {
+        return StreamFailure { error, issue: .Some(stage) }
+    }
+    StreamFailure { error }
+}
+
 priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Completion
-    needs { std.sys.Process } fails { Error } {
+    needs { std.sys.Process } fails { StreamFailure } {
     let events = Events { stream: Stream { previewing: true } }
     let failure: Option<Error> = .None
-    let body = read_curl(cmd, input, LIMIT) { raw =>
+    let body = try read_curl(cmd, input, LIMIT) { raw =>
         // Stop publishing on the first bad event. Drain curl so HTTP and
         // transport failures take precedence over malformed error bodies.
         if failure.is_none() {
@@ -66,7 +75,11 @@ priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Com
                 events.stream.preview = ""
             }
         }
-    }?
-    if failure is .Some(error) { fail error }
-    finish_events(mut events, body.view_of())?
+    }
+    let bytes = match move body {
+        .Ok(data) => move data
+        .Err(e) => fail stream_failure(e, .HttpStatus)
+    }
+    if failure is .Some(error) { fail stream_failure(error, events.stream.stage) }
+    finish_events(mut events, bytes.view_of()) catch { e => fail stream_failure(e, events.stream.stage) }
 }

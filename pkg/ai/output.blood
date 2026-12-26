@@ -33,6 +33,7 @@ priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, added
     if complete { let _ = stream.pending_items.remove(index) }
     else { let _ = stream.pending_items.insert(index) }
     if tag == "function_call" {
+        stream.stage = .ToolCall
         call_item(mut stream, index, item, added, complete)?
         return []
     }
@@ -65,7 +66,9 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
         let items = output
         let call_count: u64 = 0
         while items.next_elem()? is .Some(item) {
+            stream.stage = .OutputItem
             let parts = output_item(mut stream, index, item, false)?
+            stream.stage = .FinalOutput
             if stream.calls.contains(index) { call_count += 1 }
             for i in 0..parts.len() {
                 let pos = Position { output: index, content: i }
@@ -87,7 +90,8 @@ priv fn final_response(doc: std.json.Cursor, mut stream: Stream) -> Completion f
     } else if !text.starts_with(streamed_text(stream)?) { fail .InvalidResponse }
     if !stream.pending_items.is_empty() { fail .Incomplete }
     let calls = finished_calls(mut stream)?
-    if text.is_empty() && calls.is_empty() { fail .InvalidResponse }
+    if text.is_empty() && calls.is_empty() { stream.stage = .EmptyOutput; fail .InvalidResponse }
+    stream.stage = .Usage
     let usage: Option<Usage> = match doc.opt_field("usage")? {
         .Some(value) => .Some(value.decode<Usage>()?)
         .None => .None
@@ -105,6 +109,7 @@ priv struct Part {
 }
 
 priv struct Stream {
+    stage: StreamIssue = .Event
     parts: Map<Position, Part> = Map.new()
     calls: Map<u64, PendingCall> = Map.new()
     call_indexes: Map<str, u64> = Map.new()
@@ -191,10 +196,12 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
         }
     }
     if arguments {
+        stream.stage = .ToolCall
         update_arguments(mut stream, output, doc, kind == "response.function_call_arguments.delta")?
         return
     }
     if kind == "response.output_item.done" || kind == "response.output_item.added" {
+        stream.stage = .OutputItem
         let added = kind == "response.output_item.added"
         let parts = output_item(mut stream, output, doc.field("item")?, added)?
         for i in 0..parts.len() {
@@ -206,6 +213,7 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
         stream.text_done = false
         return
     }
+    stream.stage = .Text
     register_item(mut stream, output, "message", doc.opt_str("item_id")?)?
     if kind == "response.output_text.annotation.added" { return }
     if kind == "response.content_part.added" {
@@ -264,9 +272,10 @@ priv fn streamed_text(stream: Stream) -> str fails { Error } {
 
 priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.Bad } {
     if name == "error" || name == "response.failed" { fail .ResponseFailed }
-    if stream.done { fail .InvalidResponse }
+    stream.stage = .Event
+    if stream.done { stream.stage = .EventOrder; fail .InvalidResponse }
     if data.trim() == "[DONE]" {
-        if stream.result.is_none() { fail .Incomplete }
+        if stream.result.is_none() { stream.stage = .UnexpectedEnd; fail .Incomplete }
         stream.done = true
         return
     }
@@ -276,7 +285,7 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
     if kind == "error" || kind == "response.failed" || doc.opt_field("error")?.is_some() { fail .ResponseFailed }
     if kind == "response.incomplete" || kind == "response.cancelled" { fail .Incomplete }
     if kind.starts_with("response.refusal.") { fail .Refused }
-    if stream.result.is_some() { fail .InvalidResponse }
+    if stream.result.is_some() { stream.stage = .EventOrder; fail .InvalidResponse }
     if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
        kind == "response.content_part.added" || kind == "response.output_text.annotation.added" ||
        kind == "response.content_part.done" || kind == "response.output_item.done" || kind == "response.output_item.added" ||
@@ -284,6 +293,7 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
         update_output(mut stream, doc, kind)?
     }
     if kind == "response.completed" || kind == "response.done" {
+        stream.stage = .FinalOutput
         let result = final_response(doc.field("response")?, mut stream)?
         stream.result = .Some(move result)
     }

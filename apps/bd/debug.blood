@@ -31,6 +31,8 @@ priv enum Outcome { Ok, Cancelled, Skipped, ToolError, StorageError, Provider(ai
 priv struct Trace {
     operation: Operation
     started: u64 = 0
+    issue: Option<ai.StreamIssue> = .None
+    retry_after_ms: Option<u64> = .None
     duration_ms: Option<u64> = .None
     turn_id: Option<u64> = .None
     usage: Option<ai.Usage> = .None
@@ -44,6 +46,7 @@ priv struct Trace {
 // Measure the worker result before encoding for the model.
 priv fn trace_reply(mut trace: Trace, reply: Reply) {
     match reply {
+        .Error(failure) => trace.issue = failure.issue
         .Model(response) => {
             trace.usage = response.usage
             trace.tool_calls = .Some(response.calls.len())
@@ -97,6 +100,8 @@ priv struct DebugLine {
     @std.Json(omit_empty)
     error: str = ""
     @std.Json(omit_empty)
+    issue: Option<ai.StreamIssue> = .None
+    @std.Json(omit_empty)
     status: Option<u64> = .None
     @std.Json(omit_empty)
     usage: Option<ai.Usage> = .None
@@ -142,6 +147,8 @@ priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clo
         return entry
     }
     entry.event.push(".finish")
+    entry.issue = trace.issue
+    if trace.retry_after_ms.is_some() { entry.retry_after_ms = trace.retry_after_ms }
     entry.usage = trace.usage
     entry.tool_calls = trace.tool_calls
     entry.output_bytes = trace.output_bytes
@@ -161,6 +168,10 @@ priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clo
             .Timeout => entry.error = "timeout"
             .TransportFailed => entry.error = "transport"
             .InvalidCallback | .InvalidCredential | .InvalidToken | .WrongCredential | .Expired => entry.error = "auth"
+            .InvalidResponse => entry.error = "invalid_response"
+            .Incomplete => entry.error = "incomplete"
+            .ResponseFailed => entry.error = "response_failed"
+            .Refused => entry.error = "refused"
             _ => entry.error = "provider"
         }
     }
