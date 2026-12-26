@@ -56,6 +56,8 @@ class Terminal:
         if cwd == "/mock/parent/project":
             auth = self.root / "home/.bd"
             mounts = ["--ro-bind", auth, cwd + "/alias", "--ro-bind", auth / "auth.json", cwd + "/alias-file"]
+        if cwd == "/mock/mounted/src":
+            mounts = ["--bind", self.root / "home/skill-store/repo", "/mock/mounted"]
         if cwd == "/mock/aliases":
             src = self.root / "aliases/src"
             mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
@@ -559,9 +561,61 @@ def skills_round(t):
     assert trust.encode() not in t.transcript[before:]
     assert b"smoke-body-updated" not in t.transcript and b"smoke-body-hidden" not in t.transcript
     assert b"smoke-body-latest" not in t.transcript
+
+    # The checkout also lives inside a personal skill. Its original path
+    # must not admit a new project source through a bind-mounted alias.
+    repo = home / "skill-store/repo"
+    outer = skill(repo / "SKILL.md", "Enclosing personal guide", "outer body")
+    (repo / ".git").mkdir()
+    (repo / "src/.agents/skills").mkdir(parents=True)
+    (t.root / "mounted").mkdir()
+    t.start("/mock/mounted/src")
+    t.expect(trust)
+    hidden = repo / ".agents/skills/late/SKILL.md"
+    skill(hidden, "Unapproved during consent", "smoke-body-unapproved")
+    t.send(ENTER)
+    t.expect("Ask bd to work on this project")
+    t.send("Check alias\r")
+    skill_request(t, personal, outer)
+    t.respond(result(call("read", "alias", path=location(hidden))))
+    assert skill_request(t, personal, outer)["input"][-1]["output"].startswith("Error:")
+    t.respond(result(message("Alias checked")))
+    t.expect("Alias checked")
+    t.close()
+
+    # Follow the live working directory, not its old name, after a rename.
+    t.start(location(repo / "src"))
+    t.expect(trust)
+    t.send(ENTER)
+    t.expect("Ask bd to work on this project")
+    moved = repo.rename(repo.with_name("moved"))
+    (moved / ".agents/skills").rename(moved / "previous")
+    replacement = moved / ".agents/skills/new/SKILL.md"
+    skill(replacement, "Replacement project", "smoke-body-replaced")
+    t.send("/reload\r")
+    t.expect(location(replacement.parent.parent))
+    t.expect(trust)
+    t.send(ENTER)
+    t.expect("Settings reloaded")
+    t.send("Check moved project\r")
+    moved_outer = (*outer[:2], location(moved / "SKILL.md"))
+    skill_request(t, personal, moved_outer)
+    t.respond(result(call("read", "renamed", path=location(replacement))))
+    assert skill_request(t, personal, moved_outer)["input"][-1]["output"].startswith("Error:")
+    t.respond(result(message("Move checked")))
+    t.expect("Move checked")
+    (moved / "src/.agents/skills").rmdir()
+    (moved / "src/.agents").rmdir()
+    (moved / "src").rmdir()
+    t.send("/reload\r")
+    t.expect("Cannot verify the working directory. Skills disabled.")
+    t.send("/skill:personal-guide\r")
+    t.expect("Unknown skill.")
+    t.close()
+
     entries = check_debug_log(log)
-    # Three reads and a reply, explicit turn, resumed denials and reply, then three -p runs.
-    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [1, 1, 1, 0, 0, 4, 0, 0, 0, 0]
+    # Read rounds, explicit turn, resumed group, three -p runs, alias and rename.
+    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 1, 0, 1, 0]
     debug = log.read_text()
     for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):
         assert marker not in debug

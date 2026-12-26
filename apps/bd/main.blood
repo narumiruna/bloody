@@ -28,7 +28,17 @@ priv fn start_turn(mut app: App) needs { std.sys.Clock } {
     app.elapsed = 0
 }
 
-priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, busy: bool) -> Option<tui.Key>
+// Re-resolve the pinned working directory on every scan. Its original
+// name can refer to a different checkout after a rename.
+priv fn project_location(project: std.os.Fd) -> str needs { std.sys.Fs } {
+    let path = std.sys.Fs.read_link(directory_path(project)) ?? return ""
+    let id = (std.sys.Fs.stat_fd(project) ?? return "").file_id() ?? return ""
+    let current = std.sys.Fs.lstat(path) ?? return ""
+    if current.kind != .Dir || current.file_id() != .Some(id) { return "" }
+    move path
+}
+
+priv fn input(mut app: App, mut pins: coding_agent.SkillPins, project: std.os.Fd, mut terminal: tui.Terminal, busy: bool) -> Option<tui.Key>
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
     let foreground = !app.working.is_empty()
     let keys = loop {
@@ -59,6 +69,7 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
         let hidden = app.screen is .ApiKey || app.screen is .Callback
         chat_key(mut app, pins, key)
         if app.rescan_skills {
+            app.cwd = project_location(project)
             refresh_skills(mut app, mut pins, false, true)
             // Render new trust choices before accepting a selection.
             if app.screen is .TrustSkills { break }
@@ -149,7 +160,7 @@ priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tu
                 app.working = "Tools · ${done.len()} of ${jobs.len()} finished"
                 render(mut app, terminal)?
             }
-            cancel = input(mut app, mut pins, mut terminal, true)?
+            cancel = input(mut app, mut pins, project, mut terminal, true)?
             if cancel.is_some() {
                 // Close before draining: results published during the input poll
                 // still count, but late replies during teardown cannot be accepted.
@@ -194,7 +205,7 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
     let terminal = tui.Terminal.open()?
     defer terminal.close()
     errdefer write_status(mut app, .Error)
-    app.cwd = std.sys.Fs.resolve(".")?
+    app.cwd = project_location(project)
     app.branch = branch_name()
     if app.detailed_ui { app.transcript.toggle_tools() }
     log_event(mut app, .Startup)
@@ -203,7 +214,10 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
     refresh_skills(mut app, mut pins, trust, prompt.is_empty())
     if !prompt.is_empty() {
         submit(mut app, prompt, false)
-        if app.rescan_skills { refresh_skills(mut app, mut pins, false, false) }
+        if app.rescan_skills {
+            app.cwd = project_location(project)
+            refresh_skills(mut app, mut pins, false, false)
+        }
     }
     while !app.quit {
         // End this scope on session, account or model changes. Cancellation
@@ -255,12 +269,12 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
                 } else {
                     render(mut app, terminal)?
                     if app.compact.active.is_none() {
-                        let _ = input(mut app, mut pins, mut terminal, false)?
+                        let _ = input(mut app, mut pins, project, mut terminal, false)?
                     } else {
                         // Don't repaint an idle terminal on every background poll.
                         while app.compact.active.is_some() && !app.quit && app.job.is_none() &&
                               (!app.session.busy() || app.compact.waiting) {
-                            let _ = input(mut app, mut pins, mut terminal, true)?
+                            let _ = input(mut app, mut pins, project, mut terminal, true)?
                             report_status(mut app)
                             if poll_summary(mut app, results) { break }
                         }

@@ -193,11 +193,16 @@ test "a frontmatter-only or blank skill cannot shadow a working one" {
             fixture("$root/a", "name: check\ndescription: Empty")?
             std.sys.write_text("$root/a/SKILL.md", "---\nname: check\ndescription: Empty\n---")?
             fixture("$root/b", "name: check\ndescription: Whitespace", std.text.repeat(" ", HEADER_LIMIT))?
-            fixture("$root/c", "name: check\ndescription: Working")?
+            fixture("$root/c", "name: check\ndescription: Broken encoding")?
+            let invalid = std.bytes.Bytes.new()
+            invalid.push_str("---\nname: check\ndescription: Broken encoding\n---\n${std.text.repeat("x", HEADER_LIMIT)}")
+            invalid.push_byte(255)
+            std.sys.Fs.write("$root/c/SKILL.md", std.bytes.Bytes.into_vec(move invalid))?
+            fixture("$root/d", "name: check\ndescription: Working")?
             let roots = pins.discover(home, home, config)
             let skills = pins.load(roots, config)
             assert skills.items.len() == 1 && skills.items[0].description == "Working"
-            assert skills.warnings.len() == 2 && skills.expand("check", "", config).is_ok()
+            assert skills.warnings.len() == 3 && skills.expand("check", "", config).is_ok()
         }?
     }
 }

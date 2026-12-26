@@ -34,7 +34,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 
 If the paths span several screens, select **Next sources** to review each page before allowing access. The default, Esc and Ctrl+C skip them. Review unfamiliar instructions and supporting files first. Trust applies only to the listed roots for this process.
 
-Personal skills in `~/.agents/skills/` load without a prompt. Nested sources have separate access boundaries. An enclosing source cannot grant access to a project source that appears during confirmation, is skipped, or is replaced on disk. A skipped directory stays excluded from enclosing sources even if renamed and reloaded in the same process. bd does not use Pi's private directories, packages or trust settings.
+Personal skills in `~/.agents/skills/` load without a prompt unless the same directory is also a project source. Nested sources have separate access boundaries. An enclosing skill cannot traverse the project’s `.agents/` directory. An enclosing source cannot grant access to a project source that appears during confirmation, is skipped, or is replaced on disk. A skipped directory stays excluded from enclosing sources even after a rename or reload. On Linux this check also covers a checkout accessed through a bind mount. bd does not use Pi's private directories, packages or trust settings.
 
 `-p` and `--prompt` skip project skills rather than wait for input. To enable them for a trusted checkout, put the flag first:
 
@@ -42,7 +42,7 @@ Personal skills in `~/.agents/skills/` load without a prompt. Nested sources hav
 bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
 ```
 
-Within each source, bd searches subdirectories recursively in sorted order. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan. New or replaced project roots need consent. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
+Within each source, bd searches subdirectories recursively in sorted order. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan. If the working directory moved, bd uses its current location. If bd cannot verify that location, it disables skills. New or replaced project roots need consent. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
 
 **Create a skill.** For example, save this as `~/.agents/skills/check-docs/SKILL.md`:
 
@@ -55,7 +55,7 @@ description: Check command examples when editing a README.
 Compare each command with the CLI help. Report unsupported options.
 ```
 
-The YAML description must be a nonempty string of at most 1,024 characters. The name defaults to the containing directory. Use 1–64 lowercase ASCII letters or digits, with single hyphens between groups. Set `disable-model-invocation: true` to omit the skill from the model's catalog but keep its slash command. This does not restrict file access. Other fields do not grant tool permissions. Skills with invalid metadata or no instructions are skipped. The limits are 16 KiB for frontmatter, 256 KiB per skill file, 16 directory levels, 8,192 directory entries, 256 skills and 64 KiB of catalog entries.
+The YAML description must be a nonempty string of at most 1,024 characters. The name defaults to the containing directory. Use 1–64 lowercase ASCII letters or digits, with single hyphens between groups. Set `disable-model-invocation: true` to omit the skill from the model's catalog but keep its slash command. This does not restrict file access. Other fields do not grant tool permissions. Skills with invalid metadata, invalid UTF-8 or no instructions are skipped. The limits are 16 KiB for frontmatter, 256 KiB per skill file, 16 directory levels, 8,192 directory entries, 256 skills and 64 KiB of catalog entries.
 
 **Access and privacy.** For an indexed skill outside the starting directory, `read` can also open its file and regular files under its directory, such as `references/recipes.md`. Resolve references relative to the directory containing `SKILL.md`. This exception does not extend `write` or `edit`. bd rejects linked files and directories except for the personal `~/.agents/skills` entry itself: it may link to a directory under your home, outside `~/.bd/`, if you own both the link and the target. If a skill changes, use `/reload`.
 

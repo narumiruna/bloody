@@ -9,12 +9,20 @@ pub struct SkillRoot {
     priv link_stat: Option<std.sys.Stat> = .None
 }
 
+// Reserve both components by parent identity. A bind mount can expose the
+// checkout or its .agents directory under another absolute path.
+priv struct ProjectBoundaries {
+    projects: Vec<std.sys.FileId> = []
+    agents: Vec<std.sys.FileId> = []
+}
+
 // Keep directory identities live across the trust prompt and between
 // reloads. A removed root's inode cannot be reused while its fd is open.
 pub linear struct SkillPins {
     priv dirs: Vec<std.os.Fd>
     priv reserved: Vec<str> = []
     priv project_ids: Vec<std.sys.FileId> = []
+    priv boundaries: ProjectBoundaries = ProjectBoundaries {}
 }
 
 pub fn SkillPins.new() -> SkillPins { SkillPins { dirs: Vec.new_linear<std.os.Fd>() } }
@@ -28,7 +36,7 @@ priv fn fd_path(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" 
 
 // Walk one component at a time from an open directory. Never re-resolve an
 // earlier component after checking it, even for read-only skill directories.
-priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId]) -> std.os.Fd
+priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId], boundaries: ProjectBoundaries = ProjectBoundaries {}) -> std.os.Fd
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move dir)
@@ -36,6 +44,11 @@ priv fn walk_dir(anchor: str, relative: str, ids: [std.sys.FileId]) -> std.os.Fd
     for part in relative.split_views("/") {
         if part == "." || part.is_empty() { continue }
         if part == ".." { fail std.sys.io(.Denied, relative) }
+        if part == ".agents" || part == "skills" {
+            let id = std.sys.Fs.stat_fd(dir)?.file_id() ?? fail std.sys.io(.Denied, relative)
+            if (part == ".agents" && boundaries.projects.contains(id)) ||
+                (part == "skills" && boundaries.agents.contains(id)) { fail std.sys.io(.Denied, relative) }
+        }
         let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/$part"
         let next = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
         std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
@@ -97,6 +110,8 @@ pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: 
     // inode reused after a reload can at worst hide a skill until restart.
     pins.project_ids = old.project_ids.clone()
     pins.reserved = old.reserved.clone()
+    pins.boundaries = old.boundaries.clone()
+    if !skill_path(cwd) { return [] }
     let ids = protected_ids(config_dir) ?? return []
     let user = std.sys.Fs.resolve(home) ?? return []
     let personal = skill_root(mut pins, user, true, ids)
@@ -111,6 +126,12 @@ pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: 
     loop {
         if here != user {
             // A missing directory can appear while the picker is open.
+            let base = (std.sys.Fs.lstat(here) ?? return []).file_id() ?? return []
+            if !pins.boundaries.projects.contains(base) { pins.boundaries.projects.push(base) }
+            if (try std.sys.Fs.lstat(std.path.join(here, ".agents"))) is .Ok(st) && st.kind == .Dir {
+                let parent = st.file_id() ?? return []
+                if !pins.boundaries.agents.contains(parent) { pins.boundaries.agents.push(parent) }
+            }
             let path = std.path.join(here, ".agents/skills")
             if !pins.reserved.contains(path) { pins.reserved.push(move path) }
             if skill_root(mut pins, here, false, ids) is .Some(root) {

@@ -22,7 +22,7 @@ priv fn skill_directory(skill: Skill, ids: [std.sys.FileId]) -> std.os.Fd needs 
     let root = open_skill_root(skill.source.root, ids)?
     defer std.sys.Fs.close_quiet(move root)
     let base = std.path.parent(skill.location) ?? fail std.sys.io(.Denied, skill.location)
-    let dir = walk_dir(fd_path(root), std.path.relative(skill.source.root.path, base), ids)?
+    let dir = walk_dir(fd_path(root), std.path.relative(skill.source.root.path, base), ids, skill.source.boundaries)?
     errdefer std.sys.Fs.close_quiet(move dir)
     if std.sys.Fs.stat_fd(dir)?.file_id() != .Some(skill.directory) ||
         std.sys.Fs.lstat("${fd_path(dir)}/SKILL.md")? != skill.file { fail std.sys.io(.Denied, base) }
@@ -39,7 +39,7 @@ priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str)
     let dir = skill_directory(skill, ids)?
     defer std.sys.Fs.close_quiet(move dir)
     let parent = std.path.parent(path) ?? return failed(INVALID.clone())
-    let folder = walk_dir(fd_path(dir), std.path.relative(base, parent), ids)?
+    let folder = walk_dir(fd_path(dir), std.path.relative(base, parent), ids, skill.source.boundaries)?
     defer std.sys.Fs.close_quiet(move folder)
     let leaf = std.path.file_name(path) ?? return failed(INVALID.clone())
     let expected: Option<std.sys.Stat> = if path == skill.location { .Some(skill.file) } else { .None }

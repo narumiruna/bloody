@@ -37,6 +37,7 @@ priv fn decide_skills(mut app: App, pins: coding_agent.SkillPins, allow: bool) n
         update_percent(mut app)
     }
     let warnings = std.mem.take(mut app.skills.warnings)
+    if app.cwd.is_empty() { warnings.push("Cannot verify the working directory. Skills disabled. Use /reload to retry.") }
     if app.transcript.is_empty() && !warnings.is_empty() { app.startup_notices = true }
     for warning in warnings { line(mut app, "  ! ", tui.single_line(warning)) }
 }
