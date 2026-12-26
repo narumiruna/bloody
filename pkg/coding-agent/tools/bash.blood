@@ -5,11 +5,11 @@ priv fn bash_error(kind: std.sys.IoKind) -> str {
     else { "Error: bash process I/O failed." }
 }
 
-priv fn bash_output(header: str, out: [u8]) -> str {
-    bounded("$header\n${std.text.from_utf8_lossy(out)}")
+priv fn bash_output(header: str, out: [u8], mut truncated: bool) -> str {
+    bounded("$header\n${std.text.from_utf8_lossy(out)}", mut truncated)
 }
 
-priv fn bash(command: str, root: str, timeout_ns: u64) -> str needs { std.sys.Process } {
+priv fn bash(command: str, root: str, timeout_ns: u64, mut truncated: bool) -> str needs { std.sys.Process } {
     if command.is_empty() || command.contains("\u{0}") { return INVALID }
     let cmd = std.sys.argv_command(["/bin/bash", "-c", "--", command.clone()])
     cmd.cwd = root.clone()
@@ -32,15 +32,15 @@ priv fn bash(command: str, root: str, timeout_ns: u64) -> str needs { std.sys.Pr
     } catch {
         e => {
             child.abort()
-            return bash_output(bash_error(e.kind), out)
+            return bash_output(bash_error(e.kind), out, mut truncated)
         }
     }
-    let status = try { child.wait()? } catch { e => return bash_output(bash_error(e.kind), out) }
+    let status = try { child.wait()? } catch { e => return bash_output(bash_error(e.kind), out, mut truncated) }
     let header = match status {
         .Code(0) => "Exit status: 0"
         .Code(code) => "Error: exit status: $code"
         .Signal(number) => "Error: killed by signal $number"
         .Unknown => "Error: unknown exit status"
     }
-    bash_output(header, out)
+    bash_output(header, out, mut truncated)
 }
