@@ -1,6 +1,6 @@
 # bd: a minimal terminal coding agent
 
-**Status: Draft.** `bd` is a Blood application separate from `cli` and `host`. See the [usage guide](../../README.md#bd-terminal-coding-agent) for current behavior.
+**Status: Draft.** `bd` is a Blood application separate from `cli` and `host`. See the [usage guide](../bd.md) for current behavior.
 
 ## Problem
 
@@ -110,16 +110,16 @@ The release demonstration is a developer using `bd` to improve `bd` in a disposa
 
 > Show the path to the active settings file in `/settings`. Add a test for the displayed path, then run the workspace checks.
 
-The developer can inspect a focused diff, see the new test and its result, and verify the path in `/settings` after rebuilding and restarting `bd`. No manual source edit is needed. The agent distinguishes passed, failed, and unrun checks. Follow the [workspace test prerequisites](../../README.md#development) when evaluating the result.
+The developer can inspect a focused diff, see the new test and its result, and verify the path in `/settings` after rebuilding and restarting `bd`. No manual source edit is needed. The agent distinguishes passed, failed, and unrun checks. Follow the [workspace test prerequisites](../development.md#check-the-workspace) when evaluating the result.
 
 ## Dependencies and implementation choices
 
-The existing [`pkg/ai`](../../pkg/ai) provides [OpenAI credentials and text generation](../../README.md#generate-text-from-a-blood-application) and [per-provider model catalogs](../../pkg/ai/models.blood). Catalog membership does not guarantee account access. The agent uses the [Responses interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
+The existing [`pkg/ai`](../../pkg/ai) provides [OpenAI credentials and text generation](../ai.md) and [per-provider model catalogs](../../pkg/ai/models.blood). Catalog membership does not guarantee account access. The agent uses the [Responses interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
 
 Package responsibilities: `apps/bd` owns commands, settings, and integration; `pkg/tui` owns terminal input, rendering, and selectors; `pkg/agent` owns the conversation, execution loop, and queues; `pkg/coding-agent` supplies the coding instructions and four tools.
 
 First-version choices:
 
-1. Allow regular project-file reads, writes and edits automatically. At startup, show the current Bash mode and warn that commands run without asking the user, without a sandbox, and with the user's permissions outside the project. [YOLO](../../README.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
+1. Allow regular project-file reads, writes and edits automatically. At startup, show the current Bash mode and warn that commands run without asking the user, without a sandbox, and with the user's permissions outside the project. [YOLO](../bd.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
 2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
 3. On cancellation or an unrecoverable model error, show undispatched inputs and clear the queues. Let the model handle individual tool failures.
