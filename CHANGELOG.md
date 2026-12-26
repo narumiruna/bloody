@@ -1,3 +1,9 @@
+## 0.0.2
+
+### Patch Changes
+
+- Recover a bd conversation that exceeds the 8 MiB request budget with /compact. Confirm local recovery to keep the original transcript and continue in the same session without rerunning tools.
+
 ## 0.0.1
 
 ### Patch Changes
