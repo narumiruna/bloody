@@ -19,9 +19,10 @@ blood build bd.main
 ./bd
 ```
 
-1. Enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
-2. Enter `/model` to choose a model.
-3. Try a task in this repository:
+1. If **Trust project skills?** appears, press **Enter** to skip. Choose **Allow for this process** only if you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources.
+2. At the chat prompt, enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
+3. Enter `/model` to choose a model.
+4. Try a task in this repository:
 
    > Trace `/model` from the command handler to the model picker. Show me the relevant files without changing them.
 

@@ -193,12 +193,20 @@ test "recalling a deleted skill cannot invoke a surviving prefix match after rel
         assert app.rescan_skills
         refresh_skills(mut app, mut pins, false, true)
         assert app.skills.items.len() == 1 && app.skills.items[0].name == "check-workspace"
+        for key in [tui.Key.Delete, .Text(""), .End] {
+            on_key(mut app, .Up)
+            assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
+            on_key(mut app, key)
+            assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
+            on_key(mut app, .Enter)
+            assert app.transcript.contains("Unknown skill.") && !app.session.busy()
+            assert app.session.history.len() == 3 && app.sent == ["/skill:check"]
+        }
         on_key(mut app, .Up)
-        assert app.editor.text == "/skill:check"
-        on_key(mut app, .Enter)
-        assert app.transcript.contains("Unknown skill.") && !app.session.busy()
-        assert app.session.history.len() == 3 && app.sent == ["/skill:check"]
-        on_key(mut app, .Up)
+        on_key(mut app, .Text("-"))
+        assert app.suggestions.labels == ["/skill:check-workspace"]
+        on_key(mut app, .Backspace)
+        assert app.editor.text == "/skill:check" && app.suggestions.labels.is_empty()
         on_key(mut app, .Text("-w"))
         assert app.suggestions.labels == ["/skill:check-workspace"]
         on_key(mut app, .Tab)

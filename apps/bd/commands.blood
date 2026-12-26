@@ -13,6 +13,9 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
+    // A saved skill is an exact command, even if it is no longer indexed.
+    if app.history_offset > 0 && app.history_offset <= app.sent.len() && app.editor.text.starts_with(SKILL_PREFIX) &&
+        app.editor.text == app.sent[app.sent.len() - app.history_offset] { return }
     for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
@@ -270,12 +273,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             // Esc dismisses suggestions only until the editor value changes.
             let before = app.history_offset
             recall(mut app, key is .Up)
-            if before != app.history_offset {
-                // A saved skill is an exact command, not a prefix. It may
-                // no longer exist after a reload or a cross-project resume.
-                if app.history_offset > 0 && app.editor.text.starts_with(SKILL_PREFIX) { app.suggestions.labels.clear() }
-                else { complete(mut app) }
-            }
+            if before != app.history_offset { complete(mut app) }
             return
         }
         if key is .Enter || key is .AltEnter {
@@ -285,13 +283,14 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             if app.screen is .Chat { submit(mut app, prompt_text(text), key is .AltEnter) }
             else { submit_secret(mut app, text.trim()) }
         } else {
+            // Editor keys insert, remove or move. No-op keys must not
+            // reopen a dismissed completion menu.
+            let before = app.editor.text.len()
             if key is .ShiftEnter {
                 if app.screen != .Chat { return }
                 app.editor.apply(.Text("\n"))
             } else { app.editor.apply(key) }
-            if key is .Text(_) || key is .Backspace || key is .Delete || key is .Clear || key is .ShiftEnter {
-                complete(mut app)
-            }
+            if before != app.editor.text.len() { complete(mut app) }
         }
     } else if key is .Enter {
         select(mut app)
