@@ -84,13 +84,15 @@ test "ambiguous text cannot authorize a call even if the final snapshot fits the
     }
 }
 
-priv fn expect_stop(raw: str, expected: Error, issue: StreamIssue) needs { std.sys.Process } {
+priv fn expect_stop(raw: str, expected: Error, issue: StreamIssue, preview: str = "") needs { std.sys.Process } {
     assert (try parse_stream(raw)) is .Err(e) && e == expected
     let events = Events { stream: Stream { previewing: true } }
     assert (try split_stream(mut events, raw)) is .Err(e) && e == expected
-    assert events.stream.result.is_none() && events.stream.preview.is_empty() && events.stream.position_reason.is_none()
+    assert events.stream.result.is_none() && events.stream.preview == preview && events.stream.position_reason.is_none()
     let disconnect = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; exit 18"])
-    let dropped = try stream_curl(disconnect, raw) { _ => assert false }
+    let shown = ""
+    let dropped = try stream_curl(disconnect, raw) { delta => shown.push(delta) }
+    assert shown == preview
     assert dropped is .Err(f) && f.error == .TransportFailed && f.issue == .Some(issue) && f.position_reason.is_none()
 }
 
@@ -123,6 +125,20 @@ test "a position failure blocks further output but not a subsequent provider sto
     ]
     provide { std.sys.SystemProcess } {
         for (stop, expected, issue) in fixtures { expect_stop("$bad$late$stop", expected, issue) }
+    }
+}
+
+test "reconciliation of inferred text cannot hide provider stops" {
+    let start = "${open_message(1, "m")}${sse(OK_DELTA)}"
+    let empty = r#"{"type":"message","id":"m","content":[]}"#
+    let first = MESSAGE_ITEM.replace("Inspecting", "ok")
+    let refusal = r#"{"type":"message","content":[{"type":"refusal","refusal":"No"}]}"#
+    let cancelled = sse(r#"{"type":"response.cancelled"}"#)
+    let conflict = "$start${item_done(1, empty)}"
+    reject_stream(conflict, .InvalidResponse, .OutputItem)
+    provide { std.sys.SystemProcess } {
+        expect_stop("$conflict$cancelled", .Incomplete, .ProviderIncomplete, "ok")
+        expect_stop("$start${terminal(completed("$first,$empty,$refusal"))}", .Refused, .Refusal, "ok")
     }
 }
 

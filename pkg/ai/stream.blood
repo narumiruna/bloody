@@ -5,6 +5,7 @@ namespace ai
 // rescan a long, unfinished line on each pipe read.
 priv struct Events {
     stream: Stream = Stream {}
+    rejected: Option<Error> = .None
     name: str = ""
     data: str = ""
     start: u64 = 0
@@ -18,19 +19,25 @@ priv fn parse_event(mut stream: Stream, name: str, data: str) fails { Error } {
     }
 }
 
-priv fn feed_event(mut stream: Stream, name: str, data: str) fails { Error } {
-    if stream.position_reason.is_none() {
-        let .Err(error) = try parse_event(mut stream, name, data) else { return }
-        if stream.position_reason.is_none() { fail error }
+priv fn provider_stop(error: Error, stage: StreamIssue) -> bool {
+    error is .Refused | .ResponseFailed || (error is .Incomplete && stage == .ProviderIncomplete)
+}
+
+priv fn feed_event(mut e: Events) fails { Error } {
+    if e.rejected.is_none() {
+        let .Err(error) = try parse_event(mut e.stream, e.name, e.data) else { return }
+        if provider_stop(error, e.stream.stage) { fail error }
+        e.rejected = .Some(error)
+        e.stream.result = .None
     }
     // The reply is already invalid. A provider stop can appear later in this
     // same snapshot or in another event. Isolate the check so no text, calls
     // or completion can reenter the rejected stream.
     let probe = Stream {}
-    let .Err(stop) = try parse_event(mut probe, name, data) else { return }
-    if stop is .Refused | .ResponseFailed || (stop is .Incomplete && probe.stage == .ProviderIncomplete) {
-        stream.stage = probe.stage
-        stream.position_reason = .None
+    let .Err(stop) = try parse_event(mut probe, e.name, e.data) else { return }
+    if provider_stop(stop, probe.stage) {
+        e.stream.stage = probe.stage
+        e.stream.position_reason = .None
         fail stop
     }
 }
@@ -40,13 +47,16 @@ priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
         let lf = std.bytes.find_byte(raw, e.scanned, raw.len(), 10)
         if lf == raw.len() { e.scanned = lf; return }
         let end = if lf > e.start && raw[lf - 1] == 13 { lf - 1 } else { lf }
-        if e.stream.position_reason.is_none() { e.stream.stage = .Encoding }
-        let line = std.text.from_utf8_slice(raw[e.start..end]) ?? fail .InvalidResponse
+        let line = std.text.from_utf8_slice(raw[e.start..end]) ?? {
+            if e.rejected is .Some(error) { fail error }
+            e.stream.stage = .Encoding
+            fail .InvalidResponse
+        }
         e.start = lf + 1
         e.scanned = e.start
         if line.is_empty() {
             if !e.data.is_empty() || !e.name.is_empty() {
-                feed_event(mut e.stream, e.name, e.data)?
+                feed_event(mut e)?
                 e.name = ""
                 e.data = ""
             }
@@ -60,7 +70,7 @@ priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
 }
 
 priv fn finish_events(mut e: Events, body: [u8]) -> Completion fails { Error } {
-    if e.stream.position_reason.is_some() { fail .InvalidResponse }
+    if e.rejected is .Some(error) { fail error }
     e.stream.stage = .UnexpectedEnd
     if e.start != body.len() {
         std.bytes.validate_utf8(body[e.start..body.len()]) ?? { e.stream.stage = .Encoding; fail .InvalidResponse }
