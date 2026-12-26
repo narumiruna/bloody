@@ -22,7 +22,7 @@ priv fn protected(stat: std.sys.Stat, ids: [std.sys.FileId]) -> bool {
     false
 }
 
-priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str, mut image: Option<ai.Image>) -> str
+priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str, mut image: Option<ai.Image>, mut truncated: bool) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = args.get("path") ?? return INVALID
     if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.ends_with("/") || path.ends_with("/.") {
@@ -53,7 +53,7 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str, 
         if stat.kind != .Dir || protected(stat, ids) { return NOT_REGULAR }
     }
     let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
-    apply_file(name, args, file, ids, mut image)?
+    apply_file(name, args, file, ids, mut image, mut truncated)?
 }
 
 priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
@@ -64,7 +64,8 @@ priv fn image_format(data: [u8]) -> Option<ai.ImageFormat> {
     .None
 }
 
-priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], mut image: Option<ai.Image>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.FileId], mut image: Option<ai.Image>, mut truncated: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     if name != "write" || std.sys.Fs.exists(file)? {
         let stat = std.sys.Fs.lstat(file)?
         if stat.kind != .File || stat.nlink != 1 || protected(stat, ids) { return NOT_REGULAR }
@@ -93,7 +94,7 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.File
         if args.contains("offset") || args.contains("limit") || text.len() + prefix.len() > OUTPUT_LIMIT {
             let offset = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return INVALID
             let limit = if args.get_view("limit") is .Some(raw) { std.num.parse_u64(raw) ?? return INVALID } else { FILE_LIMIT }
-            return read_lines(text, offset, limit)
+            return read_lines(text, offset, limit, mut truncated)
         }
         // Keep a successful read distinct from a tool error in the terminal.
         if !prefix.is_empty() { return "$prefix$text" }
@@ -103,7 +104,8 @@ priv fn apply_file(name: str, args: Map<str, str>, file: str, ids: [std.sys.File
 }
 
 // Scan byte boundaries without allocating a list of lines. Keep original line endings.
-priv fn read_lines(text: str, offset: u64, limit: u64) -> str {
+priv fn read_lines(text: str, offset: u64, limit: u64, mut truncated: bool) -> str {
+    truncated = false
     let total: u64 = 0
     let pos: u64 = 0
     let start: u64 = 0
@@ -133,6 +135,7 @@ priv fn read_lines(text: str, offset: u64, limit: u64) -> str {
         next += 1
     }
     if pos > start {
+        truncated = true
         return "${page_header(offset, next - 1, total)}${text[start..pos]}"
     }
     // A line offset cannot address the middle of a line. Show both ends of
@@ -144,10 +147,11 @@ priv fn read_lines(text: str, offset: u64, limit: u64) -> str {
     let note = if offset < last { " Continue with offset=${offset + 1}." } else { "" }
     let compact = "Warning: line $offset of $total.$note\n"
     if compact.len() + first_end - start <= OUTPUT_LIMIT {
+        truncated = first_end < end
         return "$compact${text[start..first_end]}"
     }
     let warning = "Warning: line $offset of $total truncated (256 KiB limit).$note\n"
-    let preview = bounded(text[start..first_end].clone(), OUTPUT_LIMIT - warning.len())
+    let preview = bounded(text[start..first_end].clone(), mut truncated, OUTPUT_LIMIT - warning.len())
     "$warning$preview"
 }
 

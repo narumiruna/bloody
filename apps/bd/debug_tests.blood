@@ -6,7 +6,7 @@ test "compact traces report context, checkpoint and backoff without summary text
         schedule(mut app)
         let .Some(snapshot) = app.compact.queued.take() else { assert false; return }
         let trace = start_trace(mut app, .Compact(.Threshold))
-        let start = debug_line(app, .Start(trace.operation))
+        let start = debug_line(app, .Start(trace))
         assert start.event == "compact.start" && start.trigger == "threshold"
         assert start.context_percent == .Some(60) && start.threshold_percent == .Some(60)
         finish_compaction(mut app, handoff_result(snapshot.ticket))
@@ -49,13 +49,73 @@ test "logging uses only known fields, monotonic durations and safe error classif
         let finish = std.json.decode<DebugLine>(lines[2])?
         assert finish.event == "model.finish" && finish.ts_ms == 812 && finish.duration_ms == .Some(812)
         assert finish.result == "error" && finish.error == "http" && finish.status == .Some(429)
+        assert finish.tool_calls.is_none() && finish.turn_id.is_none()
         assert lines[3].contains(r#""tool":"unknown""#) && lines[4].contains("cancelled")
+        let cancelled = std.json.decode<DebugLine>(lines[4])?
+        assert cancelled.output_bytes.is_none() && cancelled.truncated.is_none()
         select_debug(mut app, false)
         log_event(mut app, .Startup)
         assert std.sys.Fs.read_text(path)? == text
         select_debug(mut app, true)
         assert std.sys.Fs.read_text(path)?.starts_with(text) && std.sys.Fs.read_text(path)?.lines().len() == 6
     }
+}
+
+test "model and tool traces keep the turn clock through the last reply without logging content" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings { debug: true } }
+        start_turn(mut app)
+        let model = start_trace(mut app, .Model)
+        let read = ai.Call { name: "read", call_id: "PRIVATE", arguments: r#"{"path":"PRIVATE","offset":null,"limit":null}"# }
+        let edit = ai.Call { name: "edit", call_id: "PRIVATE2", arguments: r#"{"path":"PRIVATE","edits":[{"old_text":"PRIVATE","new_text":""},{"old_text":"a","new_text":"b"}]}"# }
+        trace_reply(mut model, .Model(ai.Completion { text: "PRIVATE", usage: .None, calls: [read.clone(), edit.clone()] }))
+        log_event(mut app, .Finish { trace: model, outcome: .Ok })
+        app.active = .Some(activity(read, .Yolo))
+        let file = start_trace(mut app, .Tool(.Read))
+        trace_reply(mut file, .Tool { output: "字" })
+        log_event(mut app, .Finish { trace: file, outcome: .Ok })
+        app.active = .Some(activity(edit, .Yolo))
+        let change = start_trace(mut app, .Tool(.Edit))
+        trace_reply(mut change, .Tool { output: "Error: PRIVATE" })
+        log_event(mut app, .Finish { trace: change, outcome: .ToolError })
+        let last = start_trace(mut app, .Model)
+        trace_reply(mut last, .Model(ai.Completion { text: "PRIVATE", usage: .None }))
+        app.turn_start = .None
+        log_event(mut app, .Finish { trace: last, outcome: .Ok })
+        let text = std.sys.Fs.read_text("$dir/debug.log")?
+        assert !text.contains("PRIVATE") && !text.contains("字")
+        let lines = text.lines()
+        assert lines.len() == 8
+        for line in lines { assert std.json.decode<DebugLine>(line)?.turn_id == .Some(0) }
+        assert std.json.decode<DebugLine>(lines[1])?.tool_calls == .Some(2)
+        let result = std.json.decode<DebugLine>(lines[3])?
+        assert result.output_bytes == .Some(3) && result.ranged == .Some(false) && result.truncated == .Some(false)
+        assert result.edit_count.is_none() && result.tool_calls.is_none()
+        assert std.json.decode<DebugLine>(lines[5])?.edit_count == .Some(2)
+        assert std.json.decode<DebugLine>(lines[7])?.tool_calls == .Some(0)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        start_turn(mut app)
+        assert start_trace(mut app, .Model).turn_id != last.turn_id
+    }
+}
+
+test "tool metrics use validated arguments and count raw image bytes" {
+    let read = activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"f","limit":1}"# }, .Yolo)
+    assert read.ranged == .Some(true)
+    let legacy = activity(ai.Call { name: "edit", call_id: "x", arguments: r#"{"path":"f","old_text":"a","new_text":"b"}"# }, .Yolo)
+    assert legacy.edit_count == .Some(1)
+    assert activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"f","offset":0}"# }, .Yolo).ranged.is_none()
+    assert activity(ai.Call { name: "edit", call_id: "x", arguments: "{}" }, .Yolo).edit_count.is_none()
+    let trace = Trace { operation: .Tool(.Read) }
+    trace_reply(mut trace, .Image { output: "img", image: ai.Image { format: .Png, data: [137,80,78,71] } })
+    assert trace.output_bytes == .Some(7) && trace.truncated == .Some(false)
+    trace_reply(mut trace, .Tool { output: "Warning: output truncated\n[output truncated: middle omitted]\n" })
+    assert trace.truncated == .Some(false)
+    trace_reply(mut trace, .Tool { output: "page", truncated: true })
+    assert trace.truncated == .Some(true)
 }
 
 test "debug refuses links, non-private modes, directories and FIFOs without changing their targets" {

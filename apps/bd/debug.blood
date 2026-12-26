@@ -28,17 +28,58 @@ priv fn operation(job: Job) -> Operation {
 priv enum Outcome { Ok, Cancelled, Skipped, ToolError, StorageError, Provider(ai.Error) }
 
 @derive(Copy)
-priv struct Trace { operation: Operation, started: u64, usage: Option<ai.Usage> = .None }
+priv struct Trace {
+    operation: Operation
+    started: u64 = 0
+    turn_id: Option<u64> = .None
+    usage: Option<ai.Usage> = .None
+    tool_calls: Option<u64> = .None
+    output_bytes: Option<u64> = .None
+    truncated: Option<bool> = .None
+    ranged: Option<bool> = .None
+    edit_count: Option<u64> = .None
+}
+
+// Measure the worker result before batch admission or encoding for the model.
+priv fn trace_reply(mut trace: Trace, reply: Reply) {
+    match reply {
+        .Model(response) => {
+            trace.usage = response.usage
+            trace.tool_calls = .Some(response.calls.len())
+        }
+        .Tool { output, truncated } => {
+            trace.output_bytes = .Some(output.len())
+            trace.truncated = .Some(truncated)
+        }
+        .Image { output, image } => {
+            trace.output_bytes = .Some(output.len() + image.data.len())
+            trace.truncated = .Some(false)
+        }
+        _ => {}
+    }
+}
 
 @derive(Copy)
-priv enum DebugEvent { Startup, Enabled, Start(Operation), Finish { trace: Trace, outcome: Outcome } }
+priv enum DebugEvent { Startup, Enabled, Start(Trace), Finish { trace: Trace, outcome: Outcome } }
 
 @derive(std.Json)
 priv struct DebugLine {
     ts_ms: i64
     event: str
     @std.Json(omit_empty)
+    turn_id: Option<u64> = .None
+    @std.Json(omit_empty)
     tool: Option<ToolKind> = .None
+    @std.Json(omit_empty)
+    tool_calls: Option<u64> = .None
+    @std.Json(omit_empty)
+    output_bytes: Option<u64> = .None
+    @std.Json(omit_empty)
+    truncated: Option<bool> = .None
+    @std.Json(omit_empty)
+    ranged: Option<bool> = .None
+    @std.Json(omit_empty)
+    edit_count: Option<u64> = .None
     @std.Json(omit_empty)
     trigger: str = ""
     @std.Json(omit_empty)
@@ -66,13 +107,14 @@ priv struct DebugLine {
 // Keep free-form text out of the log, including upstream errors and tool names.
 priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clock } {
     let entry = DebugLine { ts_ms: std.sys.Clock.wall().ns / 1_000_000, event: "" }
-    let op = match event {
+    let trace = match event {
         .Startup => { entry.event = "startup"; return entry }
         .Enabled => { entry.event = "debug.enabled"; return entry }
-        .Start(op) => op
-        .Finish { trace, .. } => trace.operation
+        .Start(t) => t
+        .Finish { trace: t, .. } => t
     }
-    entry.event = match op {
+    entry.turn_id = trace.turn_id
+    entry.event = match trace.operation {
         .Login => "login"
         .Model => "model"
         .Compact(trigger) => {
@@ -97,12 +139,17 @@ priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clo
         .Wait => "capacity"
         .Tool(tool) => { entry.tool = .Some(tool); "tool" }
     }
-    let .Finish { trace, outcome } = event else {
+    let .Finish { outcome, .. } = event else {
         entry.event.push(".start")
         return entry
     }
     entry.event.push(".finish")
     entry.usage = trace.usage
+    entry.tool_calls = trace.tool_calls
+    entry.output_bytes = trace.output_bytes
+    entry.truncated = trace.truncated
+    entry.ranged = trace.ranged
+    entry.edit_count = trace.edit_count
     entry.duration_ms = .Some((std.sys.Clock.now() - trace.started) / 1_000_000)
     entry.result = "error"
     match outcome {
@@ -157,6 +204,15 @@ priv fn log_event(mut app: App, event: DebugEvent) needs { std.sys.Fs, std.sys.C
 priv const LOG_WARNING: str = "Cannot write ~/.bd/debug.log."
 
 priv fn start_trace(mut app: App, op: Operation) -> Trace needs { std.sys.Fs, std.sys.Clock } {
-    log_event(mut app, .Start(op))
-    Trace { operation: op, started: if app.settings.debug { std.sys.Clock.now() } else { 0 } }
+    let trace = Trace { operation: op }
+    if !app.settings.debug { return trace }
+    // The final reply can clear the turn clock before we log its finish.
+    if op is .Model | .Tool(_) { trace.turn_id = app.turn_start }
+    if op is .Tool(_) && app.active is .Some(a) {
+        trace.ranged = a.ranged
+        trace.edit_count = a.edit_count
+    }
+    log_event(mut app, .Start(trace))
+    trace.started = std.sys.Clock.now()
+    trace
 }

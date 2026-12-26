@@ -11,6 +11,7 @@ priv fn edit_preview(mut a: Activity, args: Map<str, str>) {
     } else {
         [DisplayEdit { old_text: args.get("old_text") ?? return, new_text: args.get("new_text") ?? return }]
     }
+    a.edit_count = .Some(edits.len())
     let added: u64 = 0
     let removed: u64 = 0
     let shown: u64 = 0

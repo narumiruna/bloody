@@ -96,7 +96,7 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
             }
             if move result is .Ok(reply) {
                 check_config(app)?
-                if reply is .Model(response) { trace.usage = response.usage }
+                if app.settings.debug { trace_reply(mut trace, reply) }
                 let _ = tick(mut app)
                 if app.active.take() is .Some(a) {
                     a.duration_ms = (std.sys.Clock.now() - job_start) / 1_000_000

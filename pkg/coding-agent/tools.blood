@@ -79,8 +79,9 @@ pub fn preview(call: ai.Call, approval: Approval = .Yolo) -> str {
     out.to_str() ?? INVALID
 }
 
-priv fn bounded(move text: str, budget: u64 = OUTPUT_LIMIT) -> str {
-    if text.len() <= budget { return move text }
+priv fn bounded(move text: str, mut truncated: bool, budget: u64 = OUTPUT_LIMIT) -> str {
+    truncated = text.len() > budget
+    if !truncated { return move text }
     let note = "\n[output truncated: middle omitted]\n"
     let half = (budget - note.len()) / 2
     let end = text.floor_char_boundary(half)
@@ -103,7 +104,14 @@ pub fn Approval.execute(approval: Approval, call: ai.Call, project: std.os.Fd, c
 
 pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
     mut image: Option<ai.Image>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let truncated = false
+    approval.execute_with_status(call, project, config_dir, mut image, mut truncated)
+}
+
+pub fn Approval.execute_with_status(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
+    mut image: Option<ai.Image>, mut truncated: bool) -> str needs { std.sys.Fs, std.sys.Process } {
     image = .None
+    truncated = false
     let args = arguments(call, approval) ?? return INVALID
     let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
@@ -111,13 +119,13 @@ pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: s
             let approved = args.get_view("approved") ?? return INVALID
             if approved != "true" {
                 let reason = args.get_view("reason") ?? return INVALID
-                return bounded("Skipped by model: $reason")
+                return bounded("Skipped by model: $reason", mut truncated)
             }
         }
         let command = args.get_view("command") ?? return INVALID
-        return bash(command, anchor, 600_000_000_000)
+        return bash(command, anchor, 600_000_000_000, mut truncated)
     }
-    try { file_tool(call.name, args, anchor, config_dir, mut image)? } catch {
+    try { file_tool(call.name, args, anchor, config_dir, mut image, mut truncated)? } catch {
         std.sys.IoError { kind, .. } => match kind {
             .NotFound => "Error: file or parent directory not found."
             .Denied => "Error: permission denied."

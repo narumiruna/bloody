@@ -169,11 +169,28 @@ def check_debug_log(path):
         if row["event"] not in ("startup", "debug.enabled"):
             kind, phase = row["event"].split(".")
             assert kind in ("login", "model", "tool", "compact", "capacity") and phase in ("start", "finish")
+            if kind in ("model", "tool"):
+                fields.add("turn_id")
+                assert type(row["turn_id"]) is int and row["turn_id"] >= 0
             if kind == "tool":
                 fields.add("tool")
                 assert row["tool"] in ("read", "write", "edit", "bash", "unknown")
             if phase == "finish":
                 fields.update(("result", "duration_ms"))
+                if kind == "model" and row["result"] == "ok":
+                    fields.add("tool_calls")
+                    assert type(row["tool_calls"]) is int and row["tool_calls"] >= 0
+                if kind == "tool":
+                    if row["result"] != "cancelled":
+                        fields.update(("output_bytes", "truncated"))
+                        assert type(row["output_bytes"]) is int and row["output_bytes"] >= 0
+                        assert type(row["truncated"]) is bool
+                    if row["tool"] == "read":
+                        fields.add("ranged")
+                        assert type(row["ranged"]) is bool
+                    if row["tool"] == "edit":
+                        fields.add("edit_count")
+                        assert type(row["edit_count"]) is int and row["edit_count"] >= 0
                 if "usage" in row:
                     fields.add("usage")
                     assert kind in ("model", "compact") and type(row["usage"]["input_tokens"]) is int
@@ -624,7 +641,13 @@ def run(t):
     t.send(UP + ENTER)
     t.expect("debug  Off")
     entries = check_debug_log(log)
-    assert any(r.get("status") == 403 and r["event"] == "model.finish" for r in entries)
+    follow_up = next(r for r in entries if r.get("status") == 403 and r["event"] == "model.finish")
+    read = next(r for r in entries if r.get("tool") == "read" and r.get("result") == "ok")
+    assert read["output_bytes"] == 5 and not read["ranged"] and not read["truncated"]
+    turn = [r for r in entries if r.get("turn_id") == read["turn_id"]]
+    assert any(r.get("edit_count") == 1 for r in turn)
+    assert {r["tool_calls"] for r in turn if r["event"] == "model.finish"} == {0, 1}
+    assert follow_up["turn_id"] != read["turn_id"]
     assert any(r.get("error") == "auth" and r["event"] == "login.finish" for r in entries)
     assert {r["result"] for r in entries if r["event"] == "tool.finish"} == {"ok", "error", "skipped", "cancelled"}
     assert entries[-1]["event"] == "model.finish" and entries[-1]["result"] == "cancelled"

@@ -11,6 +11,8 @@ priv struct Activity {
     reason: str = ""
     skip: bool = false
     file: str = ""
+    ranged: Option<bool> = .None
+    edit_count: Option<u64> = .None
     stats: str = ""
     diff: str = ""
     duration_ms: u64 = 0
@@ -44,7 +46,8 @@ priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
     }
     let gap = if tool == "Write" { "  " } else { "   " }
     let suffix = ""
-    if tool == "Read" && (args.contains("offset") || args.contains("limit")) {
+    if tool == "Read" { a.ranged = .Some(args.contains("offset") || args.contains("limit")) }
+    if a.ranged == .Some(true) {
         let first = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return a
         suffix = ":$first-"
         if args.get_view("limit") is .Some(raw) {
