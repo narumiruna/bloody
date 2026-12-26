@@ -79,6 +79,8 @@ For `.ContentOutOfRange`, the optional `StreamDiagnostic.text_range` contains an
 
 A text event's explicit output index must agree with its item ID and type. Without an index, a known ID identifies the message. If both fields are absent, the parser uses the only open message, excluding reasoning, calls and completed messages. It rejects ambiguous positions and invalid fields rather than guessing. Text deltas can still start a stream without any item events. An annotation must refer to a part that exists when the message is complete.
 
+When `response.output_item.added` introduces a message with `status: "completed"` and `content: []`, the parser keeps it open for the first part. A later item snapshot or the final response must confirm the message before the parser returns text or tool calls. A completed message with content still fixes the part count immediately.
+
 If a text position or snapshot fails validation, the parser publishes no further text and cannot return a successful completion. It still checks the rejected event and later events for a provider stop, so callers can avoid retrying a refusal or cancellation.
 
 For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:

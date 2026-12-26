@@ -221,7 +221,7 @@ Here an annotation specified part 1 (the second part). Only when `response.outpu
 | `streamed_annotation` | There was no final output list to use, and the referenced part was missing from the stream. |
 | `cursor_limit` | The next inferred index reached the reserved upper limit. |
 
-`event` identifies the failed check's event. `sealed_by` identifies the first event that established `part_count`. Event names omit `response.` and replace dots with underscores. When the size is unknown, both `sealed_by` and `part_count` are absent. A count of zero means the message was explicitly empty.
+`event` identifies the failed check's event. `sealed_by` identifies the first event that established `part_count`. Event names omit `response.` and replace dots with underscores. When the size is unknown, both `sealed_by` and `part_count` are absent. A count of zero means a snapshot confirmed an empty message. An initial `response.output_item.added` with `content: []` does not set the count, even if its status is `completed`. The first part can still follow.
 
 To report a failure, share only the build revision, `error`, `issue`, `position_reason` and `text_range` from the failed `model.finish`, not the whole log or response. The log omits unavailable diagnostics and never includes the upstream item ID. A `compact.finish` error does not identify a foreground stream failure.
 

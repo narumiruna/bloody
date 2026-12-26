@@ -11,8 +11,23 @@ test "a full text stream after reasoning reconciles a single part without a call
     let delta = sse(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"m","content_index":0,"delta":"ok"}"#)
     let text = sse(r#"{"type":"response.output_text.done","output_index":1,"item_id":"m","content_index":0,"text":"ok"}"#)
     let part = sse(r#"{"type":"response.content_part.done","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"ok"}}"#)
-    let raw = "${reasoning_prefix()}${item_done(0, REASONING)}$added$delta$text$part${item_done(1, OK_MESSAGE)}"
-    expect_text("$raw${terminal(completed("$REASONING,$OK_MESSAGE"))}", "ok", "ok")?
+    let reasoning = item_done(0, REASONING)
+    let placeholder = open_message(1, "m").replace("in_progress", "completed")
+    for start in ["${reasoning_prefix()}$reasoning", "$reasoning$placeholder"] {
+        let raw = "$start$added$delta$text$part${item_done(1, OK_MESSAGE)}"
+        expect_text("$raw${terminal(completed("$REASONING,$OK_MESSAGE"))}", "ok", "ok")?
+    }
+}
+
+test "an empty completed message opener needs confirmation before returning text or calls" {
+    let start = open_message(0, "m").replace("in_progress", "completed")
+    let raw = "$start${sse(OK_DELTA)}"
+    let end = terminal(completed(""))
+    expect_text("$raw${terminal(completed(OK_MESSAGE))}", "ok", "ok")?
+    expect_text("$raw${item_done(0, OK_MESSAGE)}$end", "ok", "ok")?
+    reject_stream("$raw${item_done(1, CALL_ITEM)}$end", .Incomplete, .FinalOutput)
+    let empty = r#"{"type":"message","id":"m","content":[]}"#
+    reject_stream("$raw${terminal(completed("$empty,$CALL_ITEM"))}", .InvalidResponse, .OutputItem)
 }
 
 test "the same part bounds apply before and after sealing a message" {
@@ -88,25 +103,37 @@ test "deferred range diagnostics retain the offending annotation and its sources
     expect_range("$done$extra", expected)
 }
 
-test "range diagnostics distinguish an explicit zero size from unknown and preserve the first seal" {
+test "an empty added message has no size until an item snapshot confirms zero parts" {
     let empty = r#"{"type":"message","id":"m","status":"completed","content":[]}"#
     let done = item_done(0, empty)
     let added = done.replace("output_item.done", "output_item.added")
     let next = sse(r#"{"type":"response.content_part.added","item_id":"m","part":{"type":"output_text","text":"PRIVATE"}}"#)
     let expected = TextRange {
         event: .ContentPartAdded, check: .PartSnapshot, output_index: 0, output_source: .Inferred,
-        content_index: 0, content_source: .Inferred, part_count: .Some(0), sealed_by: .Some(.OutputItemAdded)
+        content_index: 0, content_source: .Inferred, part_count: .Some(0), sealed_by: .Some(.OutputItemDone)
     }
     expect_range("$added$done$next", expected)
     let note = sse(r#"{"type":"response.output_text.annotation.added","output_index":0}"#)
+    expected.output_source = .Explicit
+    expected.event = .OutputItemDone
+    expected.check = .PendingAnnotation
+    expect_range("$added$note$done", expected)
     expected.event = .OutputTextAnnotationAdded
     expected.check = .SealedAnnotation
-    expected.output_source = .Explicit
-    expect_range("$added$note", expected)
+    expect_range("$done$note", expected)
     expected.event = .OutputItemAdded
     expected.check = .PartSnapshot
     let late = item_done(0, OK_MESSAGE).replace("output_item.done", "output_item.added")
-    expect_range("$added$late", expected)
+    expect_range("$done$late", expected)
+}
+
+test "a nonempty completed add still establishes the first message size" {
+    let done = item_done(0, OK_MESSAGE.replace(r#""content""#, r#""status":"completed","content""#))
+    let added = done.replace("output_item.done", "output_item.added")
+    expect_range("$added$done${annotation_at(1)}", TextRange {
+        event: .OutputTextAnnotationAdded, check: .SealedAnnotation, output_index: 0, output_source: .Explicit,
+        content_index: 1, content_source: .Explicit, part_count: .Some(1), sealed_by: .Some(.OutputItemAdded)
+    })
 }
 
 test "first range failure survives draining but not a provider stop or HTTP error" {

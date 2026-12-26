@@ -504,8 +504,10 @@ def position_round(t, log):
 def range_round(t, log):
     def reply(text, index):
         item = {"id": "position-private-id", **message(text)}
-        opened = {**item, "status": "in_progress", "content": []}
+        opened = {**item, "status": "completed", "content": []}
         return (event("output_item.added", output_index=0, item=opened)
+                + event("content_part.added", output_index=0, item_id=item["id"], content_index=0,
+                        part={"type": "output_text", "text": ""})
                 + event("output_text.delta", output_index=0, content_index=0, delta=text)
                 + event("output_text.annotation.added", item_id=item["id"], content_index=index,
                         annotation={"text": "position-private-annotation"})

@@ -29,25 +29,27 @@ priv fn snapshot_complete(mut stage: StreamIssue, item: std.json.Cursor, added: 
 priv fn output_item(mut stream: Stream, index: u64, item: std.json.Cursor, event: TextRangeEvent) -> Vec<Part> fails { Error, std.json.Bad } {
     let added = event == .OutputItemAdded
     let tag = item.field("type")?.as_str()?
+    let first_add = added && !stream.item_types.contains(index)
     register_item(mut stream, index, tag, item.opt_str("id")?)?
     if tag == "refusal" { fail .Refused }
     let complete = snapshot_complete(mut stream.stage, item, added)?
+    let text: Vec<Part> = []
+    if tag == "message" {
+        if item.opt_field("content")? is .Some(content) {
+            let parts = content
+            while parts.next_elem()? is .Some(part) { text.push(content_part(mut stream.stage, part, !complete)?) }
+            // The first add can say "completed" before part zero arrives.
+            // Keep that empty placeholder pending until a later snapshot confirms it.
+            if first_add && text.is_empty() { complete = false }
+        } else if complete { fail .InvalidResponse }
+    }
     if complete { let _ = stream.pending_items.remove(index) }
     else { let _ = stream.pending_items.insert(index) }
     if tag == "function_call" {
         stream.stage = .ToolCall
         call_item(mut stream, index, item, added, complete)?
-        return []
     }
-    if tag != "message" { return [] }
-    // Added snapshots are not final text, but can already contain a refusal.
-    let parts = item.opt_field("content")? ?? {
-        if !complete { return [] }
-        fail .InvalidResponse
-    }
-    let text: Vec<Part> = []
-    while parts.next_elem()? is .Some(part) { text.push(content_part(mut stream.stage, part, !complete)?) }
-    if complete {
+    if tag == "message" && complete {
         let size = MessageSize { count: text.len(), event }
         if stream.last_annotation.remove(index) is .Some(part) && part.pos.content >= size.count {
             fail range_error(mut stream, event, .PendingAnnotation, part, .Some(size))
