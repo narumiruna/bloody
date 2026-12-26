@@ -16,7 +16,7 @@ priv fn complete(mut app: App) {
     // A saved skill is an exact command, even if it is no longer indexed.
     if app.history_offset > 0 && app.history_offset <= app.sent.len() && app.editor.text.starts_with(SKILL_PREFIX) &&
         app.editor.text == app.sent[app.sent.len() - app.history_offset] { return }
-    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"] {
+    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
     if !SKILL_PREFIX.starts_with(app.editor.text) && !app.editor.text.starts_with(SKILL_PREFIX) { return }
@@ -88,11 +88,12 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             }
             "/resume" => resume_menu(mut app)
             "/reload" => reload_settings(mut app)
+            "/trust" => trust_menu(mut app, true)
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new  /skill:name")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new  /trust  /skill:name")
         }
         return
     }
@@ -135,14 +136,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     app.screen = .Chat
     let index = app.menu.index
     match screen {
-        .TrustSkills => {
-            if index == 0 || app.trust_next == .Some(0) { app.trust_decision = .Some(index == 1) }
-            else {
-                app.screen = .TrustSkills
-                app.menu.index = 0
-                if app.trust_next.take() is .Some(next) { app.trust_offset = next }
-            }
-        }
+        .TrustSkills => select_trust(mut app, index)
         .Resumes => resume_chat(mut app, index)
         .Login => begin_login(mut app, index)
         .Models => {

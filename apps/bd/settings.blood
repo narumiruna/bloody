@@ -17,6 +17,9 @@ priv enum StorageError {
     UnsafePermissions
     ConfigChanged
     InvalidSettings
+    InvalidTrust
+    SkillRootChanged
+    TrustNotSynced
     ApprovalChanged
     SettingsNotSynced
     InvalidAuth

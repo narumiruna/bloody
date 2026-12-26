@@ -92,7 +92,7 @@ test "a new or replaced project root requires fresh consent even after startup t
     }
 }
 
-test "a short terminal pages through project sources before Allow is actionable" {
+test "a short terminal pages through project sources before trust is actionable" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -107,20 +107,20 @@ test "a short terminal pages through project sources before Allow is actionable"
         }
         std.sys.write_text("$repo/.agents/skills/task/SKILL.md", "---\ndescription: Trusted\n---\nBody")?
         refresh_skills(mut app, mut pins, false, true)
-        assert !frame(mut app, 22, 4).contains("Allow")
+        assert !frame(mut app, 22, 4).contains("Trust (")
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
         assert app.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
         let small = frame(mut app, 40, 6)
-        assert small.contains("Next sources") && !small.contains("Allow")
+        assert small.contains("Next sources") && !small.contains("Trust (")
         let cols = app.cwd.len() + 30
         let first = frame(mut app, cols, 6)
         assert first.contains("$repo/child/nested/.agents/skills") && first.contains("$repo/child/.agents/skills")
-        assert first.contains("Next sources") && !first.contains("Allow")
+        assert first.contains("Next sources") && !first.contains("Trust (")
         chat_key(mut app, pins, .Down)
         assert frame(mut app, cols, 6).contains("→ Next sources")
         let larger = frame(mut app, cols, 7)
-        assert larger.contains("Allow for this process") && larger.contains("→ Skip")
+        assert larger.contains("Trust (this run only)") && larger.contains("→ Skip for now")
         chat_key(mut app, pins, .Enter)
         assert app.screen is .Chat && !app.skills.prompt().contains("Trusted")
         refresh_skills(mut app, mut pins, false, true)
@@ -131,7 +131,7 @@ test "a short terminal pages through project sources before Allow is actionable"
         chat_key(mut app, pins, .Enter)
         assert app.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
         let last = frame(mut app, cols, 6)
-        assert last.contains("$repo/.agents/skills") && last.contains("Allow for this process")
+        assert last.contains("$repo/.agents/skills") && last.contains("Trust (this run only)")
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
         assert app.screen is .Chat && app.skills.prompt().contains("Trusted")

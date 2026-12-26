@@ -25,24 +25,33 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 
 ## Agent Skills
 
-`bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Allow for this process**. After signing in:
+`bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Trust (this run only)**. After signing in:
 
 1. Ask “How do I run the Blood workspace tests?” The model sees the names, descriptions and absolute paths of the available skills. It can use `read` to load a matching skill and its references. The first request does not include their bodies.
 2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. Enter sends the instructions without the frontmatter, followed by your request, as one user message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
 
-**Sources and trust.** Inside a Git repository, bd looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks only the starting directory. It asks before indexing these project sources.
+**Sources and trust.** Inside a Git repository, bd looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks only the starting directory. It asks before indexing project sources without a saved decision. Review unfamiliar instructions and supporting files first. If the paths span several screens, select **Next sources** to review each page.
 
-If the paths span several screens, select **Next sources** to review each page before allowing access. The default, Esc and Ctrl+C skip them. Review unfamiliar instructions and supporting files first. Trust applies only to the listed roots for this process.
+| Choice | Effect on the listed sources |
+| --- | --- |
+| **Skip for now** (default), Esc or Ctrl+C | Skip this scan. Ask again on `/reload` or the next launch. |
+| **Trust (this run only)** | Load until you exit `bd`. Do not save the decision. |
+| **Trust (remember)** | Load now and on future launches. |
+| **Do not trust (remember)** | Skip now and on future launches without asking. |
+
+`bd` saves persistent choices in `~/.bd/trust.json` (mode `0600`). Each entry identifies one listed `.agents/skills` directory by its absolute path, device and inode. Starting in another subdirectory of the same checkout can reuse the same source. Trust does not extend to other sources. Changes to files inside an allowed source do not require another approval.
+
+Use `/trust` while idle to review **all** project sources from the last scan. **Trust**, **Do not trust** and **Forget decision** apply to all listed sources immediately. Forgetting skips those sources until the next scan, when `bd` asks again. Esc or Ctrl+C cancels without changes. Changing trust does not remove content already in the conversation. If the file is invalid or unsafe, `bd` warns you and does not use or overwrite it.
 
 Personal skills in `~/.agents/skills/` load without a prompt unless the same directory is also a project source. Nested sources have separate access boundaries. An enclosing skill cannot traverse the project's `.agents/` directory, including case variants. An enclosing source cannot grant access to a project source that appears during confirmation, is skipped, or is replaced on disk. A skipped directory stays excluded from enclosing sources even after a rename or reload. On Linux this check also covers a checkout accessed through a bind mount. bd does not use Pi's private directories, packages or trust settings.
 
-`-p` and `--prompt` skip project skills rather than wait for input. To enable them for a trusted checkout, put the flag first:
+`-p` and `--prompt` use saved decisions and skip undecided sources without waiting for input. To allow all current project sources for one process, even those marked **Do not trust**, put the flag first. This does not change `trust.json`:
 
 ```sh
 bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
 ```
 
-Within each source, bd searches recursively and sorts the relative paths of `SKILL.md` files, including the `/` separators. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan. If the working directory moved, bd uses its current location. If bd cannot verify that location, it disables skills. New or replaced project roots need consent. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
+Within each source, bd searches recursively and sorts the relative paths of `SKILL.md` files, including the `/` separators. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan and reread saved decisions. A process-only grant remains active for the same directory. If the working directory moved, bd uses its current location. If bd cannot verify that location, it disables skills. A new path or a different directory identity needs a separate decision. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
 
 **Create a skill.** For example, save this as `~/.agents/skills/check-docs/SKILL.md`:
 
@@ -75,7 +84,7 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 ## First session
 
-1. If **Trust project skills?** appears, press Enter to **Skip** or review the [skill sources](#agent-skills) and choose **Allow for this process**. Wait for the chat prompt.
+1. If **Trust project skills?** appears, press Enter to **Skip for now** or review the [skill sources and trust options](#agent-skills). Wait for the chat prompt.
 2. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
    - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.

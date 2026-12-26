@@ -19,7 +19,7 @@ blood build bd.main
 ./bd
 ```
 
-1. If **Trust project skills?** appears, press **Enter** to skip. Choose **Allow for this process** only if you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources.
+1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
 2. At the chat prompt, enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
 3. Enter `/model` to choose a model.
 4. Try a task in this repository:

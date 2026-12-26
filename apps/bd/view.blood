@@ -139,14 +139,14 @@ priv fn bash_warning(approval: coding_agent.Approval, cells: u64, max_rows: u64)
     if cells >= 31 && max_rows >= 3 {
         return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
     }
-    let full = wrap_warning("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
+    let full = wrap_words("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
     if full.len() <= max_rows && cells >= 12 { return full }
-    let compact = wrap_warning("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
+    let compact = wrap_words("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
     if compact.len() <= max_rows && cells >= 8 { return compact }
-    wrap_warning("Bash $mode: resize to see warning", cells)
+    wrap_words("Bash $mode: resize to see warning", cells)
 }
 
-priv fn wrap_warning(text: str, cells: u64) -> Vec<str> {
+priv fn wrap_words(text: str, cells: u64) -> Vec<str> {
     let rows: Vec<str> = []
     let row = ""
     for word in text.split(" ") {
@@ -200,6 +200,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/settings" => "View settings"
         "/login" => "Sign in"
         "/reload" => "Reload settings and skills"
+        "/trust" => "Manage project skill trust"
         "/resume" => "Resume a saved conversation"
         "/compact" => "Summarize conversation context"
         "/new" => "Start a new session"
@@ -261,9 +262,10 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         else if editing { std.num.min(2, available) }
         else { std.num.min(available, app.menu.labels.len() + 3) }
     let count = if suggesting(app) { std.num.min(app.suggestions.labels.len(), available - controls) } else { 0 }
-    let height = available - controls - count
     let welcome_notices = app.startup_notices && app.screen is .Chat && count == 0
     let warning = if app.transcript.is_empty() || welcome_notices { bash_warning(app.settings.approval, cells, rows - 1) } else { [] }
+    if available - controls > warning.len() { count = std.num.min(count, available - controls - warning.len()) }
+    let height = available - controls - count
     // Give the startup warning space before the header and footer, never the input.
     if app.screen is .Chat && count == 0 && height < warning.len() {
         top = 1

@@ -12,12 +12,12 @@ priv struct App {
     startup_notices: bool = false
     skills: coding_agent.Skills = coding_agent.Skills.new()
     skill_commands: Map<u64, str> = Map.new()
-    skill_roots: Vec<coding_agent.SkillRoot> = []
-    pending_roots: Vec<coding_agent.SkillRoot> = []
+    skill_sources: Vec<SkillSource> = []
+    managing_trust: bool = false
     rescan_skills: bool = false
     trust_offset: u64 = 0
     trust_next: Option<u64> = .None
-    trust_decision: Option<bool> = .None
+    trust_decision: Option<SkillTrust> = .None
     session: agent.Session = agent.Session.new(coding_agent.prompt())
     compact: Compaction = Compaction {}
     session_ids: std.uuid.Sequence = std.uuid.Sequence {}

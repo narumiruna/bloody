@@ -33,8 +33,17 @@ pub fn Menu.apply(mut m: Menu, key: Key) {
 }
 
 pub fn Menu.render(m: Menu, cols: u64, rows: u64) -> str {
+    m.render_with_details(cols, rows, [])
+}
+
+/// Place one line per detail below the title. Reserve space for the selection.
+pub fn Menu.render_with_details(m: Menu, cols: u64, height: u64, details: [str]) -> str {
     let out = "$CLEAR_BELOW\x1b[?25l"
-    if rows == 0 { return out }
+    if height == 0 { return out }
+    let shown = if height > 2 { std.num.min(details.len(), height - 2) } else { 0 }
+    let rows = height - shown
+    // A consent prompt must keep its choices ahead of spacing and key hints.
+    let count = if shown > 0 { std.num.min(m.labels.len(), rows - 1) } else { m.page_size(rows) }
     let cells = room(cols)
     let below: u64 = 0
     if rows >= 2 || m.labels.is_empty() {
@@ -43,15 +52,18 @@ pub fn Menu.render(m: Menu, cols: u64, rows: u64) -> str {
         if m.labels.is_empty() { return out }
         out.push("\r\n")
         below += 1
-        if rows >= 5 {
+        for i in 0..shown {
+            out.push("${label(details[i], cells)}\r\n")
+            below += 1
+        }
+        if rows >= 5 && rows >= count + 3 {
             out.push("\r\n")
             below += 1
         }
     }
 
     // Keep the selection in view; sacrifice spacing and hints before the current item.
-    let footer: u64 = if rows >= 3 { 1 } else { 0 }
-    let count = m.page_size(rows)
+    let footer = rows >= count + 2
     let selected = std.num.min(m.index, m.labels.len() - 1)
     let center = if selected > count / 2 { selected - count / 2 } else { 0 }
     let start = std.num.min(center, m.labels.len() - count)
@@ -67,7 +79,7 @@ pub fn Menu.render(m: Menu, cols: u64, rows: u64) -> str {
         if i == selected { out.push("$LAVENDER$marker$name$RESET") }
         else { out.push("$indent$name") }
     }
-    if footer > 0 {
+    if footer {
         let hints = "↑↓ move   Enter select   Esc cancel"
         if cells < std.text.str_width(hints) { hints = "↑↓ Enter Esc" }
         out.push("\r\n$MUTED")

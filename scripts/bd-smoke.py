@@ -561,7 +561,11 @@ def skills_round(t):
     skill(root / "manual-only/SKILL.md", "Hidden summary", "smoke-body-hidden", manual=True)
     t.start(cwd)
     t.expect(trust)
-    t.expect("→ Skip")
+    t.expect(location(root))
+    t.expect("This lets bd load skills")
+    t.expect("file edits and shell commands")
+    t.expect("→ Skip for now")
+    t.expect("Trust (this run only)")
     t.send(DOWN + ENTER)
     t.expect("Ask bd to work on this project")
     t.send("Explain the workflow\r")
@@ -597,7 +601,7 @@ def skills_round(t):
     guide = skill(project_file, "Latest project summary", "smoke-body-latest")
     t.start(cwd)
     t.expect(trust)
-    t.expect("→ Skip")
+    t.expect("→ Skip for now")
     t.send(ENTER)
     t.expect("Ask bd to work on this project")
     t.send("/resume\r")
@@ -659,6 +663,40 @@ def skills_round(t):
     assert b"smoke-body-updated" not in t.transcript and b"smoke-body-hidden" not in t.transcript
     assert b"smoke-body-latest" not in t.transcript
 
+    # Only an explicit persistent choice applies to a new process, including -p.
+    store = home / ".bd/trust.json"
+    assert not store.exists()
+    t.start(cwd)
+    t.expect(trust)
+    t.expect("Trust (remember)")
+    t.send(DOWN * 2 + ENTER)
+    t.expect("Ask bd to work on this project")
+    t.close()
+    assert store.stat().st_mode & 0o7777 == 0o600
+    saved = json.loads(store.read_text())
+    assert list(saved) == [location(root)] and saved[location(root)]["trusted"] is True
+    before = len(t.transcript)
+    t.start(cwd, "-p", command)
+    _, user = skill_request(t, personal, guide)["input"]
+    check_expansion(user, "smoke-body-hidden", "smoke-flag-args")
+    t.respond(result(message("Saved project trust")))
+    t.expect("Saved project trust")
+    t.send("/trust\r")
+    t.expect("(trusted)")
+    t.expect("Do not trust")
+    t.send(UP + ENTER)
+    t.expect("Ask bd to work on this project")
+    t.close()
+    assert json.loads(store.read_text())[location(root)]["trusted"] is False
+    t.start(cwd)
+    t.expect("Ask bd to work on this project")
+    t.send("List the guides\r")
+    skill_request(t, personal)
+    t.respond(result(message("Project skipped")))
+    t.expect("Project skipped")
+    t.close()
+    assert trust.encode() not in t.transcript[before:]
+
     # The checkout also lives inside a personal skill. Its original path
     # must not admit a new project source through a bind-mounted alias.
     repo = home / "skill-store/repo"
@@ -690,8 +728,8 @@ def skills_round(t):
     replacement = moved / ".agents/skills/new/SKILL.md"
     skill(replacement, "Replacement project", "smoke-body-replaced")
     t.send("/reload\r")
-    t.expect(location(replacement.parent.parent))
     t.expect(trust)
+    t.expect(location(replacement.parent.parent))
     t.send(ENTER)
     t.expect("Settings reloaded")
     t.send("Check moved project\r")
@@ -711,8 +749,10 @@ def skills_round(t):
     t.close()
 
     entries = check_debug_log(log)
-    # Read rounds, explicit turn, resumed group, three -p runs, alias and rename.
-    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 1, 0, 1, 0]
+    # Read rounds, explicit turn, resumed group, three -p runs, saved allow/skip, alias and rename.
+    assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [
+        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+    ]
     debug = log.read_text()
     for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):
         assert marker not in debug
