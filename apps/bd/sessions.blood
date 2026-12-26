@@ -34,6 +34,7 @@ priv struct Journal {
 priv fn reset_session(mut app: App) {
     invalidate_compaction(mut app)
     app.session = agent.Session.new(app.skills.prompt())
+    update_percent(mut app)
     app.skill_commands = Map.new()
     app.journal = Journal {}
 }

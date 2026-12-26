@@ -14,24 +14,22 @@ priv fn refresh_skills(mut app: App, mut pins: coding_agent.SkillPins, trust: bo
             return
         }
     }
-    decide_skills(mut app, trust)
+    decide_skills(mut app, pins, trust)
 }
 
-priv fn chat_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+priv fn chat_key(mut app: App, pins: coding_agent.SkillPins, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     on_key(mut app, key)
-    if app.trust_decision.take() is .Some(allow) { decide_skills(mut app, allow) }
+    if app.trust_decision.take() is .Some(allow) { decide_skills(mut app, pins, allow) }
 }
 
-priv fn decide_skills(mut app: App, allow: bool) needs { std.sys.Fs, std.os.Libc } {
+priv fn decide_skills(mut app: App, pins: coding_agent.SkillPins, allow: bool) needs { std.sys.Fs, std.os.Libc } {
     let roots: Vec<coding_agent.SkillRoot> = []
-    let declined: Vec<coding_agent.SkillRoot> = []
     for root in app.pending_roots {
         if root.personal || allow || app.skill_roots.contains(root) { roots.push(root.clone()) }
-        else { declined.push(root.clone()) }
     }
     app.pending_roots.clear()
     app.skill_roots = move roots
-    app.skills = coding_agent.load_skills(app.skill_roots, app.dir, declined)
+    app.skills = pins.load(app.skill_roots, app.dir)
     let prompt = app.skills.prompt()
     if !(app.session.history[0] is .Message(m) && m.content == prompt) {
         invalidate_compaction(mut app)

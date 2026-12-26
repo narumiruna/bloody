@@ -8,7 +8,8 @@ priv const SKILL_LIMIT: u64 = 256 * 1024
 // latter's own pinned identity can authorize its contents, even on reload.
 priv struct SkillSource {
     root: SkillRoot
-    blocked: Vec<SkillRoot>
+    paths: Vec<str> = []
+    ids: Vec<std.sys.FileId> = []
 }
 
 pub struct Skill {
@@ -82,6 +83,16 @@ priv fn index_skill(source: SkillSource, path: str, dir: std.os.Fd, ids: [std.sy
     if file.kind != .File || file.nlink != 1 || protected(file, ids) || file.len > SKILL_LIMIT { return .None }
     let bytes = std.sys.Fs.read_exact_at(fd, 0, std.num.min(file.len, HEADER_LIMIT)) ?? return .None
     let (doc, body) = frontmatter(bytes, file.len) ?? return .None
+    if body >= file.len { return .None }
+    // Do not let an empty guide shadow a usable one. Usually the header
+    // buffer already contains the first instruction.
+    let prefix = bytes[body..]
+    let n = if file.len == bytes.len() { prefix.len() } else { std.bytes.utf8_safe_prefix_len(prefix, prefix.len()) }
+    if (std.text.from_utf8_slice(prefix[..n]) ?? return .None).trim().is_empty() {
+        if file.len == bytes.len() { return .None }
+        let tail = std.sys.Fs.read_exact_at(fd, body + n, file.len - body - n) ?? return .None
+        if (std.text.from_utf8_slice(tail) ?? return .None).trim().is_empty() { return .None }
+    }
     let top = doc.root_id() ?? return .None
     let name = if doc.get(top, "name") is .Some(id) { yaml_text(doc, id) ?? return .None }
         else { std.path.file_name(path) ?? return .None }
@@ -167,26 +178,48 @@ priv fn scan_skills(mut skills: Skills, source: SkillSource, path: str, dir: std
 }
 
 priv fn excluded(source: SkillSource, path: str) -> bool {
-    for denied in source.blocked {
-        if path == denied.path || std.path.is_under_in(.Posix, path, denied.path) { return true }
+    for denied in source.paths {
+        if path == denied || std.path.is_under_in(.Posix, path, denied) { return true }
     }
     false
 }
 
-pub fn load_skills(roots: Vec<SkillRoot>, config_dir: str, declined: Vec<SkillRoot> = []) -> Skills needs { std.sys.Fs, std.os.Libc } {
+priv fn skill_source(pins: SkillPins, roots: Vec<SkillRoot>, root: SkillRoot) -> SkillSource {
+    let source = SkillSource { root: root.clone() }
+    // Only the source itself and explicitly trusted ancestors may be on
+    // the walk to this root. Other sources never become attachments.
+    let allowed: Vec<std.sys.FileId> = []
+    let parents: Vec<str> = []
+    for other in roots {
+        if other.id == root.id || std.path.is_under_in(.Posix, root.path, other.path) {
+            if !other.personal {
+                allowed.push(other.id)
+                parents.push(other.path.clone())
+            }
+        } else if other.personal {
+            source.ids.push(other.id)
+            source.paths.push(other.path.clone())
+        }
+    }
+    for path in pins.reserved {
+        if !parents.contains(path) { source.paths.push(path.clone()) }
+    }
+    for id in pins.project_ids {
+        if !allowed.contains(id) { source.ids.push(id) }
+    }
+    move source
+}
+
+pub fn SkillPins.load(pins: SkillPins, roots: Vec<SkillRoot>, config_dir: str) -> Skills needs { std.sys.Fs, std.os.Libc } {
     let skills = Skills {}
     let protected = protected_ids(config_dir) ?? return Skills { warnings: ["Cannot check protected paths. Skills disabled."] }
     let remaining: u64 = 8192
     for root in roots {
         if remaining == 0 { skills.warn("Skill scan limit reached."); break }
-        let source = SkillSource { root: root.clone(), blocked: declined.clone() }
-        for other in roots {
-            if other.id == root.id || std.path.is_under_in(.Posix, root.path, other.path) { continue }
-            source.blocked.push(other.clone())
-        }
+        let source = skill_source(pins, roots, root)
         if excluded(source, root.path) { continue }
         let ids = protected.clone()
-        for blocked in source.blocked { ids.push(blocked.id) }
+        for id in source.ids { ids.push(id) }
         let dir = open_skill_root(root, ids) ?? { skills.warn("Skill root changed: ${root.path}. Use /reload."); continue }
         defer std.sys.Fs.close_quiet(move dir)
         scan_skills(mut skills, source, root.path, dir, ids, 0, mut remaining)

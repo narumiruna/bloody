@@ -15,7 +15,7 @@ priv fn skill_command_app(home: str) -> App needs { std.sys.Fs, std.os.Libc } fa
     std.sys.write_text("$root/check/SKILL.md", "---\ndescription: Check a package\n---\nPACKAGE_BODY\n")?
     std.sys.write_text("$root/check-workspace/SKILL.md", "---\ndescription: 檢查工作區\ndisable-model-invocation: true\n---\nMANUAL_BODY\n")?
     let roots = pins.discover(app.cwd, app.home, app.dir)
-    app.skills = coding_agent.load_skills(roots, app.dir)
+    app.skills = pins.load(roots, app.dir)
     reset_session(mut app)
     move app
 }
@@ -34,15 +34,15 @@ test "only Enter on Allow adds project commands; Escape and Ctrl+C skip even wit
             refresh_skills(mut app, mut pins, false, true)
             assert app.screen is .TrustSkills && app.menu.index == 0
             let _ = frame(mut app, 100, 24)
-            if !(key is .Enter) { chat_key(mut app, .Down) }
-            chat_key(mut app, key)
+            if !(key is .Enter) { chat_key(mut app, pins, .Down) }
+            chat_key(mut app, pins, key)
             assert app.screen is .Chat && !app.quit && app.skills.items.len() == 2
             assert !app.skills.prompt().contains("project-only")
         }
         refresh_skills(mut app, mut pins, false, true)
         let _ = frame(mut app, 100, 24)
-        chat_key(mut app, .Down)
-        chat_key(mut app, .Enter)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
         on_key(mut app, .Text("/skill:project"))
         assert app.suggestions.labels == ["/skill:project-only"]
     }
@@ -156,7 +156,7 @@ test "the model receives one expansion; the picker, transcript and recall restor
         assert app.skill_commands.len() == 0 && app.session.history[0] is .Message(m) && m.content == app.skills.prompt()
         std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "---\ndescription: New index\n---\nREPLACED_BODY\n")?
         let roots = pins.discover(app.cwd, app.home, app.dir)
-        app.skills = coding_agent.load_skills(roots, app.dir)
+        app.skills = pins.load(roots, app.dir)
         submit(mut app, "/resume", false)
         assert app.screen is .Resumes && app.menu.labels[0].contains("/skill:check task-list") && !app.menu.labels[0].contains("PACKAGE_BODY")
         on_key(mut app, .Enter)

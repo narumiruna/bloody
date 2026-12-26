@@ -317,7 +317,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${row - 1};1H${app.accent}╭$rule╮$RESET")
         out.push("\x1b[${row + extra + 1};1H${app.accent}╰$rule╯$RESET")
     }
-    if count > 0 { out.push(suggestions(app, top + height, count, cells)) }
+    if count > 0 { out.push(suggestions(app, top + intro + height, count, cells)) }
     if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
     let hidden = app.screen != .Chat
     let hint = if hidden { "Esc cancel" } else if count > 0 { "Tab complete" }

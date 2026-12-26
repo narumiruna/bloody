@@ -13,12 +13,14 @@ pub struct SkillRoot {
 // reloads. A removed root's inode cannot be reused while its fd is open.
 pub linear struct SkillPins {
     priv dirs: Vec<std.os.Fd>
+    priv reserved: Vec<str> = []
+    priv project_ids: Vec<std.sys.FileId> = []
 }
 
 pub fn SkillPins.new() -> SkillPins { SkillPins { dirs: Vec.new_linear<std.os.Fd>() } }
 
 pub fn SkillPins.close(move pins: SkillPins) needs { std.sys.Fs } {
-    let SkillPins { dirs } = move pins
+    let SkillPins { dirs, .. } = move pins
     for dir in move dirs { std.sys.Fs.close_quiet(move dir) }
 }
 
@@ -91,6 +93,10 @@ priv fn skill_root(mut pins: SkillPins, base: str, personal: bool, ids: [std.sys
 pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: str) -> Vec<SkillRoot> needs { std.sys.Fs, std.os.Libc } {
     let old = std.mem.replace(mut pins, SkillPins.new())
     defer old.close()
+    // Never use historical IDs to grant access. They are deny-only so an
+    // inode reused after a reload can at worst hide a skill until restart.
+    pins.project_ids = old.project_ids.clone()
+    pins.reserved = old.reserved.clone()
     let ids = protected_ids(config_dir) ?? return []
     let user = std.sys.Fs.resolve(home) ?? return []
     let personal = skill_root(mut pins, user, true, ids)
@@ -103,13 +109,19 @@ pub fn SkillPins.discover(mut pins: SkillPins, cwd: str, home: str, config_dir: 
     }
     let here = cwd.clone()
     loop {
-        if here != user && skill_root(mut pins, here, false, ids) is .Some(root) {
-            if !(personal is .Some(p) && p.id == root.id) { roots.push(move root) }
+        if here != user {
+            // A missing directory can appear while the picker is open.
+            let path = std.path.join(here, ".agents/skills")
+            if !pins.reserved.contains(path) { pins.reserved.push(move path) }
+            if skill_root(mut pins, here, false, ids) is .Some(root) {
+                if !pins.project_ids.contains(root.id) { pins.project_ids.push(root.id) }
+                roots.push(move root)
+            }
         }
         if here == boundary { break }
         here = std.path.parent(here) ?? break
     }
-    if move personal is .Some(root) { roots.push(move root) }
+    if move personal is .Some(root) && !pins.project_ids.contains(root.id) { roots.push(move root) }
     move roots
 }
 

@@ -35,7 +35,7 @@ priv fn read_skill(skill: Skill, args: Map<str, str>, config_dir: str)
     let base = std.path.parent(skill.location) ?? return failed(INVALID.clone())
     if !skill_path(path) || !std.path.is_under_in(.Posix, path, base) || excluded(skill.source, path) { return failed(INVALID.clone()) }
     let ids = protected_ids(config_dir)?
-    for root in skill.source.blocked { ids.push(root.id) }
+    for id in skill.source.ids { ids.push(id) }
     let dir = skill_directory(skill, ids)?
     defer std.sys.Fs.close_quiet(move dir)
     let parent = std.path.parent(path) ?? return failed(INVALID.clone())
@@ -50,7 +50,7 @@ pub fn Skills.expand(skills: Skills, name: str, args: str, config_dir: str) -> R
     for skill in skills.items {
         if skill.name != name { continue }
         let ids = protected_ids(config_dir) ?? return .Err(SKILL_CHANGED)
-        for root in skill.source.blocked { ids.push(root.id) }
+        for id in skill.source.ids { ids.push(id) }
         let dir = skill_directory(skill, ids) ?? return .Err(SKILL_CHANGED)
         defer std.sys.Fs.close_quiet(move dir)
         let fd = std.sys.Fs.open("${fd_path(dir)}/SKILL.md", .ReadNonBlockNoFollow) ?? return .Err(SKILL_CHANGED)

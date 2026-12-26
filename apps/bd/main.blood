@@ -57,7 +57,7 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
         if foreground && key is .Interrupt { return .Some(.Interrupt) }
         if foreground && key is .Eof { return .Some(.Eof) }
         let hidden = app.screen is .ApiKey || app.screen is .Callback
-        chat_key(mut app, key)
+        chat_key(mut app, pins, key)
         if app.rescan_skills {
             refresh_skills(mut app, mut pins, false, true)
             // Render new trust choices before accepting a selection.
