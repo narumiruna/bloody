@@ -84,8 +84,13 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
 priv fn Transcript.wrap_live(mut t: Transcript) {
     let base = t.text.len()
     if !t.tight && base < t.latest { t.starts.push(base) }
-    if !t.expanded { t.starts.push(t.latest); return }
-    let at = t.latest - base
+    if !t.expanded && t.activities.contains(t.latest) { t.starts.push(t.latest); return }
+    t.wrap_tail(t.latest - base)
+}
+
+priv fn Transcript.wrap_tail(mut t: Transcript, offset: u64) {
+    let base = t.text.len()
+    let at = offset
     while at < t.live.len() {
         t.starts.push(base + at)
         let row = at
@@ -176,6 +181,8 @@ pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
 }
 
 pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
+    let anchor = t.anchor
+    let replacing = !t.live.is_empty() && !t.activities.contains(t.latest)
     t.dismiss_preview()
     let start = t.text.len()
     t.gap()
@@ -197,6 +204,14 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
     t.finish_entry(start)
     t.latest = label_start
     t.message_end = t.text.len()
+    if replacing && anchor is .Some(pos) && pos >= start && !t.starts.is_empty() {
+        // Dismissing a preview clamps the viewport to committed rows. Map a
+        // reader inside the preview back into the formatted replacement.
+        let i = t.starts.len() - 1
+        while i > 0 && t.starts[i] > pos { i -= 1 }
+        t.top = .Some(i)
+        t.anchor = .Some(t.starts[i])
+    }
 }
 
 pub fn Transcript.push_preview(mut t: Transcript, text: str) {
@@ -454,15 +469,39 @@ pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: s
     t.latest = start
 }
 
-pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal: str) {
+priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
     t.dismiss_preview()
     t.preview = .Some(t.latest)
     let base = t.text.len()
-    if base > 0 && base == t.message_end && !t.text.ends_with("\r\n\r\n") {
+    if base > 0 && (message || base == t.message_end) && !t.text.ends_with("\r\n\r\n") {
         let _ = t.gaps.insert(base)
         t.live = "\r\n"
     }
     t.latest = base + t.live.len()
+}
+
+/// Render unfinished Markdown literally. Only the last soft-wrapped row can
+/// change when the next delta extends a grapheme or completes a line.
+pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str) {
+    if delta.is_empty() { return }
+    if t.live.is_empty() || t.activities.contains(t.latest) {
+        t.begin_live(true)
+        t.live.push(single_line(tag))
+        t.live.push("\r\n")
+        t.live.push(plain(delta))
+        if t.cols > 0 { t.wrap_live() }
+        return
+    }
+    let at = t.live.len()
+    if t.cols > 0 && !t.live.ends_with("\r\n") {
+        at = (t.starts.pop() ?? t.latest) - t.text.len()
+    }
+    t.live.push(plain(delta))
+    if t.cols > 0 { t.wrap_tail(at) }
+}
+
+pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal: str) {
+    t.begin_live(false)
     row.status = .Running
     t.activities.insert(t.latest, move row)
     t.live.push("  ${marker(.Running)} ${plain(literal)}\r\n")

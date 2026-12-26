@@ -168,7 +168,7 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
     trimmed
 }
 
-priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false) -> (Request, Set<str>, bool)
+priv fn request(model: Model, credential: Credential, input: [Item], tools: [Tool], fit_history: bool = false, effort: Option<Effort> = .None, disable_tools: bool = false, multiple_calls: bool = false, stream: bool = false) -> (Request, Set<str>, bool)
     needs { std.sys.Clock } fails { Error } {
     let _ = model.provider.model(model.id)?
     let headers: Vec<str> = ["Content-Type: application/json"]
@@ -177,7 +177,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
             let .ApiKey { key } = credential else { fail .WrongCredential }
             validate(credential)?
             headers.push("Authorization: Bearer $key")
-            headers.push("Accept: application/json")
+            headers.push(if stream { "Accept: text/event-stream" } else { "Accept: application/json" })
             "https://api.openai.com/v1/responses"
         }
         .OpenAICodex => {
@@ -194,7 +194,7 @@ priv fn request(model: Model, credential: Credential, input: [Item], tools: [Too
     }
     let req = Request { url, headers, body: "", timeout_s: 600 }
     // A handoff may only describe the complete snapshot, never a fitted suffix.
-    prepare(model, input, tools, fit_history && !disable_tools, effort, disable_tools, multiple_calls, move req)?
+    prepare(model, input, tools, fit_history && !disable_tools, effort, disable_tools, multiple_calls, move req, stream)?
 }
 
 pub fn tool_tokens(tools: [Tool]) -> u64 {
@@ -224,9 +224,9 @@ pub fn output_cost(text: str, image_bytes: u64) -> u64 {
     if image_bytes == 0 { bytes } else { bytes + 256 + (image_bytes + 2) / 3 * 4 }
 }
 
-priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, multiple_calls: bool, move req: Request)
+priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, disable_tools: bool, multiple_calls: bool, move req: Request, stream: bool = false)
     -> (Request, Set<str>, bool) fails { Error } {
-    let body = Body { model: model.id.clone(), input: [], stream: model.provider is .OpenAICodex }
+    let body = Body { model: model.id.clone(), input: [], stream: stream || model.provider is .OpenAICodex }
     if effort is .Some(level) { body.reasoning = .Some(Reasoning { effort: level }) }
     if model.provider is .OpenAICodex {
         // Keep developer messages in their original positions in the conversation.
@@ -319,12 +319,25 @@ priv fn respond_with(model: Model, credential: Credential, input: [Item], tools:
         std.json.Bad { .. } => fail .InvalidResponse
         _ => ?
     }
+    checked_reply(move result, previous, trimmed, disable_tools)?
+}
+
+priv fn checked_reply(move result: Completion, previous: Set<str>, trimmed: bool, disable_tools: bool) -> Completion fails { Error } {
     if disable_tools && !result.calls.is_empty() { fail .InvalidResponse }
     for call in result.calls {
         if previous.contains(call.call_id) { fail .InvalidResponse }
     }
     result.history_trimmed = trimmed
     result
+}
+
+/// Preview assistant text only. Replace it with the returned completion;
+/// neither the preview nor an unfinished stream authorizes any tool call.
+pub fn respond_stream(model: Model, credential: Credential, input: [Item], tools: [Tool], effort: Option<Effort>, multiple_calls: bool, preview: str -> ()) -> Completion
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let (req, previous, trimmed) = request(model, credential, input, tools, false, effort, false, multiple_calls, true)?
+    let result = stream_curl(curl_command(req.timeout_s), checked_config(req)?, preview)?
+    checked_reply(move result, previous, trimmed, false)?
 }
 
 /// Set fit_history for agent sessions with an initial developer prompt.

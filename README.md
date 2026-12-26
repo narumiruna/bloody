@@ -359,6 +359,8 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 | Ctrl+O | Toggle all tool details, even while busy. Expand to see individual commands and text results; press again to restore the summaries. |
 | Ctrl+D | Exit and keep queued inputs for review in `/resumes`. |
 
+`bd` shows assistant text as it arrives, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. If you stop a reply or the connection drops, the partial text stays on screen marked **Interrupted response**. It isn't saved or sent back to the model. Tools run only after the entire response passes validation.
+
 The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. Set `BD_REDUCED_MOTION=1` to hide the spinner without hiding elapsed time. On narrow screens the phase takes priority over the timer.
 
 `BD_DENSITY=compact` keeps the single-line input style and hides the context meter. `BD_DENSITY=detailed` starts with tool results expanded. By default, bd uses a framed input when there is room. `BD_THEME=mint` switches the header and frame accent to mint. `BD_FILE_LINKS=1` enables OSC 8 file links for successful native file operations with visible relative paths in supported terminals. These link to the machine running bd, so leave this off for remote sessions.
@@ -406,7 +408,7 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 ### Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, cancellation and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises delayed streaming, split UTF-8 and Markdown, disconnects, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, cancellation and terminal restoration. It does not verify live OpenAI access.
 
 ## Generate text from a Blood application
 
@@ -470,6 +472,8 @@ let tools = [ai.Tool { name: "read", description: "Read a project file", paramet
 let input: Vec<ai.Item> = [.Message(ai.Message { role: .User, content: "Read README.md" })]
 let reply = ai.respond(model, credential, input, tools)?
 ```
+
+For incremental text on either provider, use `ai.respond_stream(model, credential, input, tools, effort, multiple_calls) { delta => … }`. The callback receives provisional text fragments, not tool arguments. Replace the preview with the returned `Completion.text` rather than appending it. Only the successful return value contains verified calls and usage.
 
 For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:
 

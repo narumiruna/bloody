@@ -117,6 +117,9 @@ priv struct Stream {
     content: u64 = 0
     anonymous_deltas: bool = true
     text_done: bool = false
+    previewing: bool = false
+    preview: str = ""
+    last_part: Position = Position { output: 0, content: 0 }
     result: Option<Completion> = .None
     done: bool = false
 }
@@ -146,12 +149,23 @@ priv fn check_snapshot(part: Part, text: str) fails { Error } {
     if !text.starts_with(part.text) { fail .InvalidResponse }
 }
 
+// A preview can only append. Leave late insertions to final_response, which
+// reconciles all indexed parts and replaces the preview in output order.
+priv fn preview_text(mut stream: Stream, pos: Position, suffix: str) {
+    if !stream.previewing || suffix.is_empty() || pos < stream.last_part { return }
+    stream.last_part = pos
+    stream.preview.push(suffix)
+}
+
 priv fn snapshot_part(mut stream: Stream, pos: Position, next: Part) fails { Error } {
     if stream.message_sizes.lookup(pos.output) is .Some(count) && pos.content >= count { fail .InvalidResponse }
+    let seen: u64 = 0
     if stream.parts.get_view(pos) is .Some(part) {
         check_snapshot(part, next.text)?
         if part.complete { return }
+        seen = part.text.len()
     }
+    preview_text(mut stream, pos, next.text[seen..next.text.len()])
     stream.parts.insert(pos, next.clone())
 }
 
@@ -214,7 +228,9 @@ priv fn update_output(mut stream: Stream, doc: std.json.Cursor, kind: str) fails
         if stream.message_sizes.contains(output) { fail .InvalidResponse }
         let part = stream.parts.take_or(pos, Part {})
         if part.complete { fail .InvalidResponse }
-        part.text.push(doc.field("delta")?.as_str()?)
+        let delta = doc.field("delta")?.as_str()?
+        preview_text(mut stream, pos, delta)
+        part.text.push(delta)
         stream.parts.insert(pos, move part)
     } else if stream.text_done {
         let complete = snapshot_complete(doc, false)?
@@ -271,28 +287,4 @@ priv fn event(mut stream: Stream, name: str, data: str) fails { Error, std.json.
         let result = final_response(doc.field("response")?, mut stream)?
         stream.result = .Some(move result)
     }
-}
-
-priv fn parse_stream(raw: str) -> Completion fails { Error, std.json.Bad } {
-    let stream = Stream {}
-    let name = ""
-    let data = ""
-    let at: u64 = 0
-    while at < raw.len() {
-        let start = at
-        let end = std.bytes.next_line(raw, mut at)
-        let line = raw[start..end]
-        if line.is_empty() {
-            if !data.is_empty() || !name.is_empty() { event(mut stream, name, data)? }
-            name = ""
-            data = ""
-        } else if line.starts_with("event:") {
-            name = line[6..line.len()].trim()
-        } else if line.starts_with("data:") {
-            data.push(line[5..line.len()])
-            data.push("\n")
-        }
-    }
-    if !data.is_empty() || !name.is_empty() { fail .Incomplete }
-    stream.result ?? fail .Incomplete
 }

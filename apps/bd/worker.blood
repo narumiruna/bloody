@@ -27,13 +27,20 @@ priv fn explain(e: ai.Error) -> str {
     }
 }
 
-priv fn work(job: Job, project: std.os.Fd, dir: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
+    pending.with { mut text => text.push(delta) }
+}
+
+priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     match job {
         .Model { model, effort, input, binding, approval } => {
             let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
                 e => return .Storage(e)
             }
-            match try ai.respond(model, credential, input, coding_agent.tools(approval), false, effort, false, true) {
+            let result = try ai.respond_stream(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
+                buffer_text(pending, delta)
+            }
+            match move result {
                 .Ok(reply) => .Model(move reply)
                 .Err(e) => .Error(e)
             }
@@ -93,7 +100,7 @@ priv fn admit(mut app: App, text: str, image_bytes: u64) -> bool {
 
 priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
     let active = app.active.take()
-    app.transcript.dismiss_preview()
+    if active.is_some() { app.transcript.dismiss_preview() }
     app.working = ""
     match move reply {
         .Storage(e) => {
@@ -117,7 +124,9 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
                 app.compact.measured_at = app.session.history.len()
                 app.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
             }
-            if !response.text.is_empty() { app.transcript.push_markdown("  ◆ bd", response.text) }
+            app.streaming = ""
+            if !response.text.is_empty() { app.transcript.push_markdown(ASSISTANT, response.text) }
+            else { app.transcript.dismiss_preview() }
             // Steering continues this turn; only a follow-up starts a new clock.
             if response.calls.is_empty() && !app.session.has_steering() {
                 if app.turn_start.is_some() && (app.elapsed >= 1_000_000_000 || !app.changed.is_empty()) {

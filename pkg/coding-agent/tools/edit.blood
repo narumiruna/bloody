@@ -1,0 +1,81 @@
+namespace coding_agent
+
+@derive(std.Json)
+priv struct Change { old_text: str, new_text: str }
+
+priv struct Span { start: u64, end: u64, index: u64 }
+
+priv const DIAGNOSTIC_LIMIT: u64 = 5
+priv const MATCH_LIMIT: u64 = 5
+
+// Count LF bytes, not characters. The end of a span is exclusive and may
+// follow a newline, so use the last included byte for its final line.
+priv fn edit_line(bytes: [u8], at: u64) -> u64 {
+    1 + std.bytes.count_byte(bytes[0..at], 10)
+}
+
+priv fn match_locations(text: str, old: str, first: u64, second: u64) -> str {
+    let bytes: [u8] = text
+    let line = edit_line(bytes, first)
+    let locations = "$line"
+    let previous = first
+    let at = second
+    for i in 1..MATCH_LIMIT {
+        line += std.bytes.count_byte(bytes[previous..at], 10)
+        locations.push(", $line")
+        previous = at
+        at = text.find_sub_in(at + 1, text.len(), old) ?? return locations
+    }
+    "$locations, ..."
+}
+
+priv fn overlap_message(text: str, left: Span, right: Span) -> str {
+    let first = edit_line(text, right.start)
+    let last = edit_line(text, std.num.min(left.end, right.end) - 1)
+    let location = if first == last { "line $first" } else { "lines $first–$last" }
+    let a = std.num.min(left.index, right.index) + 1
+    let b = std.num.max(left.index, right.index) + 1
+    "Edits $a and $b overlap at $location. Combine them into one replacement."
+}
+
+// Match the original snapshot only. Keep indices from the request even after
+// sorting by file position. One extra conflict tells us the report is partial.
+priv fn validate_edits(text: str, edits: Vec<Change>, mut spans: Vec<Span>) -> Option<str> {
+    let errors: Vec<str> = []
+    for i in 0..edits.len() {
+        if errors.len() > DIAGNOSTIC_LIMIT { break }
+        let old = edits[i].old_text
+        let label = "Edit ${i + 1} of ${edits.len()}"
+        if old.is_empty() {
+            errors.push("$label: old_text must not be empty.")
+            continue
+        }
+        let .Ok(start) = try text.find(old) else {
+            errors.push("$label: old_text not found. Read the current text and retry.")
+            continue
+        }
+        // Advance one byte, not old.len(): overlapping occurrences count too.
+        if text.find_sub_in(start + 1, text.len(), old) is .Some(second) {
+            let lines = match_locations(text, old, start, second)
+            errors.push("$label: multiple matches at lines $lines. Include more context.")
+            continue
+        }
+        spans.push(Span { start, end: start + old.len(), index: i })
+    }
+    spans.sort_by(|a, b| a.start.cmp(b.start))
+    // Retain the furthest-reaching span so nested matches cannot hide conflicts.
+    let left: u64 = 0
+    for i in 1..spans.len() {
+        if errors.len() > DIAGNOSTIC_LIMIT { break }
+        if spans[i].start < spans[left].end {
+            errors.push(overlap_message(text, spans[left], spans[i]))
+        }
+        if spans[i].end > spans[left].end { left = i }
+    }
+    if errors.is_empty() { return .None }
+    let count = std.num.min(errors.len(), DIAGNOSTIC_LIMIT)
+    let summary = if errors.len() > count { "Showing first $count edit conflicts" }
+        else if count == 1 { "1 edit conflict" } else { "$count edit conflicts" }
+    let details = std.text.join(errors.slice(0, count), "\n")
+    .Some("Error: $summary.\n$details\nNo changes were written.")
+}

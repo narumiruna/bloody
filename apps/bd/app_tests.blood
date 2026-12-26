@@ -111,7 +111,9 @@ test "Auto skip and invalid calls continue the same task without extra model tur
                 schedule(mut app)
                 let .Some(job) = app.job.take() else { assert false; return }
                 assert job is .Tool { call, approval: .Auto } && call.call_id == id
-                receive(mut app, work(job, project, root))
+                let pending = std.sync.Mutex.new<str>("")
+                receive(mut app, work(job, project, root, pending))
+                assert std.sync.Mutex.into_inner(move pending).is_empty()
             }
             assert !std.sys.Fs.exists("$root/marker")?
             assert !app.transcript.contains("denied") && !app.transcript.contains("Completed")
@@ -151,6 +153,52 @@ test "summaries validate the active schema and never print file bodies or invali
     assert tui.single_line(activity(call, .Auto).literal) == "Bash"
     call.name = "unknown"
     assert tui.single_line(activity(call, .Yolo).literal) == "Unknown tool"
+}
+
+test "streaming is display-only across queue notices and replaces partial Markdown exactly once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        preview_reply(mut app, "**你")
+        submit(mut app, "later", true)
+        preview_reply(mut app, "好**\r")
+        preview_reply(mut app, "\nnext\x1b[99J")
+        let preview = frame(mut app, 100, 22)
+        assert preview.contains("Streaming") && app.transcript.contains("queued  later")
+        assert preview.contains("**你好**") && preview.contains("next␛[99J") && !preview.contains("\x1b[99J")
+        assert app.transcript.contains("**你好**\r\nnext␛[99J")
+        assert app.session.history.len() == 2 && app.session.queued() == 1
+        let final = "**你好**\r\nnext\x1b[99J!"
+        receive(mut app, .Model(ai.Completion { text: final.clone(), usage: .None }))
+        let done = frame(mut app, 100, 22)
+        assert done.contains("\x1b[1m你好$RESET") && done.contains("next␛[99J!")
+        assert !done.contains("**你好**") && done.split("你好").len() == 2
+        assert app.streaming.is_empty() && app.session.history.len() == 3
+        assert app.session.history[2] is .Message(msg) && msg.role == .Assistant && msg.content == final
+    }
+}
+
+test "interrupted previews remain marked on screen but cannot enter the next request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        for cancel in [true, false] {
+            let app = sample_app()
+            submit(mut app, "task", false)
+            schedule(mut app)
+            let _ = app.job.take()
+            preview_reply(mut app, "partial")
+            if cancel { on_key(mut app, .Interrupt) }
+            else { receive(mut app, .Error(.TransportFailed)) }
+            preview_reply(mut app, "late delta")
+            assert app.streaming.is_empty() && !app.session.busy() && !app.transcript.contains("late delta")
+            assert app.transcript.contains("partial") && app.transcript.contains("Interrupted response")
+            submit(mut app, "again", false)
+            schedule(mut app)
+            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            for item in input { assert item is .Message(m) && m.role != .Assistant && m.content != "partial" }
+        }
+    }
 }
 
 test "only replies render Markdown; queued input survives the running Bash preview" {
@@ -227,7 +275,9 @@ test "read passes original image bytes through the worker to the next model requ
             receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
             schedule(mut app)
             let .Some(job) = app.job.take() else { assert false; return }
-            assert receive(mut app, work(job, project, "$root/.bd")) is .Ok
+            let pending = std.sync.Mutex.new<str>("")
+            assert receive(mut app, work(job, project, "$root/.bd", pending)) is .Ok
+            assert std.sync.Mutex.into_inner(move pending).is_empty()
             schedule(mut app)
             let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
             assert input[3] is .ImageOutput { call_id: "pic", output, image } &&

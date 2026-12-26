@@ -23,7 +23,13 @@ set -eu
 prefix=/mock/
 if /usr/bin/grep -q 'tool_choice' /mock/incoming-$$; then prefix=/mock/summary-; fi
 /usr/bin/mv /mock/incoming-$$ ${prefix}request
-until [ -e ${prefix}reply ]; do /usr/bin/sleep .02; done
+until [ -e ${prefix}reply ]; do
+    if [ -e ${prefix}chunk ]; then
+        /usr/bin/cat ${prefix}chunk
+        /usr/bin/rm ${prefix}chunk
+    fi
+    /usr/bin/sleep .02
+done
 /usr/bin/cat ${prefix}reply
 /usr/bin/rm ${prefix}reply
 """
@@ -101,12 +107,26 @@ class Terminal:
                 raw = path.read_text()
                 path.unlink()
                 data = next(s for s in raw.splitlines() if s.startswith("data-raw = "))
-                return raw, json.loads(data.split(" = ", 1)[1])
+                body = json.loads(data.split(" = ", 1)[1])
+                if not prefix and "/responses" in raw.splitlines()[0]:
+                    assert "Accept: text/event-stream" in raw and json.loads(body)["stream"]
+                return raw, body
             # Full frames can fill a PTY before the worker sends its next request.
             self.read(0.02)
         raise AssertionError("missing mock request")
 
+    def chunk(self, data):
+        path = self.root / "outgoing"
+        path.write_bytes(data)
+        path.rename(self.root / "chunk")
+        deadline = time.monotonic() + 6
+        while (self.root / "chunk").exists():
+            assert time.monotonic() < deadline, "mock curl did not send chunk"
+            self.read(0.02)
+
     def respond(self, data, status=200, prefix=""):
+        if isinstance(data, dict):
+            data = json.dumps(data) if prefix else event("completed", response=data).decode()
         path = self.root / "outgoing"
         path.write_text(data + str(status))
         path.rename(self.root / (prefix + "reply"))
@@ -122,7 +142,7 @@ def call(name, uid, **args):
 
 
 def result(*items):
-    return json.dumps({"status": "completed", "output": items})
+    return {"status": "completed", "output": items}
 
 
 def bash_round(t, request, item, output):
@@ -172,11 +192,75 @@ def check_debug_log(path):
     return entries
 
 
+def event(kind, **fields):
+    return ("data: " + json.dumps({"type": "response." + kind, **fields}, ensure_ascii=False) + "\r\n\r\n").encode()
+
+
+def unfinished(text):
+    item = call("write", "unfinished", path="never-written", content="not authorized")
+    item["status"] = "in_progress"
+    return (event("output_text.delta", delta=text, output_index=0)
+            + event("output_item.added", output_index=1, item=item)
+            + event("function_call_arguments.done", output_index=1, arguments=item["arguments"]))
+
+
+def stream_round(t):
+    sessions = t.root / "home/.bd/sessions"
+    before = set(sessions.glob("*.jsonl"))
+    t.send("stream test\r")
+    t.request()
+    journal, = set(sessions.glob("*.jsonl")) - before
+    first = "**進度"
+    data = event("output_text.delta", delta=first)
+    split = data.index("進".encode()) + 1
+    t.chunk(data[:split])
+    t.send("draft")
+    t.expect("draft")
+    t.chunk(data[split:])
+    t.expect(first)
+    rest = "**\n" + "\n".join(f"row {i}" for i in range(44))
+    t.chunk(event("output_text.delta", delta=rest))
+    t.expect("row 43")
+    t.send(b"\x1b[5~")
+    t.expect("↑ History")
+    t.expect("row 16")
+    termios.tcsetwinsize(t.slave, (18, 80))
+    t.expect("↑ History")
+    t.expect("row 16")
+    t.chunk(event("output_text.delta", delta="\ntail"))
+    t.expect("↑ History")
+    t.expect("row 16")
+    t.send(b"\x1b[F")
+    t.expect("tail")
+    t.expect("draft")
+    assert not any(json.loads(line).get("role") == "assistant" for line in journal.read_text().splitlines())
+    t.send(b"\x15")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    final = first + rest + "\ntail finished"
+    t.respond(result(message(final)))
+    t.expect("tail finished")
+    t.send("disconnect test\r")
+    history = json.loads(t.request()[1])["input"]
+    assert [m["content"][0]["text"] for m in history if m.get("role") == "assistant"] == [final]
+    t.chunk(unfinished("disconnected text"))
+    t.expect("disconnected text")
+    assert b"not authorized" not in t.transcript
+    t.respond("")  # EOF without a terminal event, even though HTTP succeeded.
+    t.expect("Interrupted response")
+    t.expect("Incomplete")
+    entries = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [m["content"] for m in entries if m.get("role") == "assistant"] == [final]
+    assert not any(m["type"] == "call" for m in entries)
+    assert not (t.root / "project/never-written").exists()
+    t.send("/new\r")
+    t.expect("What would you like to build?")
+
+
 def compaction_round(t):
     t.send("check the latest correction\r")
     t.request()
     usage = {"input_tokens": 163200, "output_tokens": 100, "input_tokens_details": {"cached_tokens": 500}}
-    t.respond(json.dumps({"status": "completed", "output": [message("evidence " * 100)], "usage": usage}))
+    t.respond({**result(message("evidence " * 100)), "usage": usage})
     t.expect("Context 60%")
     t.send("continue\r")
     first = json.loads(t.request()[1])
@@ -267,14 +351,14 @@ def run(t):
         t.send(choice + ENTER)
         t.expect(prompt)
         t.send(ESC)
-        t.expect("openai / gpt-5.4-mini ")
+        t.expect("gpt-5.4-mini  ·  Thinking:")
         t.send("[200~sk-late-paste\x1b[201~\r")
         t.send("/settings\r")
         t.expect("→ Model")
         assert b"sk-late-paste" not in t.transcript
         assert not (t.root / "request").exists()
         t.send(ESC)
-        t.expect("openai / gpt-5.4-mini ")
+        t.expect("gpt-5.4-mini  ·  Thinking:")
 
     # Simulate a refresh in another process. The editor must remain responsive.
     lock = os.open(t.root / "home/.bd", os.O_DIRECTORY)
@@ -295,7 +379,7 @@ def run(t):
         t.expect("API key (hidden)")
         t.send("sk-busy\r")
         t.expect("Another bd is using ~/.bd")
-        t.expect("openai / gpt-5.4-mini ")
+        t.expect("gpt-5.4-mini  ·  Thinking:")
     finally:
         os.close(lock)
     t.send("/settings\r")
@@ -307,7 +391,7 @@ def run(t):
     t.send("/model\r")
     t.expect("→ gpt-5.4")
     t.send(DOWN + ESC)
-    t.expect("openai / gpt-5.4 ")
+    t.expect("gpt-5.4  ·  Thinking:")
     t.close()
     home = t.root / "home" / ".bd"
     assert home.stat().st_mode & 0o777 == 0o700
@@ -336,7 +420,8 @@ def run(t):
     # Removing debug restores the previous format and must never enable logging.
     settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
     t.start()
-    t.expect("openai / gpt-5.4 ")
+    t.expect("gpt-5.4  ·  Thinking:")
+    stream_round(t)
     compaction_round(t)
     t.close()
     assert log.read_bytes() == before_restart
@@ -344,7 +429,7 @@ def run(t):
     settings.write_text(json.dumps(saved))
     t.start("/mock/parent/project")
     t.expect("Bash approval: YOLO")
-    t.expect("openai / gpt-5.4 ")
+    t.expect("gpt-5.4  ·  Thinking:")
     assert log.read_bytes().startswith(before_restart) and check_debug_log(log)[-1]["event"] == "startup"
     # Make the log unsafe during a model/tool round trip. No output should land in it.
     prior = log.read_bytes()
@@ -471,7 +556,7 @@ def run(t):
     try:
         other.start()
         other.expect("Bash approval: Auto")
-        other.expect("openai / gpt-5.4 ")
+        other.expect("gpt-5.4  ·  Thinking:")
         other.send("/login\r")
         other.expect("Select authentication method:")
         other.send(DOWN + ENTER)
@@ -510,7 +595,7 @@ def run(t):
     assert len(json.loads(data)["input"]) == 2
     assert json.loads(data)["tools"] == auto["tools"]
     lines = "\n".join(f"line {i}" for i in range(30)) + "\nCodex ready"
-    t.respond('data: {"type":"response.completed","response":' + result(message(lines)) + '}\n\n')
+    t.respond(result(message(lines)))
     t.expect("Codex ready")
     t.send(b"\x1b[<64;10;5M")
     t.expect("↑ History")
@@ -523,10 +608,14 @@ def run(t):
     t.expect("Codex ready")
     t.send("cancel this request\r")
     t.request()
+    t.chunk(unfinished("cancelled text"))
+    t.expect("cancelled text")
     t.send("not now\x1b\r")
     t.expect("queued  not now")
     t.send(b"\x03")
+    t.expect("Interrupted response")
     t.expect("not sent  not now")
+    assert not (project / "never-written").exists()
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
     t.expect("Debug mode  ·  On")
@@ -542,8 +631,9 @@ def run(t):
     assert not (project / ".bd/debug.log").exists() and not (t.root / "project/.bd/debug.log").exists()
     stopped = log.read_bytes()
     t.send("disabled request\r")
-    t.request()
-    t.respond('data: {"type":"response.completed","response":' + result(message("Disabled reply")) + '}\n\n')
+    _, data = t.request()
+    assert "cancelled text" not in data and "never-written" not in data
+    t.respond(result(message("Disabled reply")))
     t.expect("Disabled reply")
     t.close()
     assert log.read_bytes() == stopped
@@ -555,7 +645,7 @@ def run(t):
     records["openai-codex"]["expires"] = 1
     auth.write_text(json.dumps(records))
     t.start()
-    t.expect("openai-codex / ")
+    t.expect("gpt-6.3-astra  ·  Thinking:")
     t.send("interrupt refresh\r")
     raw, data = t.request()
     assert "oauth/token" in raw and "dummy-refresh" in data
@@ -568,7 +658,7 @@ def run(t):
 
     auth.write_text(json.dumps(records))
     t.start()
-    t.expect("openai-codex / ")
+    t.expect("gpt-6.3-astra  ·  Thinking:")
     t.send("refresh\r")
     raw, data = t.request()
     assert "oauth/token" in raw and "dummy-refresh" in data
@@ -642,4 +732,4 @@ if __name__ == "__main__":
             run(terminal)
         finally:
             terminal.cleanup()
-    print("bd PTY: login, settings, debug log, model, queues, all tools, approvals and terminal restoration passed")
+    print("bd PTY: login, settings, debug log, model, streaming, queues, all tools, approvals and terminal restoration passed")

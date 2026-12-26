@@ -42,6 +42,7 @@ priv struct App {
     last_tick: u64 = 0
     motion: bool = true
     working: str = ""
+    streaming: str = ""
     quit: bool = false
 }
 
@@ -50,12 +51,25 @@ priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {
     settings_provider(app.settings)?
 }
 
+priv const ASSISTANT: str = "  ◆ bd"
+
+// Keep unfinished text out of Session, including checkpoints and the journal.
+priv fn preview_reply(mut app: App, delta: str) {
+    if delta.is_empty() || !app.session.busy() { return }
+    app.working = "Streaming"
+    let skip: u64 = if app.streaming.ends_with("\r") && delta.starts_with("\n") { 1 } else { 0 }
+    app.streaming.push(delta)
+    app.transcript.append_preview(ASSISTANT, delta[skip..delta.len()])
+}
+
 priv fn line(mut app: App, label: str, text: str) {
     app.transcript.dismiss_preview()
     if label == "› " { app.transcript.push_prompt(text) }
     else { app.transcript.push(label, text) }
     if app.active is .Some(display) {
         app.transcript.preview_activity(activity_row(display, true), display.literal)
+    } else if !app.streaming.is_empty() {
+        app.transcript.append_preview(ASSISTANT, app.streaming)
     }
 }
 
@@ -73,6 +87,11 @@ priv fn stop(mut app: App, reason: str) {
     app.active = .None
     app.transcript.follow()
     app.transcript.dismiss_preview()
+    if !app.streaming.is_empty() {
+        app.transcript.push(ASSISTANT, "\n${app.streaming}")
+        app.streaming = ""
+        app.transcript.push("  ! ", "Interrupted response · not saved")
+    }
     let before = app.session.history.len()
     let dropped = app.session.stop()
     show_undispatched(mut app, before)

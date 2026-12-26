@@ -1,0 +1,55 @@
+namespace coding_agent
+
+test "edit reports mixed failures with original indices and exact overlap lines without writing" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-conflicts") { root =>
+            let body = "🌏 repeated\r\nabc\r\n世界\r\nrepeated"
+            std.sys.write_text("$root/f", body)?
+            let args = r#"{"path":"f","edits":[
+                {"old_text":"bc\r\n世","new_text":"one"},
+                {"old_text":"missing","new_text":"two"},
+                {"old_text":"repeated","new_text":"three"},
+                {"old_text":"abc\r\n世界","new_text":"four"},
+                {"old_text":"","new_text":"five"}
+            ]}"#
+            let result = run(root, "edit", args)
+            assert result.starts_with("Error: 4 edit conflicts.\n")
+            assert result.contains("Edit 2 of 5: old_text not found")
+            assert result.contains("Edit 3 of 5: multiple matches at lines 1, 4.")
+            assert result.contains("Edit 5 of 5: old_text must not be empty")
+            assert result.contains("Edits 1 and 4 overlap at lines 2–3.")
+            assert result.ends_with("No changes were written.")
+            assert std.sys.Fs.read_text("$root/f")? == body
+        }?
+    }
+}
+
+test "edit diagnostics bound locations and errors, including overlapping occurrences" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-limits") { root =>
+            let body = "aaa\naa\naa\naa\naa\naa\n"
+            std.sys.write_text("$root/f", body)?
+            let result = run(root, "edit", r#"{"path":"f","old_text":"aa","new_text":"new"}"#)
+            assert result.contains("Edit 1 of 1: multiple matches at lines 1, 1, 2, 3, 4, ...")
+            let bad = r#"{"old_text":"absent","new_text":"new"}"#
+            let errors = run(root, "edit", "{\"path\":\"f\",\"edits\":[$bad,$bad,$bad,$bad,$bad,$bad]}")
+            assert errors.starts_with("Error: Showing first 5 edit conflicts.")
+            assert errors.contains("Edit 5 of 6") && !errors.contains("Edit 6 of 6")
+            assert std.sys.Fs.read_text("$root/f")? == body
+        }?
+    }
+}
+
+test "nested edit conflicts use the whole span and adjacent replacements remain valid" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-nested") { root =>
+            std.sys.write_text("$root/f", "abcdef")?
+            let args = r#"{"path":"f","edits":[{"old_text":"b","new_text":""},{"old_text":"abcdef","new_text":""},{"old_text":"ef","new_text":""}]}"#
+            let errors = run(root, "edit", args)
+            assert errors.contains("Edits 1 and 2 overlap at line 1.") && errors.contains("Edits 2 and 3 overlap at line 1.")
+            let valid = r#"{"path":"f","edits":[{"old_text":"def","new_text":"B"},{"old_text":"abc","new_text":"A"}]}"#
+            assert run(root, "edit", valid) == "Edited 2 matches."
+            assert std.sys.Fs.read_text("$root/f")? == "AB"
+        }?
+    }
+}

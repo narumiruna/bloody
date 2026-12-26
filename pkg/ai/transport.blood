@@ -15,16 +15,14 @@ priv const LIMIT: u64 = 8 * 1024 * 1024
 
 priv layer Curl: Transport needs { std.sys.Process } {
     fn post(request: Request) -> str fails { Error } {
-        let input = curl_config(request)
-        if input.len() > LIMIT { fail .RequestTooLarge }
-        run_curl(curl_command(request.timeout_s), input, LIMIT)?
+        run_curl(curl_command(request.timeout_s), checked_config(request)?, LIMIT)?
     }
 }
 
 priv fn curl_command(timeout_s: u64) -> std.sys.Command {
     // -q must be first. Do not inherit proxy, CA bundle or TLS key log settings.
     let cmd = std.sys.argv_command([
-        "/usr/bin/curl", "-q", "--silent", "--proto", "=https", "--globoff",
+        "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--proto", "=https", "--globoff",
         "--connect-timeout", "120", "--max-time", "$timeout_s", "--max-filesize", "$LIMIT",
         "--write-out", "%{http_code}", "--config", "-"
     ])
@@ -46,11 +44,25 @@ priv fn curl_config(request: Request) -> str {
     input
 }
 
+priv fn checked_config(request: Request) -> str fails { Error } {
+    let input = curl_config(request)
+    if input.len() > LIMIT { fail .RequestTooLarge }
+    input
+}
+
 priv fn io_error(kind: std.sys.IoKind) -> Error {
     if kind is .TimedOut { .Timeout } else { .TransportFailed }
 }
 
 priv fn run_curl(cmd: std.sys.Command, input: str, limit: u64) -> str needs { std.sys.Process } fails { Error } {
+    let out = read_curl(cmd, input, limit) { _ => }?
+    std.bytes.Bytes.into_str(move out) ?? fail .InvalidResponse
+}
+
+// Lend the growing buffer after each read. Until exit it may contain a
+// partial UTF-8 character, event, or the beginning of curl's status suffix.
+priv fn read_curl(cmd: std.sys.Command, input: str, limit: u64, progress: [u8] -> ()) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { Error } {
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
     let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail io_error(e.kind) }
@@ -63,6 +75,7 @@ priv fn run_curl(cmd: std.sys.Command, input: str, limit: u64) -> str needs { st
                 child.abort()
                 fail .ResponseTooLarge
             }
+            progress(out.view_of())
         }
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -84,5 +97,6 @@ priv fn run_curl(cmd: std.sys.Command, input: str, limit: u64) -> str needs { st
     let suffix = std.text.from_utf8_slice(out.view_of()[end..out.len()]) ?? fail .InvalidResponse
     let http = std.num.parse_u64(suffix) ?? fail .InvalidResponse
     if http < 200 || http >= 300 { fail .Http { status: http } }
-    std.text.from_utf8_slice(out.view_of()[0..end]) ?? fail .InvalidResponse
+    out.truncate(end)
+    out
 }
