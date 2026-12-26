@@ -25,7 +25,7 @@ pub fn prompt() -> str {
     - Prefer `read` for known files (including line ranges) and images, `write` for new files or full replacements, and `edit` for one or more targeted changes in the same file.
     - Avoid shell redirection, heredocs, `sed -i` or scripts when `write` or `edit` supports the change.
     - Use `bash` for discovery, search, builds, tests, Git and operations the file tools do not support.
-    - Request independent reads together when their paths and ranges are known. Calls run in order. Wait for results before requesting dependent actions.
+    - Request independent reads together. Consecutive reads, changes to different files, or Bash commands can run concurrently within each group. Only group independent actions; wait for results before requesting dependent actions.
     - Keep each shell call focused on one logical operation. Use pipelines or dependent commands when they serve that operation. Do not batch unrelated commands just to reduce tool calls.
 
     ## Privacy and trust

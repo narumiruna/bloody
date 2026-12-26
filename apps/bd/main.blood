@@ -28,7 +28,7 @@ priv fn start_turn(mut app: App) needs { std.sys.Clock } {
     app.elapsed = 0
 }
 
-priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
+priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool) -> Option<tui.Key>
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
     let foreground = !app.working.is_empty()
     let keys = loop {
@@ -47,32 +47,69 @@ priv fn input(mut app: App, mut terminal: tui.Terminal, busy: bool)
             }
         }
         if !events.is_empty() { break move events }
-        if busy { return }
+        if busy { return .None }
     }
     check_config(app)?
     for key in keys {
+        // The job owner must snapshot completed tools before stop closes the queue.
+        if foreground && key is .Interrupt { return .Some(.Interrupt) }
+        if foreground && key is .Eof { return .Some(.Eof) }
         let hidden = app.screen is .ApiKey || app.screen is .Callback
         on_key(mut app, key)
         save_session(mut app)
-        if app.quit || app.job.is_some() || (foreground && app.working.is_empty()) || (hidden && app.screen is .Chat) { return }
+        if app.quit || app.job.is_some() || (foreground && app.working.is_empty()) || (hidden && app.screen is .Chat) { return .None }
     }
     if busy { render(mut app, terminal)? }
+    .None
 }
 
-priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, job: Job, results: std.sync.Channel<Summary>)
+priv fn finish_jobs(mut app: App, traces: [Trace], mut done: Map<u64, Finished>) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..traces.len() {
+        let trace = traces[i]
+        if i > 0 { app.active = app.siblings.pop_front() }
+        let outcome = if done.remove(i) is .Some(item) {
+            if app.settings.debug {
+                trace_reply(mut trace, item.reply)
+                trace.duration_ms = .Some(item.duration_ms)
+            }
+            if app.active.take() is .Some(a) {
+                a.duration_ms = item.duration_ms
+                app.active = .Some(move a)
+            }
+            receive(mut app, move item.reply)
+        } else if app.active.is_some() {
+            receive(mut app, .Tool(coding_agent.ToolResult { output: agent.INTERRUPTED.clone(), status: .Interrupted }))
+        } else { Outcome.Cancelled }
+        log_event(mut app, .Finish { trace, outcome })
+    }
+}
+
+priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs,
             std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     check_config(app)?
     if app.session.busy() { let _ = tick(mut app) }
-    app.working = match job {
+    let jobs = dispatch(app.session, move job, project)
+    app.working = match jobs[0] {
         .Model { .. } => "Thinking"
-        .Tool { .. } => if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
+        .Tool { .. } => if jobs.len() > 1 { "Running ${jobs.len()} tools" }
+            else if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
         .Login { .. } => "Signing in"
     }
+    let (ranged, edits): (Option<bool>, Option<u64>) = if app.active is .Some(a) { (a.ranged, a.edit_count) } else { (.None, .None) }
+    let traces: Vec<Trace> = [start_trace(mut app, operation(jobs[0]), ranged, edits)]
+    for i in 1..jobs.len() {
+        if jobs[i] is .Tool { call, approval } {
+            let display = activity(call, approval)
+            traces.push(start_trace(mut app, operation(jobs[i]), display.ranged, display.edit_count))
+            app.siblings.push_back(move display)
+        }
+    }
+    if !app.siblings.is_empty() { preview_tools(mut app) }
     render(mut app, terminal)?
-    let trace = start_trace(mut app, operation(job))
-    let job_start = std.sys.Clock.now()
-    let replies = std.sync.Channel.new<Reply>(1)
+    let cancel: Option<tui.Key> = .None
+    let done: Map<u64, Finished> = Map.new()
+    let replies = std.sync.Channel.new<Finished>(jobs.len())
     defer std.sync.Channel.release(move replies)
     // Coalesce text between terminal polls without blocking the worker on
     // rendering. Both mailboxes belong only to this job, even on cancellation.
@@ -80,39 +117,46 @@ priv fn run_job(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, jo
     defer { let _ = std.sync.Mutex.into_inner(move pending) }
     let dir = app.dir.clone()
     scope {
-        let worker = fork { let _ = replies.try_send(work(job, project, dir, pending)) }
+        let worker = fork { work_group(jobs, project, dir, pending, replies) }
         defer worker.cancel()
         while !app.quit && !app.working.is_empty() {
             if poll_summary(mut app, results) {
                 save_session(mut app)
                 render(mut app, terminal)?
             }
-            let result = replies.try_recv()
+            let before = done.len()
+            collect_replies(replies, mut done)
+            let ready = done.len() == jobs.len()
             let delta = pending.with { mut text => std.mem.take(mut text) }
-            if !delta.is_empty() && !(result is .Ok(.Model(_))) {
+            if !delta.is_empty() && !(done.get_view(0) is .Some(item) && item.reply is .Model(_)) {
                 check_config(app)?
                 preview_reply(mut app, delta)
-                if result.is_err() { render(mut app, terminal)? }
+                if !ready { render(mut app, terminal)? }
             }
-            if move result is .Ok(reply) {
-                check_config(app)?
-                if app.settings.debug { trace_reply(mut trace, reply) }
-                let _ = tick(mut app)
-                if app.active.take() is .Some(a) {
-                    a.duration_ms = (std.sys.Clock.now() - job_start) / 1_000_000
-                    app.active = .Some(move a)
-                }
-                let outcome = receive(mut app, move reply)
-                if job is .Tool { call, .. } && call.name == "bash" { app.branch = branch_name() }
-                log_event(mut app, .Finish { trace, outcome })
-                return
+            if ready { break }
+            if done.len() != before {
+                app.working = "Tools · ${done.len()} of ${jobs.len()} finished"
+                render(mut app, terminal)?
             }
-            input(mut app, mut terminal, true)?
+            cancel = input(mut app, mut terminal, true)?
+            if cancel.is_some() {
+                // Close before draining: results published during the input poll
+                // still count, but late replies during teardown cannot be accepted.
+                std.sync.Channel.close(replies)
+                if app.active.is_some() { collect_replies(replies, mut done) }
+                break
+            }
         }
     }
-    log_event(mut app, .Finish { trace, outcome: .Cancelled })
+    check_config(app)?
+    let _ = tick(mut app)
+    finish_jobs(mut app, traces, mut done)
+    if jobs[0] is .Tool { call, .. } && call.name == "bash" { app.branch = branch_name() }
+    let .Some(key) = cancel else { return }
+    on_key(mut app, key)
+    save_session(mut app)
     // A cancelled refresh may have retired its token before the worker stopped.
-    if !app.quit && job is .Model { .. } {
+    if !app.quit && jobs[0] is .Model { .. } {
         let saved = saved_identity(app.dir, app.settings.provider) ?? .None
         if saved != app.binding {
             invalidate_compaction(mut app)
@@ -138,6 +182,7 @@ priv fn run(mut app: App, prompt: str) needs {
     defer std.sys.Fs.close_quiet(move project)
     let terminal = tui.Terminal.open()?
     defer terminal.close()
+    errdefer write_status(mut app, .Error)
     app.cwd = std.sys.Fs.resolve(".")?
     app.branch = branch_name()
     if app.detailed_ui { app.transcript.toggle_tools() }
@@ -163,6 +208,7 @@ priv fn run(mut app: App, prompt: str) needs {
             while !app.quit && app.compact.epoch == epoch {
                 let _ = poll_summary(mut app, results)
                 schedule(mut app)
+                report_status(mut app)
                 // A queued follow-up can wait for capacity before its first job.
                 if app.session.busy() && app.turn_start.is_none() { start_turn(mut app) }
                 if app.compact.waiting && app.compact.wait_trace.is_none() {
@@ -188,16 +234,17 @@ priv fn run(mut app: App, prompt: str) needs {
                     }
                 }
                 if app.job.take() is .Some(job) {
-                    run_job(mut app, mut terminal, project, job, results)?
+                    run_job(mut app, mut terminal, project, move job, results)?
                 } else {
                     render(mut app, terminal)?
                     if app.compact.active.is_none() {
-                        input(mut app, mut terminal, false)?
+                        let _ = input(mut app, mut terminal, false)?
                     } else {
                         // Don't repaint an idle terminal on every background poll.
                         while app.compact.active.is_some() && !app.quit && app.job.is_none() &&
                               (!app.session.busy() || app.compact.waiting) {
-                            input(mut app, mut terminal, true)?
+                            let _ = input(mut app, mut terminal, true)?
+                            report_status(mut app)
                             if poll_summary(mut app, results) { break }
                         }
                     }
@@ -205,6 +252,7 @@ priv fn run(mut app: App, prompt: str) needs {
             }
         }
     }
+    report_status(mut app)
 }
 
 priv fn initial_prompt(args: Vec<str>) -> Option<str> {

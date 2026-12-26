@@ -8,9 +8,10 @@ This workspace also contains [bd](#bd-terminal-coding-agent), a separate termina
 
 ## Quick start
 
-On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. Run these commands from the repository root:
+On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. From the repository root, fetch the dependencies pinned in `package.lock` before checking or building a fresh checkout:
 
 ```sh
+blood pkg fetch
 blood check
 blood build cli.main
 blood build host.main
@@ -310,6 +311,7 @@ The [example host](pkg/host/worker.blood) enforces one five-second deadline acro
 From the repository root:
 
 ```sh
+blood pkg fetch
 blood build bd.main
 ./bd
 ```
@@ -331,7 +333,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 
 - Type `/` at an idle prompt to list local commands. Type more to filter the list, use ↑ and ↓ to move, Tab to complete, Enter to run, or Esc to dismiss suggestions without clearing your input. For example, `/mod` followed by Enter opens the model picker.
 - Use `/reload` while idle to apply model, auto compact, Bash approval and debug changes from `~/.bd/settings.json` without clearing the conversation or input history. If the file is invalid or the provider changed, the current settings stay in effect. Restart `bd` to switch providers.
-- Use `/resumes` while idle to pick a previous conversation (most recently modified first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Outstanding calls are marked interrupted; they may have had side effects. Unsent steers and follow-ups appear in submission order for review only, never as active work. Truncated JSON records and journals over 64 MiB cannot be resumed.
+- Use `/resume` while idle to pick a previous conversation (most recently modified first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Outstanding calls are marked interrupted; they may have had side effects. Unsent steers and follow-ups appear in submission order for review only, never as active work. Truncated JSON records and journals over 64 MiB cannot be resumed.
 - Use `/compact` at an idle prompt to summarize the conversation in the background, even when Auto compact is off. This makes an extra model request that may incur charges. A shorter summary replaces earlier context for future requests without deleting the transcript or input history.
 - Use `/new` at an idle prompt to start a fresh session. It clears the conversation and input history but keeps your sign-in, model and settings. It does not undo file changes.
 - At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Recalling a different entry refreshes slash suggestions even after Esc. Press Enter to send the edited message.
@@ -347,7 +349,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 
 | Key | Behavior |
 | --- | --- |
-| Enter | Send a new task. While busy, steer the current task: let the current operation finish, skip pending calls, and send the correction before another tool runs. |
+| Enter | Send a new task. While busy, steer the current task: let the current request or tool group finish, skip undispatched calls, and send the correction before the next group. |
 | Shift+Enter | Insert a line break without sending (requires a terminal that distinguishes Shift+Enter from Enter). |
 | Alt+Enter | While busy, queue a follow-up. Follow-ups start in order after the previous task finishes. |
 | ← / → or Ctrl+B / Ctrl+F | Move one character, keeping combined characters and emoji together. |
@@ -356,10 +358,12 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 | Ctrl+U | Clear the input. |
 | PgUp / PgDn or mouse wheel | Navigate the open picker or command suggestions; otherwise scroll the conversation. |
 | Ctrl+C | Stop work and discard queued inputs, cancel a selection, or clear the input. At an empty idle prompt, exit. |
-| Ctrl+O | Toggle all tool details, even while busy. Expand to see individual commands and text results; press again to restore the summaries. |
-| Ctrl+D | Exit and keep queued inputs for review in `/resumes`. |
+| Ctrl+O | Toggle all tool details, even while busy. Expand to see every command in the active group and previous text results. Press again to restore the summaries. |
+| Ctrl+D | Exit and keep queued inputs for review in `/resume`. |
 
 `bd` shows assistant text as it arrives, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. If you stop a reply or the connection drops, the partial text stays on screen marked **Interrupted response**. It isn't saved or sent back to the model. Tools run only after the entire response passes validation.
+
+In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` across tools, steering and queued follow-ups. Waiting for sign-in input is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
 
 The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. Set `BD_REDUCED_MOTION=1` to hide the spinner without hiding elapsed time. On narrow screens the phase takes priority over the timer.
 
@@ -384,13 +388,18 @@ At startup, `bd` shows the active mode. While idle, use **/settings → Approval
 
 A saved change applies to the next request without clearing the conversation. Esc cancels the selection. An invalid call returns an error without running the command. Model requests include conversation history and tool results. The agent does not install or restart itself. Review the diff before rebuilding.
 
-- bd can request multiple tools in one model response. It runs them one at a time in the order given. If a write, edit or Bash command fails, bd skips subsequent actions in that response except reads. Earlier changes are not rolled back. If a result exceeds the batch's remaining context or request budget, bd reports the overflow instead of the payload and skips remaining calls. Check for side effects before retrying.
-- `read` reads UTF-8 files and images inside the starting directory without asking. For text, `offset` is the first line (1-based) and `limit` is the maximum number of lines. Both accept positive integers or `null` (default: start of file, through EOF). Ranged reads report the actual line range and total line count. Text results over 256 KiB return complete lines and the next `offset`. If a single line cannot fit, bd marks it as truncated, shows both ends and points to the next line if requested. Images ignore line ranges. PNG, JPEG, WebP and non-animated GIF files up to 4.5 MiB after base64 encoding are sent to the model as images, not text. The 8 MiB request limit includes history, base64, JSON and curl escaping. If the complete input cannot fit, bd waits for any active compaction or stops with an explanation instead of silently dropping messages or tool results. `write` creates or replaces a file, including missing parent directories. `edit` takes a nonempty `edits` array of `old_text`/`new_text` pairs for one file. Each nonempty `old_text` must match exactly once in the original file, without overlapping other matches. bd validates the entire batch and checks for file changes before publishing a single replacement. Avoid simultaneous edits: the check and replacement are not one atomic operation. File tools reject links, `..`, and the bd configuration directory. Text reads and edits are limited to 8 MiB.
-- `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 256 KiB show the beginning and end. Large output alone does not stop the command.
+bd runs up to four consecutive calls from one model response concurrently: reads together, writes and edits to different paths together, or Bash commands together. It waits between groups and returns results in call order. Changes to the same file run in order, including through bind mounts. For new paths, bd compares the first differing names below the same directory. It serializes changes when the names could share a case-insensitive 8.3 short name or when punctuation or Unicode makes that comparison uncertain. If you stop a group, bd keeps completed results in call order and marks unfinished calls as interrupted. **Bash commands can affect the same files.** bd does not infer shell dependencies; the model should request dependent commands in separate rounds. Each command has its own approval decision. If a write, edit or Bash command fails, bd skips undispatched actions in that response except reads. Already dispatched calls may still change files. Stopping does not roll those changes back.
+
+- `read` streams UTF-8 files, including files larger than 8 MiB. `offset` is the first line (1-based) and `limit` is the maximum number of lines. Both accept positive integers or `null` (default: start of file, through EOF). Ranged reads report the actual range and total line count. If a successful result would start with `Error:`, bd adds `File contents:` before sending it to the model. The plain-text tool APIs apply the same label. `Approval.run` returns the typed result without this label. Each page holds up to 2,000 lines or 50 KiB, whichever comes first. A truncated page gives the next `offset`. If a single line cannot fit, bd shows both ends and points to the next line if requested.
+- Image reads ignore line ranges. bd accepts PNG, JPEG, WebP and static GIF files up to 8 MiB and 16 million pixels. Images that fit within 2,000 × 2,000 pixels and 4.5 MiB after base64 encoding keep their original bytes. bd resizes or recompresses larger images without upscaling or changing the source file. It reports an error if the image cannot be converted safely.
+- `write` creates or replaces a file, including missing parent directories. `edit` takes a nonempty `edits` array of `old_text`/`new_text` pairs for one UTF-8 file up to 8 MiB. Each nonempty `old_text` must match exactly once in the original file, without overlapping other matches. bd validates all edits and checks for file changes before publishing one replacement. Avoid editing the file from another process: the check and replacement are not one atomic operation. File tools reject paths outside the starting directory, links, `..`, and the bd configuration directory.
+- `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 2,000 lines or 50 KiB show the beginning and end. Large output alone does not stop the command.
+
+Before sending a model request, bd checks the full context and the 8 MiB request limit, including history, base64, JSON and curl escaping. If the complete input cannot fit, bd waits for any active compaction or stops with an explanation instead of silently dropping messages or tool results.
 
 **/settings → Auto compact** sets `compaction_threshold` in `~/.bd/settings.json` (integer percent, default `60`, `0` disables, maximum `100`). At the threshold, bd sends the current model a separate background request for a handoff. It may start earlier to reserve room for output. The header shows estimated context use and **Compacting**. This extra request can incur charges, and switching to the summary may invalidate cached input. Changing the threshold affects future decisions, not a running request.
 
-After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. The visible transcript and original journal records are unchanged. `/resumes` restores the latest valid checkpoint. Ctrl+C can stop a turn waiting for capacity.
+After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Ctrl+C can stop a turn waiting for capacity.
 
 `~/.bd/settings.json` remembers the provider, model, `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
 
@@ -398,7 +407,7 @@ After a successful handoff, new requests use the fixed instructions, one summary
 
 `bd` saves each conversation in `~/.bd/sessions/<session-id>.jsonl` starting with the first prompt. New session IDs are lowercase UUIDv7 values, such as `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`. The first 12 hexadecimal digits reveal the approximate time of the first save in Unix milliseconds. Within one run of `bd`, new IDs sort in creation order, even if two saves occur in the same millisecond or the clock moves backward.
 
-`/new`, signing in and restarting `bd` start fresh conversations without deleting or reloading old files. Use `/resumes` to continue older conversations in their original files. No conversion is needed.
+`/new`, signing in and restarting `bd` start fresh conversations without deleting or reloading old files. Use `/resume` to continue older conversations in their original files. No conversion is needed.
 
 The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and separate queue and summary checkpoint records. Submitted steers and follow-ups are saved immediately, even if later cancelled. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
 
@@ -408,13 +417,13 @@ While idle, open **/settings → Debug mode**, select **On** and press Enter. Yo
 
 `bd` appends one JSON object per line to `~/.bd/debug.log`, not to the project. Run `tail -f ~/.bd/debug.log` in another terminal to follow it. Entries record startup, activation, login attempts, model requests, background compaction, capacity waits and tool runs. Model and compaction entries include token counts and cached input tokens when reported by the provider. They include timestamps, tool types, results, elapsed milliseconds and error categories or HTTP status codes. They exclude credentials, URLs, conversation text, paths, commands and tool output.
 
-Model and tool events share a local `turn_id` for each user turn. A successful `model.finish` records `tool_calls`, the number proposed by the model (including zero), even if some never run. On `tool.finish`, `ranged` indicates a non-null read offset or limit, and `edit_count` counts requested replacements. For tools that return a result, `output_bytes` counts UTF-8 text plus any image file bytes before batch limits or encoding. `truncated` means the tool cut output to fit its size limit, not just that a range was requested. Unavailable or inapplicable fields are omitted.
+Model and tool events share a local `turn_id` for each user turn. A successful `model.finish` records `tool_calls`, the number proposed by the model (including zero), even if some never run. On `tool.finish`, `ranged` indicates a non-null read offset or limit, and `edit_count` counts requested replacements. For tools that return a result, `output_bytes` counts UTF-8 text before adding the `File contents:` label, plus any returned image bytes before base64 encoding. `truncated` means the tool cut output to fit its size limit, not just that a range was requested. Unavailable or inapplicable fields are omitted.
 
 Choose **Off** to stop writing. Other running instances keep their current setting until you run `/reload` or restart them. The log is not rotated or deleted automatically. After you stop logging in all instances, you can delete it. If `bd` cannot write the log, it warns you and continues. Use a regular file at mode `0600` with no symlinks or extra hard links.
 
 ### Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It exercises delayed streaming, split UTF-8 and Markdown, disconnects, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, cancellation and terminal restoration. It does not verify live OpenAI access.
+After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, cancellation and terminal restoration. It does not verify live OpenAI access.
 
 ## Generate text from a Blood application
 
@@ -498,6 +507,7 @@ A reply can contain text, calls, or both. Keep assistant text in the history and
 Blood 0.0.22 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
 
 ```sh
+blood pkg fetch
 blood build cli.main
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT

@@ -8,8 +8,7 @@ priv enum Job {
 
 priv enum Reply {
     Model(ai.Completion)
-    Tool { output: str, truncated: bool = false }
-    Image { output: str, image: ai.Image }
+    Tool(coding_agent.ToolResult)
     Login(ai.Credential)
     Storage(StorageError)
     Error(ai.Error)
@@ -45,13 +44,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
                 .Err(e) => .Error(e)
             }
         }
-        .Tool { call, approval } => {
-            let image: Option<ai.Image> = .None
-            let truncated = false
-            let output = approval.execute_with_status(call, project, dir, mut image, mut truncated)
-            if move image is .Some(data) { return .Image { output, image: move data } }
-            .Tool { output, truncated }
-        }
+        .Tool { call, approval } => .Tool(approval.run(call, project, dir))
         .Login { login, callback } => match try ai.finish_login(login, callback) {
             .Ok(credential) => .Login(move credential)
             .Err(e) => .Error(e)
@@ -60,44 +53,6 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
 }
 
 priv const SKIP_FAILED: str = "Skipped: an earlier action failed. Reassess before continuing."
-priv const SKIP_BUDGET: str = "Skipped: insufficient context for more tool results."
-priv const TOO_LARGE: str = "Error: result exceeds batch budget. Request a smaller range or a single image."
-
-priv struct Batch {
-    bytes: u64 = 0
-    tokens: u64 = 0
-    failed: bool = false
-    reading: bool = false
-}
-
-// Reserve an output for every ID before admitting payloads. Do not checkpoint
-// this projection: only actual results belong in the journal and model history.
-priv fn batch_budget(app: App, count: u64) -> Batch {
-    let provider = active_provider(app) ?? return Batch {}
-    let model = provider.model(app.settings.model) ?? return Batch {}
-    let input = app.session.context()
-    let end = input.len()
-    for i in end - count..end {
-        let .Call(call) = input[i] else { return Batch {} }
-        input.push(.Output { call_id: call.call_id.clone(), output: TOO_LARGE.clone() })
-    }
-    let reserved = input_tokens(app) + agent.estimate(input[end..input.len()]) + std.num.min(model.max_tokens, 16384)
-    if reserved >= model.context_window { return Batch {} }
-    let bytes = ai.request_room(model, input, coding_agent.tools(app.settings.approval), effective_thinking(app.settings), false, true) ?? return Batch {}
-    Batch { bytes, tokens: model.context_window - reserved }
-}
-
-priv fn admit(mut app: App, text: str, image_bytes: u64) -> bool {
-    let .Some(batch) = app.batch.take() else { return true }
-    if !batch.reading && text.starts_with("Error:") { batch.failed = true }
-    let bytes = ai.output_cost(text, image_bytes)
-    let tokens = (text.len() + 2) / 3 + if image_bytes > 0 { 2048 } else { 0 }
-    let fits = bytes <= batch.bytes && tokens <= batch.tokens
-    if fits { batch.bytes -= bytes; batch.tokens -= tokens }
-    else { batch.bytes = 0; batch.tokens = 0 }
-    app.batch = .Some(move batch)
-    fits
-}
 
 priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs } {
     let active = app.active.take()
@@ -139,36 +94,24 @@ priv fn receive(mut app: App, move reply: Reply) -> Outcome needs { std.sys.Fs }
                 app.turn_start = .None
                 app.elapsed = 0
             }
-            let count = response.calls.len()
             app.session.reply(move response)
-            app.batch = if count > 1 { .Some(batch_budget(app, count)) } else { .None }
+            app.action_failed = false
             update_percent(mut app)
             .Ok
         }
-        .Image { output, image } => {
-            let display = active ?? Activity { tool: "Read", literal: "Read" }
-            if !admit(mut app, output, image.data.len()) {
-                completed(mut app.transcript, display, TOO_LARGE)
-                app.session.result(TOO_LARGE.clone())
-                return .ToolError
-            }
-            completed(mut app.transcript, display, output)
-            app.session.image_result(move output, move image)
-            .Ok
-        }
-        .Tool { output, .. } => {
+        .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
-            if !admit(mut app, output, 0) {
-                let notice = if display.tool == "Read" { TOO_LARGE } else { "Error: result too large. Action attempted; verify effects before retrying." }
-                completed(mut app.transcript, display, notice)
-                app.session.result(notice.clone())
-                return .ToolError
-            }
-            let outcome = completed(mut app.transcript, display, output)
+            if result.status == .Error && display.tool != "Read" { app.action_failed = true }
+            let output = coding_agent.text_output(result.status, move result.output)
+            let outcome = completed(mut app.transcript, display, output, result.status, result.truncated)
             if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
                 let _ = app.changed.insert(display.file.clone())
             }
-            app.session.result(move output)
+            if move result.image is .Some(image) { app.session.image_result(move output, move image) }
+            else {
+                if !app.journal.failed { app.journal.results.push_back(ResultInfo { status: result.status, truncated: result.truncated, at: app.session.history.len() }) }
+                app.session.result(move output)
+            }
             outcome
         }
     }
@@ -179,16 +122,18 @@ priv fn schedule(mut app: App) {
     let before = app.session.history.len()
     if app.compact.waiting && app.compact.active.is_some() { return }
     let step = if app.compact.waiting { agent.Step.Model } else { app.session.next() }
-    while step is .Tool(call) && app.batch is .Some(batch) {
-        if batch.bytes == 0 || batch.tokens == 0 { app.session.result(SKIP_BUDGET.clone()) }
-        else if batch.failed && call.name != "read" { app.session.result(SKIP_FAILED.clone()) }
-        else { break }
+    while step is .Tool(call) && app.action_failed && call.name != "read" {
+        app.session.result(SKIP_FAILED.clone())
         step = app.session.next()
     }
-    if !(step is .Tool(_)) { app.batch = .None }
+    if !(step is .Tool(_)) { app.action_failed = false }
     show_undispatched(mut app, before)
     match move step {
-        .Idle => { app.turn_start = .None; app.elapsed = 0 }
+        .Idle => {
+            app.turn_start = .None
+            app.elapsed = 0
+            app.foreground = .Done
+        }
         .Model => {
             let provider = active_provider(app) ?? {
                 stop(mut app, "Use /login to sign in.")
@@ -201,14 +146,9 @@ priv fn schedule(mut app: App) {
             plan_request(mut app, model)
         }
         .Tool(call) => {
-            if app.batch.take() is .Some(batch) {
-                batch.reading = call.name == "read"
-                app.batch = .Some(move batch)
-            }
             let approval = app.settings.approval
-            let display = activity(call, approval)
-            app.transcript.preview_activity(activity_row(display, true), display.literal)
-            app.active = .Some(move display)
+            app.active = .Some(activity(call, approval))
+            preview_tools(mut app)
             app.job = .Some(.Tool { call, approval })
         }
     }

@@ -1,0 +1,79 @@
+namespace coding_agent
+
+test "streamed ranges count across chunks, validate the suffix and stop at 2000 content lines" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-read-chunks") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let file = "$root/f"
+            let all = call("read", r#"{"path":"f"}"#)
+            let lines = std.text.repeat("x\r\n", LINE_LIMIT)
+            std.sys.write_text(file, lines)?
+            let exact = Approval.Yolo.run(all, project, "$root/.bd")
+            assert exact.status == .Ok && !exact.truncated && exact.output == lines
+            std.sys.write_text(file, "${lines}last")?
+            let page = Approval.Yolo.run(all, project, "$root/.bd")
+            assert page.status == .Ok && page.truncated && page.output.len() <= OUTPUT_LIMIT
+            assert page.output.contains("offset=2001.") && page.output.ends_with("Lines 1–2000 of 2001\n$lines")
+            assert run(root, "read", r#"{"path":"f","offset":2001}"#) == "Lines 2001–2001 of 2001\nlast"
+            let ranged = call("read", r#"{"path":"f","limit":2000}"#)
+            let result = Approval.Yolo.run(ranged, project, "$root/.bd")
+            assert !result.truncated && result.output == "Lines 1–2000 of 2001\n$lines"
+            let prefix = std.text.repeat("\n", CHUNK - 2)
+            std.sys.write_text(file, "$prefix🌏\r\n\nend")?
+            assert run(root, "read", r#"{"path":"f","offset":65535,"limit":2}"#) == "Lines 65535–65536 of 65537\n🌏\r\n\n"
+            let suffix = std.bytes.Bytes.new()
+            suffix.push_str(prefix)
+            suffix.push_str("🌏\r\n")
+            suffix.push_byte(0xe4)
+            std.sys.Fs.write(file, std.bytes.Bytes.into_vec(move suffix))?
+            assert Approval.Yolo.run(ranged, project, "$root/.bd").status == .Error
+        }?
+    }
+}
+
+test "a compact continuation header preserves a complete first line near 50 KiB" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-page-header") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let first = "${std.text.repeat("x", 51139)}\n"
+            let last = std.text.repeat("y", 100)
+            std.sys.write_text("$root/f", "$first$last")?
+            let page = Approval.Yolo.run(call("read", r#"{"path":"f"}"#), project, "$root/.bd")
+            assert page.status == .Ok && page.truncated && page.output.len() <= OUTPUT_LIMIT
+            assert page.output.ends_with(first) && page.output.contains("Continue with offset=2.")
+            assert run(root, "read", r#"{"path":"f","offset":2}"#) == "Lines 2–2 of 2\n$last"
+        }?
+    }
+}
+
+test "read normalizes large images and preserves originals and small files" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-resize") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let read = call("read", r#"{"path":"f"}"#)
+            for w in [120u32, 2400u32] {
+                let source = image.Image { w, h: 120, pixels: Vec.filled(w.to_u64() * 120 * 4, 255) }
+                let bytes = image.png_encode(source)?
+                std.sys.Fs.write("$root/f", bytes)?
+                let result = Approval.Yolo.run(read, project, "$root/.bd")
+                assert result.status == .Ok && !result.truncated
+                let .Some(pic) = result.image else { assert false; return }
+                let header = image.inspect(pic.data, image.Caps {})?
+                assert header.format.mime() == pic.format.mime() && image.base64_len(pic.data.len()) <= 4608 * 1024
+                if w == 120 { assert pic.data == bytes && header.w == 120 && header.h == 120 }
+                else {
+                    assert header.w == 2000 && header.h == 100 && pic.format == .Jpeg
+                    assert result.output.contains("2400×120 → 2000×100")
+                }
+                assert std.sys.Fs.read("$root/f")? == bytes
+            }
+            // A valid signature alone cannot authorize invalid bytes as an image.
+            std.sys.Fs.write("$root/f", [137, 80, 78, 71, 13, 10, 26, 10, 0, 255])?
+            let bad = Approval.Yolo.run(read, project, "$root/.bd")
+            assert bad.status == .Error && bad.image.is_none()
+        }?
+    }
+}

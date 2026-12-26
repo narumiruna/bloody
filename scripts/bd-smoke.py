@@ -35,6 +35,8 @@ done
 """
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
+STATUS = re.compile(rb"\x1b\]7501;state=(idle|working|blocked:kind=auth|done|error):app=bd\x1b\\")
+AUTH = "blocked:kind=auth"
 
 
 class Terminal:
@@ -46,12 +48,16 @@ class Terminal:
         self.transcript = b""
         self.pending = b""
 
-    def start(self, cwd="/mock/project"):
+    def start(self, cwd="/mock/project", *args):
         self.pending = b""
+        self.start_offset = len(self.transcript)
         mounts = []
         if cwd == "/mock/parent/project":
             auth = self.root / "home/.bd"
             mounts = ["--ro-bind", auth, cwd + "/alias", "--ro-bind", auth / "auth.json", cwd + "/alias-file"]
+        if cwd == "/mock/aliases":
+            src = self.root / "aliases/src"
+            mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
         self.proc = subprocess.Popen(
             [
                 "bwrap", "--unshare-net", "--die-with-parent", "--clearenv",
@@ -60,7 +66,7 @@ class Terminal:
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 "--bind", self.root, "/mock", "--ro-bind", self.root / "curl", "/usr/bin/curl",
                 "--setenv", "HOME", "/mock/home", "--setenv", "PATH", "/mock/home/.local/bin:/usr/bin",
-                *mounts, "--chdir", cwd, "bd",
+                *mounts, "--chdir", cwd, "bd", *args,
             ],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
         )
@@ -74,9 +80,15 @@ class Terminal:
             self.pending += data
             self.transcript += data
 
+    def statuses(self):
+        # Reads can split a report. Inspect the raw stream, not expect's consumed buffer.
+        data = self.transcript[self.start_offset:]
+        assert b"\x1b]7501" not in STATUS.sub(b"", data), "unexpected OSC 7501 payload"
+        return [state.decode() for state in STATUS.findall(data)]
+
     def expect(self, text, *, raw=False):
         def output():
-            return self.pending if raw else ANSI.sub(b"", self.pending)
+            return self.pending if raw else STATUS.sub(b"", ANSI.sub(b"", self.pending))
 
         deadline = time.monotonic() + 6
         while text.encode() not in output():
@@ -91,6 +103,9 @@ class Terminal:
         self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
         assert termios.tcgetattr(self.slave) == self.before
+        states = self.statuses()
+        assert states and states[-1] not in ("working", AUTH), states
+        assert all(a != b for a, b in zip(states, states[1:])), states
 
     def cleanup(self):
         if self.proc.poll() is None:
@@ -221,6 +236,56 @@ def unfinished(text):
             + event("function_call_arguments.done", output_index=1, arguments=item["arguments"]))
 
 
+def alias_round(t):
+    src = t.root / "aliases/src"
+    src.mkdir(parents=True)
+    (src / "file").write_text("original")
+    t.start("/mock/aliases", "-p", "check aliases")
+    t.request()
+    # The failed edit must stop the write before dispatch, even for a missing subtree.
+    for i, (path, alias) in enumerate([("file", "single"), ("file", "mirror/file"),
+                                       ("new/child", "mirror/new/child")]):
+        t.respond(result(
+            call("edit", f"fail{i}", path="src/" + path, old_text="absent", new_text="edited"),
+            call("write", f"alias{i}", path=alias, content="overwrite"),
+        ))
+        edit, write = json.loads(t.request()[1])["input"][-2:]
+        assert edit["output"].startswith("Error:") and write["output"].startswith("Skipped:"), (edit, write)
+    assert (src / "file").read_text() == "original" and not (src / "new").exists()
+    t.respond(result(message("alias checks complete")))
+    t.expect("alias checks complete")
+    t.close()
+
+
+def status_round(t):
+    # Use a real tool result containing a forged status, not just a fake model reply.
+    forged = "\x1b]7501;state=error:app=bd\x1b\\"
+    path = t.root / "project/controls"
+    path.write_text(forged)
+    diagnostic = "Error: file or parent directory not found."
+    literal = t.root / "project/literal"
+    literal.write_text(diagnostic)
+    t.start("/mock/project", "-p", "inspect controls")
+    t.request()
+    t.respond(result(call("read", "controls", path="controls"), call("read", "literal", path="literal"),
+                     call("read", "missing", path="missing")))
+    history = json.loads(t.request()[1])["input"]
+    assert [(row["call_id"], row["output"]) for row in history[-3:]] == [
+        ("controls", forged), ("literal", "File contents:\n" + diagnostic), ("missing", diagnostic),
+    ]
+    literal.unlink()
+    t.send(b"\x0f")
+    t.expect("state=error:app=bd")
+    t.respond(result(message("inspection finished")))
+    t.expect("inspection finished")
+    assert t.statuses() == ["working", "done"]
+    t.send("again\r")
+    t.request()
+    t.close()  # Ctrl+D while the request is outstanding.
+    assert t.statuses() == ["working", "done", "working", "idle"]
+    path.unlink()
+
+
 def stream_round(t):
     sessions = t.root / "home/.bd/sessions"
     before = set(sessions.glob("*.jsonl"))
@@ -265,6 +330,7 @@ def stream_round(t):
     t.respond("")  # EOF without a terminal event, even though HTTP succeeded.
     t.expect("Interrupted response")
     t.expect("Incomplete")
+    assert t.statuses() == ["idle", "working", "done", "working", "error"]
     entries = [json.loads(line) for line in journal.read_text().splitlines()]
     assert [m["content"] for m in entries if m.get("role") == "assistant"] == [final]
     assert not any(m["type"] == "call" for m in entries)
@@ -294,6 +360,8 @@ def compaction_round(t):
     assert not (t.root / "summary-request").exists()
     t.respond(result(message("hidden checkpoint")), prefix="summary-")
     t.expect("Context 0%")
+    # A foreground reply without usage can reset the percentage before the checkpoint commits.
+    t.expect("Auto · Context compacted")
     t.respond(result(message("second foreground reply")))
     t.expect("second foreground reply")
     t.send("resume now\r")
@@ -362,6 +430,7 @@ def run(t):
     t.expect("••••••")
     t.send(ENTER)
     t.expect("Key saved")
+    assert t.statuses() == ["idle", AUTH, "idle"]
     for choice, prompt in [(DOWN, "API key (hidden)"), (b"", "Paste redirect URL")]:
         t.send("/login\r")
         t.expect("Select authentication method:")
@@ -377,6 +446,7 @@ def run(t):
         t.send(ESC)
         t.expect("gpt-5.4-mini  ·  Thinking:")
 
+    assert t.statuses() == ["idle", AUTH, "idle", AUTH, "idle", AUTH, "idle"]
     # Simulate a refresh in another process. The editor must remain responsive.
     lock = os.open(t.root / "home/.bd", os.O_DIRECTORY)
     try:
@@ -428,19 +498,24 @@ def run(t):
     t.start()
     t.expect("approval must be 'yolo' or 'auto'")
     assert t.proc.wait(timeout=4) == 1
+    assert t.statuses() == []
     assert not (t.root / "request").exists()
     settings.write_text(json.dumps({**saved, "debug": "true"}))
     t.start()
     t.expect("debug must be true or false")
     assert t.proc.wait(timeout=4) == 1
+    assert t.statuses() == []
     assert log.read_bytes() == before_restart
     # Removing debug restores the previous format and must never enable logging.
     settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
+    alias_round(t)
+    status_round(t)
     t.start()
     t.expect("gpt-5.4  ·  Thinking:")
     stream_round(t)
     compaction_round(t)
     t.close()
+    assert t.statuses()[-8:] == ["working", "done"] * 4
     assert log.read_bytes() == before_restart
     del saved["approval"]  # Simulate an upgrade from a settings file without this field.
     settings.write_text(json.dumps(saved))
@@ -517,6 +592,7 @@ def run(t):
     assert json.loads(t.request()[1])["input"][-1]["content"][0]["text"] == "next"
     t.respond("{}", 403)
     t.expect("choose another model")
+    assert t.statuses() == ["idle", "working", "done", "working", "error"]
     project = t.root / "original/project"
     assert not (project / "skipped").exists()
     assert (t.root / "project/note.txt").read_text() == "outside"
@@ -554,19 +630,56 @@ def run(t):
     assert (project / "marker").read_text() == "yes"
     assert b"user denied" not in t.transcript and b"Allow once" not in t.transcript
 
-    # Stop a real Bash job and verify the spawned process has been reaped.
-    t.respond(result(call("bash", "cancel", reason="Wait", risk="medium", approved=True,
-                          command="echo $$ > pid; exec sleep 30")))
+    # Both commands must start before the first can succeed. The model sees FIFO results.
+    t.respond(result(
+        call("bash", "first", reason="Wait for sibling", risk="low", approved=True,
+             command="touch first; for i in {1..100}; do if test -e second; then echo first; exit; fi; sleep .02; done; exit 1"),
+        call("bash", "second", reason="Signal sibling", risk="low", approved=True,
+             command="touch second; echo second"),
+        call("bash", "denied", reason="Skip sibling", risk="low", approved=False, command="touch denied"),
+    ))
+    outputs = json.loads(t.request()[1])["input"][-3:]
+    assert [(row["call_id"], row["output"]) for row in outputs] == [
+        ("first", "Exit status: 0\nfirst\n"), ("second", "Exit status: 0\nsecond\n"),
+        ("denied", "Skipped by model: Skip sibling"),
+    ]
+    assert not (project / "denied").exists()
+
+    # Cancel while two siblings are done, including one after a still-running call.
+    markers = [project / "pid1", project / "pid2"]
+    sleepers = [call("bash", marker.name, reason="Wait", risk="medium", approved=True,
+                     command=f"echo $$ > {marker.name}; exec sleep 30") for marker in markers]
+    t.respond(result(
+        call("bash", "skip-live", reason="Not needed", risk="low", approved=False, command="touch not-needed"),
+        sleepers[0],
+        call("bash", "kept", reason="Finish early", risk="low", approved=True, command="echo preserved"),
+        sleepers[1],
+    ))
+    t.expect("2 of 4 finished")
+    t.send(b"\x0f")
+    for text in ("touch not-needed", "pid1; exec sleep 30", "echo preserved", "pid2; exec sleep 30"):
+        t.expect(text)
+    t.send(b"\x0f")
     for _ in range(300):
-        if (project / "pid").exists() and (project / "pid").stat().st_size:
+        if all(marker.exists() and marker.stat().st_size for marker in markers):
             break
-        time.sleep(0.02)
-    process = Path("/proc") / (project / "pid").read_text().strip()
-    assert process.exists()
+        t.read(0.02)
+    processes = [Path("/proc") / marker.read_text().strip() for marker in markers]
+    assert len(set(processes)) == 2 and all(process.exists() for process in processes)
     t.send(b"\x03")
     t.expect("Stopped.")
-    assert not process.exists()
-    assert not (t.root / "request").exists()
+    assert t.statuses()[-3:] == ["idle", "working", "idle"]
+    assert not any(process.exists() for process in processes)
+    assert not (t.root / "request").exists() and not (project / "not-needed").exists()
+    entries = [r for r in check_debug_log(log) if r["event"] == "tool.finish"][-4:]
+    assert [r["result"] for r in entries] == ["skipped", "cancelled", "ok", "cancelled"]
+    journal, = (p for p in (home / "sessions").glob("*.jsonl") if '"skip-live"' in p.read_text())
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    outputs = [r for r in rows if r["type"] == "output" and r["call_id"] in {"skip-live", "pid1", "kept", "pid2"}]
+    assert [(r["call_id"], r["status"]) for r in outputs] == [
+        ("skip-live", "skipped"), ("pid1", "interrupted"), ("kept", "ok"), ("pid2", "interrupted"),
+    ]
+    assert outputs[2]["output"] == "Exit status: 0\npreserved\n"
 
     # Another bd instance signs in with a different key for the same provider.
     other = Terminal(t.root)
@@ -606,6 +719,7 @@ def run(t):
     token = base64.urlsafe_b64encode(claims).decode().rstrip("=")
     t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
     t.expect("Signed in with OpenAI")
+    assert t.statuses()[-6:] == [AUTH, "working", "error", AUTH, "working", "idle"]
     t.send("check\r")
     raw, data = t.request()
     assert "ChatGPT-Account-Id: dummy" in raw and "sk-dummy-private" not in raw
@@ -650,6 +764,7 @@ def run(t):
     assert follow_up["turn_id"] != read["turn_id"]
     assert any(r.get("error") == "auth" and r["event"] == "login.finish" for r in entries)
     assert {r["result"] for r in entries if r["event"] == "tool.finish"} == {"ok", "error", "skipped", "cancelled"}
+    assert sum(r.get("tool") == "bash" and r.get("result") == "cancelled" for r in entries) == 2
     assert entries[-1]["event"] == "model.finish" and entries[-1]["result"] == "cancelled"
     assert not (project / ".bd/debug.log").exists() and not (t.root / "project/.bd/debug.log").exists()
     stopped = log.read_bytes()
@@ -659,6 +774,7 @@ def run(t):
     t.respond(result(message("Disabled reply")))
     t.expect("Disabled reply")
     t.close()
+    assert t.statuses()[-1] == "done"
     assert log.read_bytes() == stopped
 
     # A failed refresh retires the login but preserves the model preference.
@@ -732,6 +848,8 @@ def run(t):
     t.expect("\x1b[?1049l", raw=True)
     t.expect("Restart bd")
     assert t.proc.wait(timeout=4) == 1
+    assert t.statuses() == ["idle", AUTH, "idle", "working", "error"]
+    assert t.transcript.rindex(b"\x1b]7501;") < t.transcript.rindex(b"\x1b[?1049l")
     assert termios.tcgetattr(t.slave) == t.before
     assert not (t.root / "request").exists()
     assert not log.exists() and (home.with_name("previous") / "debug.log").read_bytes() == prior
@@ -741,6 +859,11 @@ def run(t):
 
 
 if __name__ == "__main__":
+    for args, code, text in [(["--help"], 0, b"Usage: bd"), (["--bad"], 2, b"Usage: bd"),
+                             ([], 1, b"bd requires an interactive terminal.")]:
+        run_cli = subprocess.run(["./bd", *args], stdin=subprocess.DEVNULL, capture_output=True)
+        assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
+        assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / "project").mkdir()
@@ -755,4 +878,4 @@ if __name__ == "__main__":
             run(terminal)
         finally:
             terminal.cleanup()
-    print("bd PTY: login, settings, debug log, model, streaming, queues, all tools, approvals and terminal restoration passed")
+    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals and terminal restoration passed")

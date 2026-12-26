@@ -1,0 +1,133 @@
+namespace bd
+
+// Bound live child processes and simultaneous image decodes, not result bytes.
+// Each group is also a cancellation, steering and failure-policy boundary.
+priv const GROUP_LIMIT: u64 = 4
+
+// A bind mount can expose the same file or parent under a different name.
+// For a new file, compare the suffix below the deepest existing directory.
+priv struct MutationTarget {
+    id: std.sys.FileId
+    suffix: str
+}
+
+priv fn mutation_target(call: ai.Call, approval: coding_agent.Approval, root: str, project: std.os.Fd)
+    -> Option<MutationTarget> needs { std.sys.Fs } {
+    if root.is_empty() || (call.name != "write" && call.name != "edit") { return .None }
+    let args = coding_agent.arguments(call, approval) ?? return .None
+    let path = args.get("path") ?? return .None
+    if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.split_views("/").contains("..") { return .None }
+    let full = std.path.normalize(std.path.join(root, path))
+    if !std.path.is_under_in(.Posix, full, root) { return .None }
+    let parts = std.path.relative(root, full).split("/")
+    let dir = std.sys.Fs.open("${directory_path(project)}/.", .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move dir)
+    for i in 0..parts.len() {
+        let entry = "${directory_path(dir)}/${parts[i]}"
+        let stat = match try std.sys.Fs.lstat(entry) {
+            .Ok(found) => found
+            .Err(e) => {
+                if e.kind != .NotFound { return .None }
+                let parent = std.sys.Fs.stat_fd(dir) ?? return .None
+                let id = parent.file_id() ?? return .None
+                let suffix = std.text.join(parts.slice(i, parts.len()), "/")
+                return .Some(MutationTarget { id, suffix: std.text.ascii_lower_str(suffix) })
+            }
+        }
+        if i + 1 == parts.len() {
+            if stat.kind != .File { return .None }
+            let id = stat.file_id() ?? return .None
+            return .Some(MutationTarget { id, suffix: "" })
+        }
+        if stat.kind != .Dir { return .None }
+        let next = std.sys.Fs.open(entry, .ReadNonBlockNoFollow) ?? return .None
+        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move next))
+    }
+    .None
+}
+
+// VFAT can generate an unnumbered 8.3 alias. Only compare names whose
+// projection needs no character substitution, stripping or Unicode folding.
+priv fn short_key(name: str) -> Option<str> {
+    let parts = name.split_views(".")
+    if parts.len() > 2 { return .None }
+    let key = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return .None }
+        for j in 0..part.len() {
+            let c = part.byte(j)
+            if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return .None }
+        }
+        if i > 0 { key.push(".") }
+        key.push(part[..std.num.min(part.len(), if i == 0 { 8 } else { 3 })])
+    }
+    .Some(move key)
+}
+
+priv fn may_alias(left: str, right: str) -> bool {
+    let a = left.split_views("/")
+    let b = right.split_views("/")
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] == b[i] { continue }
+        // Ambiguous parent names can race even if the children differ.
+        let x = short_key(a[i]) ?? return true
+        let y = short_key(b[i]) ?? return true
+        return x == y
+    }
+    true // Same file or one path needs the other as a directory.
+}
+
+priv fn conflicts(paths: [MutationTarget], target: MutationTarget) -> bool {
+    for path in paths {
+        if path.id == target.id && may_alias(path.suffix, target.suffix) { return true }
+    }
+    false
+}
+
+// The pending queue remains untouched until the whole group has returned.
+// Only look ahead within a single kind; never infer dependencies from Bash text.
+priv fn dispatch(session: agent.Session, move first: Job, project: std.os.Fd) -> Vec<Job> needs { std.sys.Fs } {
+    let jobs: Vec<Job> = [move first]
+    let .Tool { call, approval } = jobs[0] else { return move jobs }
+    let kind = call.name.clone()
+    let paths: Vec<MutationTarget> = []
+    let root = ""
+    if kind != "read" && kind != "bash" {
+        root = std.sys.Fs.read_link(directory_path(project)) ?? return move jobs
+        let path = mutation_target(call, approval, root, project) ?? return move jobs
+        paths.push(move path)
+    }
+    while jobs.len() < GROUP_LIMIT {
+        let next = session.pending_call(jobs.len()) ?? break
+        if paths.is_empty() {
+            if next.name != kind { break }
+        } else {
+            let target = mutation_target(next, approval, root, project) ?? break
+            if conflicts(paths, target) { break }
+            paths.push(move target)
+        }
+        jobs.push(.Tool { call: next.to_owned(), approval })
+    }
+    move jobs
+}
+
+priv struct Finished {
+    index: u64
+    reply: Reply
+    duration_ms: u64
+}
+
+priv fn work_group(jobs: [Job], project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, replies: std.sync.Channel<Finished>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded(jobs.len(), GROUP_LIMIT) { i =>
+        let start = std.sys.Clock.now()
+        let reply = work(jobs[i], project, dir, pending)
+        let item = Finished { index: i, reply, duration_ms: (std.sys.Clock.now() - start) / 1_000_000 }
+        replies.try_send(move item).is_ok()
+    }
+}
+
+priv fn collect_replies(replies: std.sync.Channel<Finished>, mut done: Map<u64, Finished>) {
+    while replies.try_recv() is .Ok(item) { done.insert(item.index, move item) }
+}

@@ -73,13 +73,11 @@ test "model and tool traces keep the turn clock through the last reply without l
         let edit = ai.Call { name: "edit", call_id: "PRIVATE2", arguments: r#"{"path":"PRIVATE","edits":[{"old_text":"PRIVATE","new_text":""},{"old_text":"a","new_text":"b"}]}"# }
         trace_reply(mut model, .Model(ai.Completion { text: "PRIVATE", usage: .None, calls: [read.clone(), edit.clone()] }))
         log_event(mut app, .Finish { trace: model, outcome: .Ok })
-        app.active = .Some(activity(read, .Yolo))
-        let file = start_trace(mut app, .Tool(.Read))
-        trace_reply(mut file, .Tool { output: "字" })
+        let file = start_trace(mut app, .Tool(.Read), activity(read, .Yolo).ranged)
+        trace_reply(mut file, .Tool(coding_agent.ToolResult { output: "字" }))
         log_event(mut app, .Finish { trace: file, outcome: .Ok })
-        app.active = .Some(activity(edit, .Yolo))
-        let change = start_trace(mut app, .Tool(.Edit))
-        trace_reply(mut change, .Tool { output: "Error: PRIVATE" })
+        let change = start_trace(mut app, .Tool(.Edit), .None, activity(edit, .Yolo).edit_count)
+        trace_reply(mut change, .Tool(coding_agent.ToolResult { output: "Error: PRIVATE", status: .Error }))
         log_event(mut app, .Finish { trace: change, outcome: .ToolError })
         let last = start_trace(mut app, .Model)
         trace_reply(mut last, .Model(ai.Completion { text: "PRIVATE", usage: .None }))
@@ -110,11 +108,11 @@ test "tool metrics use validated arguments and count raw image bytes" {
     assert activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"f","offset":0}"# }, .Yolo).ranged.is_none()
     assert activity(ai.Call { name: "edit", call_id: "x", arguments: "{}" }, .Yolo).edit_count.is_none()
     let trace = Trace { operation: .Tool(.Read) }
-    trace_reply(mut trace, .Image { output: "img", image: ai.Image { format: .Png, data: [137,80,78,71] } })
+    trace_reply(mut trace, .Tool(coding_agent.ToolResult { output: "img", image: .Some(ai.Image { format: .Png, data: [137,80,78,71] }) }))
     assert trace.output_bytes == .Some(7) && trace.truncated == .Some(false)
-    trace_reply(mut trace, .Tool { output: "Warning: output truncated\n[output truncated: middle omitted]\n" })
+    trace_reply(mut trace, .Tool(coding_agent.ToolResult { output: "Warning: output truncated\n[output truncated: middle omitted]\n" }))
     assert trace.truncated == .Some(false)
-    trace_reply(mut trace, .Tool { output: "page", truncated: true })
+    trace_reply(mut trace, .Tool(coding_agent.ToolResult { output: "page", truncated: true }))
     assert trace.truncated == .Some(true)
 }
 

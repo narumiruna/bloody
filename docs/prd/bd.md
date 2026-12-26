@@ -85,10 +85,12 @@ Example `~/.bd/settings.json` (not a default model choice):
 
 | Tool | Requirement and acceptance check |
 | --- | --- |
-| `read` | Read a text file. Verify the model receives its contents, including Unicode. A missing file returns an error and does not create a file. |
+| `read` | Stream UTF-8 text, including files over 8 MiB, in pages up to 2,000 lines or 50 KiB. Verify Unicode, complete lines and continuation offsets. Check small images are unchanged and large images are resized proportionally without modifying the file. A missing file returns an error and does not create a file. |
 | `write` | Create or replace a file with the supplied content. Verify the resulting bytes and confirm an unrelated file is unchanged. |
 | `edit` | Replace one exact match. Verify that surrounding text is unchanged. If the old text is missing or ambiguous, report the problem and leave the file unchanged. |
-| `bash` | Run a command in the working directory. Verify the model receives output and exit status for both a passing check and a failing check. |
+| `bash` | Run a command in the working directory. Verify the model receives output and exit status for both a passing check and a failing check. Retain the beginning and end of output that exceeds 2,000 lines or 50 KiB. |
+
+**Parallel calls:** Dispatch up to four consecutive reads, changes to distinct paths, or Bash commands per group. Verify that same-file changes and different groups run in order, and every result reaches the correct call ID in model order. An action failure skips later undispatched actions except reads, without rolling back siblings. Ctrl+C cancels the group and reaps child processes. File contents must not determine tool status. Check capacity on the complete next request, not on projected results.
 
 **Loop check:** In a disposable checkout, use scripted model responses to request a read, an edit, and a test. Return a failing test result, then request a correction and a second test. Verify that each result reaches the corresponding call exactly once, the agent can correct its edit, and the final reply reports the actual test outcome.
 
@@ -99,7 +101,7 @@ The proposed shortcuts distinguish a correction to the current task (**steer**) 
 | Action | Acceptance check |
 | --- | --- |
 | `Enter` while idle sends a new task. | Submit a prompt. The UI shows that work has started and continues to accept input. |
-| `Enter` while busy steers the current task. | While a tool is running, send “Stop editing and explain the failure.” The UI acknowledges the correction. After the running operation returns, the model receives it before another tool starts. Already completed work is not undone. |
+| `Enter` while busy steers the current task. | While a tool is running, send “Stop editing and explain the failure.” The UI acknowledges the correction. After the dispatched group returns, the model receives it before another group starts. Already completed work is not undone. |
 | `Alt+Enter` while busy queues a follow-up. | Queue two requests, then send a steer. The steer affects the current task. The queued requests start in submission order, one at a time, after the preceding task finishes. Neither is sent as a correction. |
 
 ## Success measures

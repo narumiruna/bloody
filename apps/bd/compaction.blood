@@ -42,6 +42,7 @@ priv struct Compaction {
 }
 
 priv fn invalidate_compaction(mut app: App) {
+    if app.foreground is .Compacting { app.foreground = .Idle }
     app.compact = Compaction { epoch: app.compact.epoch + 1 }
 }
 
@@ -49,8 +50,11 @@ priv fn finish_compaction(mut app: App, move result: Summary) {
     let t = result.ticket
     if app.compact.active != .Some(t) { return }
     app.compact.active = .None
+    let foreground = t.manual && app.foreground is .Compacting
+    if foreground { app.foreground = .Idle }
     if t.epoch != app.compact.epoch || t.binding != app.binding || t.generation != app.session.generation() { return }
     if move result.response is .Some(reply) && app.session.commit(t.generation, t.boundary, move reply) {
+        if foreground { app.foreground = .Done }
         app.compact.measured = 0
         app.compact.failures = 0
         app.compact.retry_at = 0
@@ -59,6 +63,7 @@ priv fn finish_compaction(mut app: App, move result: Summary) {
         let message = if t.manual { "Context compacted" } else { "Auto · Context compacted" }
         line(mut app, "  ✓ ", "$message · $before% → ${app.compact.percent}%")
     } else if t.manual {
+        if foreground { app.foreground = .Error }
         line(mut app, "  ! ", "Could not compact context. The conversation is unchanged.")
     } else {
         app.compact.failures += 1
@@ -89,6 +94,7 @@ priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens
     app.compact.serial += 1
     let ticket = Ticket { epoch: app.compact.epoch, generation: app.session.generation(), manual,
         id: app.compact.serial, boundary: app.session.history.len(), binding: app.binding }
+    if manual { app.foreground = .Compacting }
     app.compact.active = .Some(ticket)
     app.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, approval: app.settings.approval })
 }

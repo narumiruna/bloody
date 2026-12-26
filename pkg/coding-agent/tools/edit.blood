@@ -43,6 +43,7 @@ priv fn overlap_message(text: str, left: Span, right: Span) -> str {
 priv fn validate_edits(text: str, edits: Vec<Change>, mut spans: Vec<Span>) -> Option<str> {
     let errors: Vec<str> = []
     for i in 0..edits.len() {
+        if std.tasks.scope_cancelled() { return .Some("Interrupted.") }
         if errors.len() > DIAGNOSTIC_LIMIT { break }
         let old = edits[i].old_text
         let label = "Edit ${i + 1} of ${edits.len()}"

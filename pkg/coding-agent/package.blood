@@ -2,5 +2,5 @@ Package {
     name: "coding_agent"
     caps: [.Fs, .Process, .Clock, .Random]
     test_caps: [.Env]
-    deps: [Dep { name: "ai", caps: [.Clock, .Process, .Random] }]
+    deps: [Dep { name: "ai", caps: [.Clock, .Process, .Random] }, Dep { name: "image", source: .Blood }]
 }

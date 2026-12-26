@@ -31,6 +31,7 @@ priv enum Outcome { Ok, Cancelled, Skipped, ToolError, StorageError, Provider(ai
 priv struct Trace {
     operation: Operation
     started: u64 = 0
+    duration_ms: Option<u64> = .None
     turn_id: Option<u64> = .None
     usage: Option<ai.Usage> = .None
     tool_calls: Option<u64> = .None
@@ -40,20 +41,17 @@ priv struct Trace {
     edit_count: Option<u64> = .None
 }
 
-// Measure the worker result before batch admission or encoding for the model.
+// Measure the worker result before encoding for the model.
 priv fn trace_reply(mut trace: Trace, reply: Reply) {
     match reply {
         .Model(response) => {
             trace.usage = response.usage
             trace.tool_calls = .Some(response.calls.len())
         }
-        .Tool { output, truncated } => {
-            trace.output_bytes = .Some(output.len())
-            trace.truncated = .Some(truncated)
-        }
-        .Image { output, image } => {
-            trace.output_bytes = .Some(output.len() + image.data.len())
-            trace.truncated = .Some(false)
+        .Tool(result) => {
+            let bytes = if result.image is .Some(image) { image.data.len() } else { 0 }
+            trace.output_bytes = .Some(result.output.len() + bytes)
+            trace.truncated = .Some(result.truncated)
         }
         _ => {}
     }
@@ -150,7 +148,7 @@ priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clo
     entry.truncated = trace.truncated
     entry.ranged = trace.ranged
     entry.edit_count = trace.edit_count
-    entry.duration_ms = .Some((std.sys.Clock.now() - trace.started) / 1_000_000)
+    entry.duration_ms = .Some(trace.duration_ms ?? (std.sys.Clock.now() - trace.started) / 1_000_000)
     entry.result = "error"
     match outcome {
         .Ok => entry.result = "ok"
@@ -203,15 +201,13 @@ priv fn log_event(mut app: App, event: DebugEvent) needs { std.sys.Fs, std.sys.C
 
 priv const LOG_WARNING: str = "Cannot write ~/.bd/debug.log."
 
-priv fn start_trace(mut app: App, op: Operation) -> Trace needs { std.sys.Fs, std.sys.Clock } {
+priv fn start_trace(mut app: App, op: Operation, ranged: Option<bool> = .None, edit_count: Option<u64> = .None) -> Trace needs { std.sys.Fs, std.sys.Clock } {
     let trace = Trace { operation: op }
     if !app.settings.debug { return trace }
     // The final reply can clear the turn clock before we log its finish.
     if op is .Model | .Tool(_) { trace.turn_id = app.turn_start }
-    if op is .Tool(_) && app.active is .Some(a) {
-        trace.ranged = a.ranged
-        trace.edit_count = a.edit_count
-    }
+    trace.ranged = ranged
+    trace.edit_count = edit_count
     log_event(mut app, .Start(trace))
     trace.started = std.sys.Clock.now()
     trace

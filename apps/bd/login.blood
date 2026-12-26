@@ -1,6 +1,7 @@
 namespace bd
 
 priv fn login_menu(mut app: App) {
+    app.foreground = .Idle
     choose(mut app, .Login, "Select authentication method:", [
         "Sign in with an account",
         "Sign in with an API key"
@@ -14,6 +15,7 @@ priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random } {
         return
     }
     let login = ai.begin_login() ?? {
+        app.foreground = .Error
         line(mut app, "  ! ", "Could not start OAuth. Try /login again.")
         return
     }
@@ -39,6 +41,7 @@ priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { st
         if e is .StorageBusy { line(mut app, "  ! ", BUSY_MESSAGE) }
         else if e is .ApprovalChanged { line(mut app, "  ! ", "Bash approval changed in another session. Use /reload.") }
         else { line(mut app, "  ! ", "Could not save login: $e. Check ~/.bd and use /login again.") }
+        app.foreground = .Error
         return .StorageError
     }
     app.binding = .Some(identity(credential))
@@ -57,6 +60,7 @@ priv fn submit_secret(mut app: App, secret: str) needs { std.sys.Fs, std.sys.Clo
         let trace = start_trace(mut app, .Login)
         let credential = ai.Credential.ApiKey { key: secret.clone() }
         if !secret.starts_with("sk-") || secret.len() <= 3 || (try ai.encode_credential(credential)).is_err() {
+            app.foreground = .Error
             line(mut app, "  ! ", "Invalid key format. Try /login again.")
             log_event(mut app, .Finish { trace, outcome: .Provider(.InvalidCredential) })
             return

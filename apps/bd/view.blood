@@ -168,11 +168,11 @@ priv fn welcome(warning: [str], top: u64, height: u64, cells: u64) -> str {
     if room >= 2 { lines.push("What would you like to build?") }
     if room >= 7 {
         lines.push("")
-        lines.push("/resumes   Continue a session")
+        lines.push("/resume    Continue a session")
         lines.push("/model     Choose a model    ")
         lines.push("/settings  View preferences  ")
         lines.push("")
-    } else if room >= 1 { lines.push("/model   /settings   /login   /resumes") }
+    } else if room >= 1 { lines.push("/model   /settings   /login   /resume") }
     if show_files { lines.push(if cells >= 43 { "Project files can be changed automatically." } else { "Auto-edit: on" }) }
     for i in 0..count { lines.push(warning[i].clone()) }
     let row = top + (height - lines.len()) / 2
@@ -198,7 +198,7 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
             "/thinking" => "Choose thinking level"
             "/settings" => "View settings"
             "/reload" => "Reload settings"
-            "/resumes" => "Resume a saved conversation"
+            "/resume" => "Resume a saved conversation"
             "/compact" => "Summarize conversation context"
             "/new" => "Start a new session"
             _ => "Sign in"

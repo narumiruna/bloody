@@ -1,0 +1,46 @@
+namespace bd
+
+// A manual summary owns the result only until a new task or login takes over.
+@derive(Copy, Eq)
+priv enum Foreground { Idle, Compacting, Done, Error }
+
+@derive(Copy, Eq)
+priv enum ProgramStatus { Idle, Working, Auth, Done, Error }
+
+priv fn program_status(app: App) -> ProgramStatus {
+    if app.quit { return .Idle }
+    if app.screen is .Login || app.screen is .ApiKey || app.screen is .Callback { return .Auth }
+    if app.session.busy() || app.job.is_some() || !app.working.is_empty() { return .Working }
+    match app.foreground {
+        .Idle => .Idle
+        .Compacting => .Working
+        .Done => .Done
+        .Error => .Error
+    }
+}
+
+// OSC 7501 replaces the root record. Never interpolate user or model text.
+priv fn status_report(mut app: App, status: ProgramStatus) -> str {
+    if app.reported == .Some(status) { return "" }
+    app.reported = .Some(status)
+    match status {
+        .Idle => "\x1b]7501;state=idle:app=bd\x1b\\"
+        .Working => "\x1b]7501;state=working:app=bd\x1b\\"
+        .Auth => "\x1b]7501;state=blocked:kind=auth:app=bd\x1b\\"
+        .Done => "\x1b]7501;state=done:app=bd\x1b\\"
+        .Error => "\x1b]7501;state=error:app=bd\x1b\\"
+    }
+}
+
+priv fn write_status(mut app: App, status: ProgramStatus) needs { std.sys.Stdio } {
+    let report = status_report(mut app, status)
+    // Reporting must not interrupt a task or interfere with terminal restoration.
+    if !report.is_empty() { std.sys.Stdio.write_out(report) ?? return }
+}
+
+priv fn report_status(mut app: App) needs { std.sys.Stdio } {
+    // Exit cancels outstanding work, but must not erase a finished result.
+    if app.quit && (app.reported is .Some(.Done) || app.reported is .Some(.Error)) { return }
+    let status = program_status(app)
+    write_status(mut app, status)
+}

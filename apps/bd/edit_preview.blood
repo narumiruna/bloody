@@ -52,6 +52,6 @@ test "successful edits show replacement stats and bounded details only in the tr
     log.toggle_tools()
     assert log.render(60, 8).contains("- old") && log.render(60, 8).contains("+ new")
     let failed = tui.Transcript.new()
-    completed(mut failed, a, "Error: no match")
+    completed(mut failed, a, "Error: no match", .Error)
     assert !failed.render(60, 8).contains("+2") && !failed.contains("- old")
 }

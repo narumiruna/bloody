@@ -1,7 +1,31 @@
 namespace coding_agent
 
 priv const INVALID: str = "Error: unknown tool or invalid arguments; check the tool schema."
-priv const OUTPUT_LIMIT: u64 = 256 * 1024
+priv const OUTPUT_LIMIT: u64 = 50 * 1024
+priv const LINE_LIMIT: u64 = 2000
+priv const OMITTED: str = "\n[output truncated: middle omitted]\n"
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ToolStatus { Ok, Error, Skipped, Interrupted }
+
+pub struct ToolResult {
+    pub status: ToolStatus = .Ok
+    pub output: str
+    pub truncated: bool = false
+    pub image: Option<ai.Image> = .None
+}
+
+priv const FILE_LABEL: str = "File contents:\n"
+
+/// String-only consumers cannot distinguish a literal diagnostic from a failure.
+pub fn text_output(status: ToolStatus, move output: str) -> str {
+    if status == .Ok && output.starts_with("Error:") { return "$FILE_LABEL$output" }
+    move output
+}
+
+priv fn failed(move output: str) -> ToolResult { ToolResult { status: .Error, output } }
+priv fn interrupted() -> ToolResult { ToolResult { status: .Interrupted, output: "Interrupted." } }
 
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "lowercase")
@@ -10,7 +34,7 @@ pub enum Approval { Yolo, Auto }
 priv fn bash_tool(approval: Approval) -> ai.Tool {
     let tool = ai.Tool {
         name: "bash"
-        description: "Use for discovery, search, builds, tests, Git and operations not covered by file tools. Run one logical operation in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr. Timeout: 600 s."
+        description: "Use for discovery, search, builds, tests, Git and operations not covered by file tools. Run one logical operation in unsandboxed Bash from the project root with no stdin. Returns exit status and combined stdout/stderr (2,000 lines or 50 KiB). Consecutive commands run concurrently; request dependent commands separately. Timeout: 600 s."
         parameters: ["command"]
     }
     if approval is .Auto {
@@ -25,7 +49,7 @@ priv fn bash_tool(approval: Approval) -> ai.Tool {
 pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
     let read = ai.Tool {
         name: "read"
-        description: "Read project text (UTF-8, up to 8 MiB) or an image (PNG, JPEG, WebP, static GIF, up to 4.5 MiB after base64 encoding). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. If output exceeds 256 KiB, follow the continuation offset for more lines."
+        description: "Read project text (UTF-8) or an image (PNG, JPEG, WebP, static GIF; large images are resized). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. Text is capped at 2,000 lines or 50 KiB. Follow the continuation offset for more lines."
         parameters: ["path", "offset", "limit"]
     }
     read.types.insert("offset", .OptionalPositiveInteger)
@@ -79,15 +103,26 @@ pub fn preview(call: ai.Call, approval: Approval = .Yolo) -> str {
     out.to_str() ?? INVALID
 }
 
-priv fn bounded(move text: str, mut truncated: bool, budget: u64 = OUTPUT_LIMIT) -> str {
-    truncated = text.len() > budget
-    if !truncated { return move text }
-    let note = "\n[output truncated: middle omitted]\n"
-    let half = (budget - note.len()) / 2
-    let end = text.floor_char_boundary(half)
-    let start = text.len() - half
+// Split the space between the start and end, reserving a line for the marker.
+priv fn bounded(move text: str, status: ToolStatus) -> ToolResult {
+    let bytes: [u8] = text
+    let lines = std.bytes.count_byte(bytes, 10) + if text.ends_with("\n") || text.is_empty() { 0 } else { 1 }
+    if text.len() <= OUTPUT_LIMIT && lines <= LINE_LIMIT { return ToolResult { output: text, status } }
+    let half = (OUTPUT_LIMIT - OMITTED.len()) / 2
+    let end = text.floor_char_boundary(std.num.min(half, text.len()))
+    let start = text.len() - std.num.min(half, text.len())
     while !text.is_char_boundary(start) { start += 1 }
-    "${text[0..end]}$note${text[start..text.len()]}"
+    // Even when only bytes overflow, the split and marker can add two lines.
+    if lines > LINE_LIMIT - 2 {
+        let pos: u64 = 0
+        for _ in 0..LINE_LIMIT / 2 { pos = std.bytes.find_byte(bytes, pos, bytes.len(), 10) + 1 }
+        end = std.num.min(end, pos - 1)
+        pos = text.len()
+        if text.ends_with("\n") { pos -= 1 }
+        for _ in 0..LINE_LIMIT / 2 - 1 { pos = std.bytes.rfind_byte(bytes[..pos], 10) ?? 0 }
+        start = std.num.max(start, pos + 1)
+    }
+    ToolResult { status, output: "${text[..end]}$OMITTED${text[start..]}", truncated: true }
 }
 
 pub fn execute(call: ai.Call, project: std.os.Fd, config_dir: str, approved: bool) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -104,33 +139,32 @@ pub fn Approval.execute(approval: Approval, call: ai.Call, project: std.os.Fd, c
 
 pub fn Approval.execute_with_image(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
     mut image: Option<ai.Image>) -> str needs { std.sys.Fs, std.sys.Process } {
-    let truncated = false
-    approval.execute_with_status(call, project, config_dir, mut image, mut truncated)
+    let result = approval.run(call, project, config_dir)
+    image = move result.image
+    text_output(result.status, move result.output)
 }
 
-pub fn Approval.execute_with_status(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str,
-    mut image: Option<ai.Image>, mut truncated: bool) -> str needs { std.sys.Fs, std.sys.Process } {
-    image = .None
-    truncated = false
-    let args = arguments(call, approval) ?? return INVALID
+pub fn Approval.run(approval: Approval, call: ai.Call, project: std.os.Fd, config_dir: str) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    if std.tasks.scope_cancelled() { return interrupted() }
+    let args = arguments(call, approval) ?? return failed(INVALID.clone())
     let anchor = "/proc/self/fd/${project.borrow().raw_fd()}"
     if call.name == "bash" {
         if approval is .Auto {
-            let approved = args.get_view("approved") ?? return INVALID
+            let approved = args.get_view("approved") ?? return failed(INVALID.clone())
             if approved != "true" {
-                let reason = args.get_view("reason") ?? return INVALID
-                return bounded("Skipped by model: $reason", mut truncated)
+                let reason = args.get_view("reason") ?? return failed(INVALID.clone())
+                return bounded("Skipped by model: $reason", .Skipped)
             }
         }
-        let command = args.get_view("command") ?? return INVALID
-        return bash(command, anchor, 600_000_000_000, mut truncated)
+        let command = args.get_view("command") ?? return failed(INVALID.clone())
+        return bash(command, anchor, 600_000_000_000)
     }
-    try { file_tool(call.name, args, anchor, config_dir, mut image, mut truncated)? } catch {
-        std.sys.IoError { kind, .. } => match kind {
+    try { file_tool(call.name, args, anchor, config_dir)? } catch {
+        std.sys.IoError { kind, .. } => failed(match kind {
             .NotFound => "Error: file or parent directory not found."
             .Denied => "Error: permission denied."
-            .Invalid => "Error: expected a regular file of at most 8 MiB for read or edit."
+            .Invalid => "Error: invalid file or size exceeds the edit or image limit."
             _ => "Error: file operation failed. Check the path, permissions and links."
-        }
+        })
     }
 }

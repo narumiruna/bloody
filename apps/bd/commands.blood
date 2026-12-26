@@ -10,7 +10,7 @@ priv fn complete(mut app: App) {
     app.suggestions.labels.clear()
     app.suggestions.index = 0
     if app.screen != .Chat || app.session.busy() || !app.working.is_empty() || !app.editor.text.starts_with("/") { return }
-    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resumes", "/compact", "/new"] {
+    for name in ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new"] {
         if name.starts_with(app.editor.text) { app.suggestions.labels.push(name.clone()) }
     }
 }
@@ -31,13 +31,13 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
                 if app.detailed_ui { app.transcript.toggle_tools() }
                 app.sent.clear()
             }
-            "/resumes" => resume_menu(mut app)
+            "/resume" => resume_menu(mut app)
             "/reload" => reload_settings(mut app)
             "/login" => login_menu(mut app)
             "/model" => model_menu(mut app)
             "/thinking" => thinking_menu(mut app)
             "/settings" => settings_menu(mut app)
-            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resumes  /compact  /new")
+            _ => line(mut app, "  ! ", "Commands: /login  /model  /thinking  /settings  /reload  /resume  /compact  /new")
         }
         return
     }
@@ -50,7 +50,10 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
         return
     }
     let delivery = app.session.submit(text.clone(), follow)
-    if delivery == .Start { start_turn(mut app) } else {
+    if delivery == .Start {
+        app.foreground = .Idle
+        start_turn(mut app)
+    } else {
         record_queue(mut app, .Queued { content: text.clone(), follow })
     }
     let label = match delivery {
@@ -122,8 +125,9 @@ priv fn reset_recall(mut app: App) {
 }
 
 priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if app.foreground is .Done || app.foreground is .Error { app.foreground = .Idle }
     if key is .Eof {
-        if app.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.") }
+        if app.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.", .Cancelled) }
         app.quit = true
         return
     }
@@ -152,7 +156,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         app.suggestions.labels.clear()
         if app.session.busy() || !app.working.is_empty() {
             if app.session.queued() > 0 { record_queue(mut app, .Discard {}) }
-            stop(mut app, "Stopped. Already completed actions are not undone.")
+            stop(mut app, "Stopped. Already completed actions are not undone.", .Cancelled)
         } else if app.screen is .Chat && app.editor.text.is_empty() {
             app.quit = true
         }

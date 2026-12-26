@@ -1,0 +1,198 @@
+namespace bd
+
+test "parallel file groups respect normalized targets and categories; ordered read results precede steering" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-dispatch") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pending = std.sync.Mutex.new<str>("")
+            defer { let _ = std.sync.Mutex.into_inner(move pending) }
+            let app = sample_app()
+            submit(mut app, "tools", false)
+            let calls: Vec<ai.Call> = [
+                ai.Call { call_id: "a", name: "write", arguments: r#"{"path":"dir/a","content":"old"}"# }
+                ai.Call { call_id: "b", name: "write", arguments: r#"{"path":"dir/b","content":"Error: sample"}"# }
+                ai.Call { call_id: "c", name: "edit", arguments: r#"{"path":"./dir//a","old_text":"old","new_text":"new"}"# }
+                ai.Call { call_id: "d", name: "write", arguments: r#"{"path":"dir/d","content":"ok"}"# }
+                ai.Call { call_id: "e", name: "read", arguments: r#"{"path":"dir/missing"}"# }
+                ai.Call { call_id: "f", name: "read", arguments: r#"{"path":"dir/b"}"# }
+                ai.Call { call_id: "g", name: "read", arguments: r#"{"path":"dir/a"}"# }
+                ai.Call { call_id: "h", name: "bash", arguments: r#"{"command":"touch not-run"}"# }
+            ]
+            receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
+            for expected in [2u64, 2, 3] {
+                schedule(mut app)
+                let .Some(job) = app.job.take() else { assert false; return }
+                let jobs = dispatch(app.session, move job, project)
+                assert jobs.len() == expected
+                if expected == 3 {
+                    submit(mut app, "later", true)
+                    submit(mut app, "stop here", false)
+                }
+                let replies = std.sync.Channel.new<Finished>(jobs.len())
+                defer std.sync.Channel.release(move replies)
+                work_group(jobs, project, "$root/.bd", pending, replies)
+                let done: Map<u64, Finished> = Map.new()
+                collect_replies(replies, mut done)
+                for at in 0..jobs.len() {
+                    let .Some(item) = done.remove(at) else { assert false; return }
+                    let .Tool { call, approval } = jobs[at] else { assert false; return }
+                    app.active = .Some(activity(call, approval))
+                    receive(mut app, move item.reply)
+                }
+                assert !app.action_failed
+            }
+            schedule(mut app)
+            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            assert input.len() == 19 && app.session.queued() == 1
+            for i in 0..8 {
+                assert input[2 + i] is .Call(c) && input[10 + i] is .Output { call_id, .. } && call_id == c.call_id
+            }
+            assert input[14] is .Output { output, .. } && output.starts_with("Error:")
+            assert input[15] is .Output { output: "File contents:\nError: sample", .. }
+            assert input[16] is .Output { output: "new", .. }
+            assert input[17] is .Output { output: "Skipped: the user changed the task.", .. }
+            assert input[18] is .Message(m) && m.content == "stop here"
+            assert !std.sys.Fs.exists("$root/not-run")? && std.sys.Fs.read_text("$root/dir/d")? == "ok"
+        }?
+    }
+}
+
+test "absolute paths and file versus directory targets block conflicting mutations" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-target") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let first = ai.Call { name: "write", call_id: "x", arguments: "{\"path\":\"$root/a//./f\",\"content\":\"ok\"}" }
+            let .Some(target) = mutation_target(first, .Yolo, root, project) else { assert false; return }
+            let id = target.id
+            let paths = [move target]
+            for suffix in ["a/f", "a", "a/f/g"] {
+                assert conflicts(paths, MutationTarget { id, suffix: suffix.clone() })
+            }
+            assert !conflicts(paths, MutationTarget { id, suffix: "a/file" })
+        }?
+    }
+}
+
+test "missing paths with ambiguous spellings are never dispatched together" {
+    assert may_alias("abcdefghijk/one", "abcdefgh/two")
+    assert !may_alias("dir/first-file.blood", "dir/second-file.blood")
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-case") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            for (a, b) in [
+                ("Report.txt", "report.txt"), ("Dir/Note", "dir/note"), ("Straße", "STRASSE"),
+                ("report.", "report"), ("dir/note", "dir.../note"), ("report ", "report"),
+                ("Long report.txt", "LONGRE~1.TXT"), ("abcdefghijk/note", "ABCDEFGH/note"),
+                ("abcdefghijk.txt", "ABCDEFGH.TXT"), ("main.blood", "MAIN.BLO"),
+                ("File name.txt", "FILENAME.TXT"), ("a.b.c", "AB.C")
+            ] {
+                let app = sample_app()
+                submit(mut app, "tools", false)
+                let edit = ai.Call { call_id: "a", name: "edit", arguments: "{\"path\":\"$a\",\"old_text\":\"a\",\"new_text\":\"b\"}" }
+                let write = ai.Call { call_id: "b", name: "write", arguments: "{\"path\":\"$b\",\"content\":\"bad\"}" }
+                receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [edit.clone(), write] }))
+                schedule(mut app)
+                let .Some(job) = app.job.take() else { assert false; return }
+                assert dispatch(app.session, move job, project).len() == 1
+                let result = coding_agent.Approval.Yolo.run(edit, project, "$root/.bd")
+                assert result.status == .Error
+                receive(mut app, .Tool(move result))
+                schedule(mut app)
+                assert app.session.history[5] is .Output { call_id: "b", output } && output == SKIP_FAILED
+            }
+        }?
+    }
+}
+
+test "exit preserves completed calls and rejects replies published after cancellation" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "read", false)
+        let first = ai.Call { call_id: "a", name: "read", arguments: r#"{"path":"first"}"# }
+        let second = ai.Call { call_id: "b", name: "read", arguments: r#"{"path":"second"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [first, second.clone()] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        app.siblings.push_back(activity(second, .Yolo))
+        app.working = "Running 2 tools"
+        submit(mut app, "later", true)
+        on_key(mut app, .ToggleTools)
+        let live = frame(mut app, 80, 24)
+        assert live.contains("Read   first") && live.contains("Read   second")
+        let replies = std.sync.Channel.new<Finished>(2)
+        defer std.sync.Channel.release(move replies)
+        let kept = Finished { index: 0, duration_ms: 10, reply: .Tool(coding_agent.ToolResult { output: "kept" }) }
+        let late = Finished { index: 1, duration_ms: 20, reply: .Tool(coding_agent.ToolResult { output: "late result" }) }
+        assert replies.try_send(move kept).is_ok()
+        std.sync.Channel.close(replies)
+        assert replies.try_send(move late).is_err()
+        let done: Map<u64, Finished> = Map.new()
+        collect_replies(replies, mut done)
+        let trace = Trace { operation: .Tool(.Read) }
+        finish_jobs(mut app, [trace, trace], mut done)
+        on_key(mut app, .Eof)
+        save_session(mut app)
+        assert app.quit && app.active.is_none() && app.siblings.is_empty()
+        let resumed = reopen(app.dir)
+        assert resumed.session.history[4] is .Output { call_id: "a", output: "kept" }
+        assert resumed.session.history[5] is .Output { call_id: "b", output } && output == agent.INTERRUPTED
+        assert !resumed.transcript.contains("late result") && resumed.transcript.contains("not sent · follow-up  later")
+    }
+}
+
+test "image replay does not interpret markers in the filename as read warnings" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let root = home.path()
+        let project = std.sys.Fs.open(root, .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let app = sample_app()
+        app.dir = open_dir(root)?
+        app.config_path = app.dir.clone()
+        let name = "photo\n[output truncated: middle omitted]\n.gif"
+        std.sys.Fs.write("$root/$name", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
+        submit(mut app, "read image", false)
+        let call = ai.Call { call_id: "i", name: "read", arguments: "{\"path\":${std.json.encode(name)}}" }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call.clone()] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        let result = coding_agent.Approval.Yolo.run(call, project, app.dir)
+        assert result.image.is_some() && result.status == .Ok && !result.truncated
+        receive(mut app, .Tool(move result))
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.session.history[3] is .ImageOutput { .. }
+        assert resumed.transcript.contains("✓ Read") && !resumed.transcript.contains("! Warning")
+    }
+}
+
+test "session replay keeps typed read status even for literal failure text" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "read", false)
+        let call = ai.Call { call_id: "r", name: "read", arguments: r#"{"path":"notes"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: literal" }))
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        let view = frame(mut resumed, 80, 24)
+        assert view.contains("✓${DIM} Read notes") && !view.contains("! Read notes")
+        assert resumed.session.history[3] is .Output { output: "File contents:\nError: literal", .. }
+        let legacy = std.json.decode<SessionEntry>(r#"{"type":"output","call_id":"r","output":"plain"}"#)?
+        assert legacy is .Output { status: .None, truncated: false, .. }
+    }
+}
