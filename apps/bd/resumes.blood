@@ -1,9 +1,38 @@
 namespace bd
 
+priv const SESSION_LIMIT: u64 = 64 * 1024 * 1024
+
 priv struct SavedChat {
     name: str
     stat: std.sys.Stat
-    title: str
+    title: str = ""
+}
+
+// Both CLI input and filenames from the picker must be safe as a single
+// path component and as an unquoted shell argument. Older IDs encoded 16 bytes.
+priv fn valid_session_id(id: str) -> bool {
+    if id.len() == 22 { return (try std.enc.base64_decode_vec(id, .UrlNoPad)).is_ok() }
+    (try std.Uuid.parse(id)).is_ok()
+}
+
+priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
+    if !valid_session_id(id) { fail .StorageUnavailable }
+    check_config(app)?
+    let dir = lock_dir("${app.dir}/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let name = "$id.jsonl"
+    let st = std.sys.Fs.lstat("${directory_path(dir)}/$name") ?? fail .StorageUnavailable
+    check_private(st)?
+    if st.len == 0 || st.len > SESSION_LIMIT { fail .StorageUnavailable }
+    SavedChat { name, stat: st }
+}
+
+priv fn resume_command(app: App) -> Option<str> needs { std.sys.Fs } {
+    if app.journal.failed || app.journal.file.is_none() { return .None }
+    let id = app.journal.name.strip_suffix(".jsonl") ?? return .None
+    let chat = chat_by_id(app, id) ?? return .None
+    if chat.stat.file_id() != app.journal.file || chat.stat.len != app.journal.bytes { return .None }
+    .Some("bd -r $id")
 }
 
 // Only read a prefix for the picker; tool results can include large images.
@@ -111,7 +140,7 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
     let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
     check_private(st)?
     if st != chat.stat { fail .StorageUnavailable }
-    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 64 * 1024 * 1024) ?? fail .StorageUnavailable
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, SESSION_LIMIT) ?? fail .StorageUnavailable
     let text = bytes.to_str() ?? fail .StorageUnavailable
     if !text.ends_with("\n") { fail .StorageUnavailable }
     let session = agent.Session.new(app.skills.prompt())
@@ -208,14 +237,31 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
     }
 }
 
+priv fn resume_message(e: StorageError) -> str {
+    match e {
+        .LoginRequired => "Run bd and use /login before resuming a conversation."
+        .StorageUnavailable => "Cannot resume this conversation. It may be missing, changed or incomplete."
+        _ => "Cannot resume this conversation. ${storage_message(e)}"
+    }
+}
+
+priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { StorageError } {
+    if app.binding.is_none() { fail .LoginRequired }
+    let chat = chat_by_id(app, id)?
+    restore_chat(mut app, chat)?
+    app.startup_notices = true
+}
+
 priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     let chats = std.mem.take(mut app.resumes)
-    let chat = chats[chat_index]
-    let recovery = Recovery {}
-    let (session, saved) = load_chat(app, chat, mut recovery) catch {
-        StorageError.StorageUnavailable => return line(mut app, "  ! ", "Cannot resume this conversation. It may have changed or be incomplete.")
-        e => return line(mut app, "  ! ", "Cannot resume this conversation. ${storage_message(e)}")
+    restore_chat(mut app, chats[chat_index]) catch {
+        e => line(mut app, "  ! ", resume_message(e))
     }
+}
+
+priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
+    let recovery = Recovery {}
+    let (session, saved) = load_chat(app, chat, mut recovery)?
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
     let tools: std.VecDeque<Activity> = std.VecDeque.new()

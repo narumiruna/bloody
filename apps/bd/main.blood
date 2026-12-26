@@ -238,7 +238,6 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
     errdefer write_status(mut app, .Error)
     app.cwd = project_location(project)
     app.branch = branch_name()
-    if app.detailed_ui { app.transcript.toggle_tools() }
     log_event(mut app, .Startup)
     let pins = coding_agent.SkillPins.new()
     defer pins.close()
@@ -315,7 +314,7 @@ priv fn run(mut app: App, prompt: str, trust: bool) needs {
     report_status(mut app)
 }
 
-priv fn initial_prompt(args: Vec<str>) -> Option<str> {
+priv fn initial_prompt(args: [str]) -> Option<str> {
     if args.is_empty() { return .Some("") }
     if args.len() != 2 || (args[0] != "--prompt" && args[0] != "-p") { return .None }
     let text = prompt_text(args[1])
@@ -323,18 +322,32 @@ priv fn initial_prompt(args: Vec<str>) -> Option<str> {
     .Some(move text)
 }
 
-priv fn options(args: Vec<str>) -> Option<(str, bool)> {
-    if args.get_view(0) == .Some("--trust-project-skills") {
-        return .Some((initial_prompt(args.slice(1, args.len())) ?? return .None, true))
+@derive(Eq)
+priv struct Options {
+    trust: bool = false
+    resume: Option<str> = .None
+    prompt: str = ""
+}
+
+priv fn options(args: Vec<str>) -> Option<Options> {
+    let trust = args.get_view(0) == .Some("--trust-project-skills")
+    let start: u64 = if trust { 1 } else { 0 }
+    let resume: Option<str> = .None
+    if args.get_view(start) == .Some("-r") || args.get_view(start) == .Some("--resume") {
+        let id = args.get_cloned(start + 1) ?? return .None
+        if !valid_session_id(id) { return .None }
+        resume = .Some(move id)
+        start += 2
     }
-    .Some((initial_prompt(args) ?? return .None, false))
+    let prompt = initial_prompt(args[start..]) ?? return .None
+    .Some(Options { trust, resume, prompt })
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-            std.sys.Stdio.write_out(r#"Usage: bd [OPTIONS]
+            std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [-r ID] [-p TEXT]
 
 Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in or / to list commands.
@@ -342,17 +355,19 @@ Use /trust to review project skill decisions saved in ~/.bd/trust.json.
 
 Options:
   --trust-project-skills  Allow all project skill sources for this process only
+  -r, --resume ID         Continue the saved session by its full ID (printed on exit)
   -p, --prompt TEXT       Send an initial message, skipping undecided skill sources
   -h, --help              Show this help and exit
 
-Example:
+Examples:
   bd -p "print hello world"
+  bd -r 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
   bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
 "#) ?? return 1
             return 0
         }
-        let .Some((prompt, trust)) = options(args) else {
-            std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [-p TEXT | --prompt TEXT] (TEXT must not be empty). See bd --help.")
+        let .Some(opts) = options(args) else {
+            std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [-r ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
             return 2
         }
         if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
@@ -380,7 +395,15 @@ Example:
             if theme == "mint" { app.accent = "\x1b[38;2;115;217;176m" }
             app.motion = std.sys.Env.var_non_empty("BD_REDUCED_MOTION").is_none() &&
                 std.sys.Env.var_non_empty("TERM") != .Some("dumb")
-            run(mut app, prompt, trust)?
+            if opts.resume is .Some(id) {
+                resume_by_id(mut app, id) catch {
+                    e => { std.sys.Stdio.eprintln(resume_message(e)); return 1 }
+                }
+            } else if app.detailed_ui { app.transcript.toggle_tools() }
+            run(mut app, opts.prompt, opts.trust)?
+            if resume_command(app) is .Some(command) {
+                std.sys.Stdio.write_out("To resume this session:\n$command\n") ?? return 1
+            }
             0
         } catch {
             StorageError.StorageBusy => {

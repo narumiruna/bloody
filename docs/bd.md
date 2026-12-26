@@ -162,7 +162,19 @@ After a successful handoff, new requests use the fixed instructions, one summary
 
 `bd` saves each conversation in `~/.bd/sessions/<session-id>.jsonl` starting with the first prompt. New session IDs are lowercase UUIDv7 values, such as `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`. The first 12 hexadecimal digits reveal the approximate time of the first save in Unix milliseconds. Within one run of `bd`, new IDs sort in creation order, even if two saves occur in the same millisecond or the clock moves backward.
 
-`/new`, signing in and restarting `bd` start fresh conversations without deleting or reloading old files. Use `/resume` to continue older conversations in their original files. No conversion is needed.
+When you exit a saved conversation, `bd` restores the terminal and prints a command you can copy:
+
+```sh
+bd -r 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
+```
+
+Run the command from the project directory. If you built `bd` here but did not install it on your `PATH`, use `./bd -r <session-id>`. The long form is `bd --resume <session-id>`. Use the full ID without `.jsonl`.
+
+To send a new prompt immediately, add `-p "next task"` after the ID. If `bd` cannot restore the session, it exits without sending the prompt.
+
+If you don't have the ID, enter `/resume` while idle to pick a conversation. Both methods continue in the original journal, including older journals, and use your current directory, login, model and skill permissions.
+
+`/new`, signing in and starting `bd` without `-r` start fresh conversations without deleting old files. An empty conversation has no session ID.
 
 The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and separate queue and summary checkpoint records. Submitted steers and follow-ups are saved immediately, even if later cancelled. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
 

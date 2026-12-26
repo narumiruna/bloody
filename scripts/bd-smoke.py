@@ -110,11 +110,12 @@ class Terminal:
             self.read(0.1)
         self.pending = output().split(text.encode(), 1)[1]
 
-    def close(self):
-        self.send(b"\x04")
+    def close(self, key=b"\x04"):
+        self.send(key)
         self.expect("\x1b[?1000l\x1b[?1006l", raw=True)
         self.expect("\x1b[?1049l", raw=True)
         assert self.proc.wait(timeout=4) == 0
+        self.read(0)  # The resume command follows alternate-screen teardown.
         assert termios.tcgetattr(self.slave) == self.before
         states = self.statuses()
         assert states and states[-1] not in ("working", AUTH), states
@@ -640,6 +641,7 @@ def skills_round(t):
     t.expect("/login to sign in")
     log = login_with_debug(t)
     t.close()
+    assert b"bd -r " not in t.pending
     trust = "Trust project skills?"
     assert trust.encode() not in t.transcript and b"sk-dummy-private" not in t.transcript
 
@@ -684,6 +686,9 @@ def skills_round(t):
     t.respond(result(message("Explicit turn complete")))
     t.expect("Explicit turn complete")
     t.close()
+    journal, = (home / ".bd/sessions").glob("*.jsonl")
+    hint = f"To resume this session:\r\nbd -r {journal.stem}\r\n".encode()
+    assert t.pending == hint
 
     # Declining in a fresh process must preserve history, not the old read grant.
     guide = skill(project_file, "Latest project summary", "smoke-body-latest")
@@ -720,6 +725,28 @@ def skills_round(t):
     t.respond(result(message("Access denied")))
     t.expect("Access denied")
     t.close()
+    assert t.pending == hint
+
+    t.start(cwd, "-r", journal.stem)
+    t.expect(trust)
+    t.send(ENTER)
+    t.expect("No sandbox.")
+    t.expect("Access denied")
+    t.expect("Ask bd to work on this project")
+    t.close(b"\x03")
+    assert t.pending == hint and not (t.root / "request").exists()
+
+    t.start(cwd, "--resume", journal.stem, "-p", "Next step?")
+    continued = skill_request(t, personal)["input"]
+    assert [m["content"][0]["text"] for m in continued[-2:]] == ["Access denied", "Next step?"]
+    t.respond(result(message("Session continued")))
+    t.expect("Session continued")
+    t.close()
+    assert t.pending == hint
+
+    t.start(cwd, "--resume", "017f22e2-79b0-7cc3-98c4-dc0c0c07398f", "-p", "do not send")
+    t.expect("Cannot resume")
+    assert t.proc.wait(timeout=4) == 1 and not (t.root / "request").exists()
 
     # Initial prompts must not wait for trust, even on the first key after /reload.
     before = len(t.transcript)
@@ -857,9 +884,9 @@ def skills_round(t):
     t.close()
 
     entries = check_debug_log(log)
-    # Read rounds, explicit turn, resumed group, three -p runs and draft, saved allow/skip, alias and rename.
+    # Read rounds, explicit turn, resumed group, four -p runs and draft, saved allow/skip, alias and rename.
     assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [
-        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
     ]
     debug = log.read_text()
     for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):
@@ -1358,4 +1385,4 @@ if __name__ == "__main__":
     smoke(run)
     smoke(skills_round)
     smoke(mounted_skills_round)
-    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals, skills and terminal restoration passed")
+    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals, skills, session resume and terminal restoration passed")

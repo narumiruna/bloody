@@ -37,7 +37,7 @@ blood build bd.main
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
 | Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
 | Stop the current task and discard queued messages | Press **Ctrl+C**. This does not undo changes. |
-| Continue a previous conversation | Enter `/resume` while idle. |
+| Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bd -r <session-id>` for a local build), or enter `/resume` while idle. |
 | Start a fresh conversation | Enter `/new` while idle. |
 
 Type `/` to browse and complete commands even while `bd` works. Run them when `bd` is idle. See the [bd guide](docs/bd.md) for keyboard shortcuts, settings, and [debug logging](docs/bd.md#debug-logging).

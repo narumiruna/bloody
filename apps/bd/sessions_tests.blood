@@ -1,5 +1,20 @@
 namespace bd
 
+test "startup accepts a full session ID before an optional prompt, never a path" {
+    let id = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    for flag in ["-r", "--resume"] {
+        assert options([flag.clone(), id.clone()]) == .Some(Options { resume: .Some(id.clone()) })
+        assert options(["--trust-project-skills", flag.clone(), id.clone(), "-p", " next "]) ==
+            .Some(Options { trust: true, resume: .Some(id.clone()), prompt: "next" })
+        assert options([flag.clone()]).is_none()
+        assert options([flag.clone(), id.clone(), "-r", id.clone()]).is_none()
+        for bad in ["", "../file", "$id.jsonl", "q3J9Xk/2mN8vL0aBcD-eFg", "q3J9Xk;2mN8vL0aBcD-eFg"] {
+            assert options([flag.clone(), bad.clone()]).is_none()
+        }
+    }
+    assert options(["-p", "-r"]) == .Some(Options { prompt: "-r" })
+}
+
 test "session journal appends model history once and advances UUIDv7 on /new within one millisecond" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
@@ -9,14 +24,14 @@ test "session journal appends model history once and advances UUIDv7 on /new wit
         app.config_path = app.dir.clone()
         let root = "${app.dir}/sessions"
         save_session(mut app)
-        assert !std.sys.Fs.exists(root)?
+        assert !std.sys.Fs.exists(root)? && resume_command(app).is_none()
         submit(mut app, "第一行\nsecond", false)
         save_session(mut app)
         let path = "$root/${app.journal.name}"
         let id = app.journal.name.strip_suffix(".jsonl")?
         let uuid = std.Uuid.parse(id)?
         assert uuid.version() == 7 && (uuid.lo >> 62) == 0b10
-        assert uuid.text() == id
+        assert uuid.text() == id && resume_command(app) == .Some("bd -r $id")
         assert (std.sys.Fs.lstat(root)?.mode & 0o7777) == 0o700
         assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
         let first = std.sys.Fs.read_text(path)?
@@ -40,13 +55,59 @@ test "session journal appends model history once and advances UUIDv7 on /new wit
         assert std.json.decode<SessionEntry>(lines[4])? is .ImageOutput { image, .. } && image == "data:image/png;base64,AQID"
         submit(mut app, "/new", false)
         save_session(mut app)
-        assert std.sys.Fs.list(root)?.len() == 1
+        assert std.sys.Fs.list(root)?.len() == 1 && resume_command(app).is_none()
         submit(mut app, "next", false)
         save_session(mut app)
         let next = app.journal.name.strip_suffix(".jsonl")?
         assert next > id && std.Uuid.parse(next)?.text() == next
+        assert resume_command(app) == .Some("bd -r $next")
         assert std.sys.Fs.read_text(path)? == text
         assert std.sys.Fs.read_text("$root/${app.journal.name}")?.lines().len() == 2
+    }
+}
+
+test "resuming by ID continues only the selected journal and never falls back to the latest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "first", false)
+        app.session.reply(ai.Completion { text: "finished", usage: .None })
+        assert app.session.next() is .Idle
+        save_session(mut app)
+        let id = app.journal.name.strip_suffix(".jsonl")?
+        let path = "${app.dir}/sessions/${app.journal.name}"
+        let file = app.journal.file
+        submit(mut app, "/new", false)
+        submit(mut app, "other", false)
+        save_session(mut app)
+        let other = "${app.dir}/sessions/${app.journal.name}"
+        let original = std.sys.Fs.read_text(other)?
+
+        let resumed = App { dir: app.dir.clone(), config_path: app.config_path.clone(), settings: app.settings.clone() }
+        assert (try resume_by_id(mut resumed, id)) is .Err(.LoginRequired)
+        assert resumed.sent.is_empty() && resume_command(resumed).is_none()
+        resumed.binding = app.binding
+        resume_by_id(mut resumed, id)?
+        assert resumed.sent == ["first"] && resumed.transcript.contains("finished")
+        assert resumed.session.next() is .Idle && resumed.job.is_none()
+        assert resume_command(resumed) == .Some("bd -r $id")
+        submit(mut resumed, "continue", false)
+        save_session(mut resumed)
+        assert resumed.journal.file == file && resumed.journal.saved == 4
+        assert std.sys.Fs.read_text(path)?.contains("continue") && std.sys.Fs.read_text(other)? == original
+
+        std.sys.write_text(path, "partial")?
+        assert resume_command(resumed).is_none()
+        assert (try resume_by_id(mut resumed, id)) is .Err(.StorageUnavailable)
+        std.sys.Fs.remove(path)?
+        assert resume_command(resumed).is_none()
+        assert (try resume_by_id(mut resumed, id)) is .Err(.StorageUnavailable)
+        std.sys.Fs.symlink(other, path)?
+        assert (try resume_by_id(mut resumed, id)) is .Err(.UnsafePermissions)
+        assert resumed.journal.file == file && resumed.sent == ["first", "continue"]
     }
 }
 
@@ -85,6 +146,7 @@ test "session journal never overwrites a colliding UUIDv7 file" {
         save_session(mut app)
         assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
         assert std.sys.Fs.read_text(path)? == "existing\n" && std.sys.Fs.list(root)?.len() == 1
+        assert resume_command(app).is_none()
     }
 }
 
@@ -169,6 +231,7 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         assert app.menu.labels[1 - app.menu.index].contains("Recent chat")
         on_key(mut app, .Enter)
         assert app.journal.name == legacy && app.journal.file == file && app.sent == ["Legacy chat"]
+        assert resume_command(app) == .Some("bd -r q3J9Xk_2mN8vL0aBcD-eFg")
         submit(mut app, "continue", false)
         provide { UnavailableRandom } { save_session(mut app) }
         assert std.sys.Fs.lstat("$root/$legacy")?.file_id() == file
@@ -177,6 +240,9 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         assert updated.starts_with(original) && lines.len() == 3
         assert std.json.decode<SessionEntry>(lines[2])? is .Message { role: .User, content, .. } && content == "continue"
         assert std.sys.Fs.read_text(recent)? == untouched && std.sys.Fs.list(root)?.len() == 2
+        submit(mut app, "/new", false)
+        resume_by_id(mut app, "q3J9Xk_2mN8vL0aBcD-eFg")?
+        assert app.sent == ["Legacy chat", "continue"] && app.journal.file == file
     }
 }
 

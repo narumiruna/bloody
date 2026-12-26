@@ -1,10 +1,10 @@
 namespace bd
 
 test "startup trust is explicit and is never inferred from prompt text" {
-    assert options([]) == .Some(("", false))
-    assert options(["-p", "--trust-project-skills"]) == .Some(("--trust-project-skills", false))
-    assert options(["--trust-project-skills"]) == .Some(("", true))
-    assert options(["--trust-project-skills", "--prompt", "/skill:check"]) == .Some(("/skill:check", true))
+    assert options([]) == .Some(Options {})
+    assert options(["-p", "--trust-project-skills"]) == .Some(Options { prompt: "--trust-project-skills" })
+    assert options(["--trust-project-skills"]) == .Some(Options { trust: true })
+    assert options(["--trust-project-skills", "--prompt", "/skill:check"]) == .Some(Options { trust: true, prompt: "/skill:check" })
     assert options(["--trust-project-skills", "--trust-project-skills"]).is_none()
 }
 
