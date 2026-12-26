@@ -196,7 +196,34 @@ When both the output index and item ID are missing, `bd` can place text in the o
 - `item_conflict`: the index, ID or item type contradicts earlier events.
 - `content_out_of_range`: the part is outside the message's content range.
 
-The log omits the reason when unavailable and never includes the upstream item ID. A `compact.finish` error does not identify a foreground stream failure.
+For `content_out_of_range`, look for the optional `text_range` object. For example:
+
+```json
+{
+  "event": "output_item_done",
+  "check": "pending_annotation",
+  "output_index": 0,
+  "output_source": "inferred",
+  "content_index": 1,
+  "content_source": "explicit",
+  "part_count": 1,
+  "sealed_by": "output_item_done"
+}
+```
+
+Here an annotation specified part 1 (the second part). Only when `response.output_item.done` arrived could `bd` tell that the message had just one part. Both indexes start at zero. A source is `explicit` if the event supplied that index, or `inferred` if `bd` determined it. For a deferred check, the sources describe the original annotation.
+
+| `check` | What failed |
+|---|---|
+| `part_snapshot` | A text or part snapshot exceeded the completed message size. |
+| `sealed_annotation` | An annotation arrived outside an already completed message's range. |
+| `pending_annotation` | The completed message did not contain a part referenced earlier. |
+| `streamed_annotation` | There was no final output list to use, and the referenced part was missing from the stream. |
+| `cursor_limit` | The next inferred index reached the reserved upper limit. |
+
+`event` identifies the failed check's event. `sealed_by` identifies the first event that established `part_count`. Event names omit `response.` and replace dots with underscores. When the size is unknown, both `sealed_by` and `part_count` are absent. A count of zero means the message was explicitly empty.
+
+To report a failure, share only the build revision, `error`, `issue`, `position_reason` and `text_range` from the failed `model.finish`, not the whole log or response. The log omits unavailable diagnostics and never includes the upstream item ID. A `compact.finish` error does not identify a foreground stream failure.
 
 A successful `model.finish` records `tool_calls`, the number proposed by the model (including zero), even if some never run. On `tool.finish`, `ranged` indicates a non-null read offset or limit, and `edit_count` counts requested replacements. For tools that return a result, `output_bytes` counts UTF-8 text before adding the `File contents:` label, plus any returned image bytes before base64 encoding. `truncated` means the tool cut output to fit its size limit, not just that a range was requested. Unavailable or inapplicable fields are omitted.
 

@@ -64,9 +64,48 @@ pub enum TextPositionReason {
     ContentOutOfRange
 }
 
+/// The event where a range check failed, not necessarily where the index originated.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TextRangeEvent {
+    OutputTextDelta
+    OutputTextDone
+    ContentPartAdded
+    ContentPartDone
+    OutputTextAnnotationAdded
+    OutputItemAdded
+    OutputItemDone
+    Completed
+    Done
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TextRangeCheck { PartSnapshot, SealedAnnotation, PendingAnnotation, StreamedAnnotation, CursorLimit }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum IndexSource { Explicit, Inferred }
+
+/// Only numeric positions and closed categories, never IDs or response data.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TextRange {
+    pub output_index: u64
+    pub content_index: u64
+    pub event: TextRangeEvent
+    pub check: TextRangeCheck
+    pub output_source: IndexSource
+    pub content_source: IndexSource
+    @std.Json(omit_empty)
+    pub sealed_by: Option<TextRangeEvent> = .None
+    @std.Json(omit_empty)
+    pub part_count: Option<u32> = .None
+}
+
 @derive(Copy, Eq, Show)
 pub struct StreamDiagnostic {
     pub error: Error
     pub issue: Option<StreamIssue> = .None
     pub position_reason: Option<TextPositionReason> = .None
+    pub text_range: Option<TextRange> = .None
 }

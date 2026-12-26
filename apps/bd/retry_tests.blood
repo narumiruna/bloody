@@ -59,6 +59,47 @@ test "position diagnostics are optional and limited to model validation failures
     }
 }
 
+test "only failed out-of-range model attempts log the bounded range detail" {
+    provide { std.sys.Clock.Fixed } {
+        let app = sample_app()
+        let detail = ai.TextRange {
+            event: .ContentPartAdded, check: .PartSnapshot, output_index: 0, output_source: .Explicit,
+            content_index: 0, content_source: .Inferred, part_count: .Some(0), sealed_by: .Some(.OutputItemAdded)
+        }
+        let failure = ai.StreamDiagnostic {
+            error: .InvalidResponse, issue: .Some(.TextPosition), position_reason: .Some(.ContentOutOfRange),
+            text_range: .Some(detail)
+        }
+        let trace = Trace { operation: .Model, retry_after_ms: .Some(2000) }
+        trace_reply(mut trace, .Error(failure))
+        let outcome = Outcome.Provider(.InvalidResponse)
+        let retry = debug_line(app, .Finish { trace, outcome })
+        assert retry.text_range == .Some(detail) && retry.retry_after_ms == .Some(2000)
+        assert std.json.encode(retry).contains(r#""part_count":0"#)
+        trace.retry_after_ms = .None
+        let stopped = debug_line(app, .Finish { trace, outcome })
+        assert stopped.text_range == .Some(detail) && stopped.retry_after_ms.is_none()
+        assert debug_line(app, .Start(trace)).text_range.is_none()
+        assert debug_line(app, .Finish { trace, outcome: .Ok }).text_range.is_none()
+        assert debug_line(app, .Finish { trace, outcome: .Provider(.TransportFailed) }).text_range.is_none()
+        let unknown = detail
+        unknown.part_count = .None
+        unknown.sealed_by = .None
+        unknown.check = .StreamedAnnotation
+        unknown.event = .Done
+        trace.text_range = .Some(unknown)
+        let json = std.json.encode(debug_line(app, .Finish { trace, outcome }))
+        assert json.contains("streamed_annotation") && !json.contains("part_count") && !json.contains("sealed_by")
+        trace.position_reason = .Some(.ItemConflict)
+        assert !std.json.encode(debug_line(app, .Finish { trace, outcome })).contains("text_range")
+        trace.position_reason = .Some(.ContentOutOfRange)
+        trace.operation = .Compact(.Manual)
+        assert debug_line(app, .Finish { trace, outcome }).text_range.is_none()
+        trace.operation = .Tool(.Read)
+        assert debug_line(app, .Finish { trace, outcome }).text_range.is_none()
+    }
+}
+
 test "text failures identify the failed check without logging the reply or queued steer" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()

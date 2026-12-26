@@ -1,0 +1,142 @@
+namespace ai
+
+priv const TWO_PARTS: str = r#"{"type":"message","id":"m","content":[{"type":"output_text","text":"ok"},{"type":"output_text","text":"!"}]}"#
+
+priv fn annotation_at(index: u64) -> str {
+    sse("{\"type\":\"response.output_text.annotation.added\",\"output_index\":0,\"content_index\":$index}")
+}
+
+test "a full text stream after reasoning reconciles a single part without a call" {
+    let added = sse(r#"{"type":"response.content_part.added","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#)
+    let delta = sse(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"m","content_index":0,"delta":"ok"}"#)
+    let text = sse(r#"{"type":"response.output_text.done","output_index":1,"item_id":"m","content_index":0,"text":"ok"}"#)
+    let part = sse(r#"{"type":"response.content_part.done","output_index":1,"item_id":"m","content_index":0,"part":{"type":"output_text","text":"ok"}}"#)
+    let raw = "${reasoning_prefix()}${item_done(0, REASONING)}$added$delta$text$part${item_done(1, OK_MESSAGE)}"
+    expect_text("$raw${terminal(completed("$REASONING,$OK_MESSAGE"))}", "ok", "ok")?
+}
+
+test "the same part bounds apply before and after sealing a message" {
+    let first = annotation_at(0)
+    let second = annotation_at(1)
+    let one = item_done(0, OK_MESSAGE)
+    let two = item_done(0, TWO_PARTS)
+    let end = terminal(completed(""))
+    for valid in ["$first$one", "$one$first"] { expect_text("$valid$end", "ok", "ok")? }
+    for valid in ["$second$two", "$two$second"] { expect_text("$valid$end", "ok!", "ok!")? }
+    for invalid in ["$second$one", "$one$second"] {
+        reject_stream("$invalid$end", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+    }
+    let snapshot = sse(r#"{"type":"response.output_text.done","item_id":"m","content_index":1,"text":"!"}"#)
+    expect_text("$two$snapshot$end", "ok!", "ok!")?
+    reject_stream("$one$snapshot$end", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+}
+
+test "without a terminal message annotations must match a streamed part" {
+    let first = sse(OK_DELTA)
+    let second = sse(r#"{"type":"response.output_text.delta","content_index":1,"delta":"!"}"#)
+    let end = terminal(completed(""))
+    expect_text("$first${annotation_at(0)}$end", "ok", "ok")?
+    expect_text("$first${annotation_at(1)}$second$end", "ok!", "ok!")?
+    reject_stream("$first${annotation_at(1)}$end", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+}
+
+test "an implicit cursor stops at the reserved index without wrapping" {
+    let last = sse(r#"{"type":"response.output_text.done","output_index":0,"content_index":18446744073709551614,"text":"ok"}"#)
+    let next = sse(r#"{"type":"response.output_text.delta","delta":"!"}"#)
+    let prior = last.replace("51614", "51613")
+    let events = Events {}
+    feed_events(mut events, "$prior$next")?
+    assert events.stream.parts.contains(Position { output: 0, content: std.u64.MAX - 1 })
+    reject_stream("$last$next", .InvalidResponse, .TextPosition, .Some(.ContentOutOfRange))
+    expect_range("$last$next", TextRange {
+        event: .OutputTextDelta, check: .CursorLimit, output_index: 0, output_source: .Inferred,
+        content_index: std.u64.MAX, content_source: .Inferred
+    })
+}
+
+priv fn expect_range(raw: str, expected: TextRange) {
+    let events = Events {}
+    assert (try split_stream(mut events, raw)) is .Err(.InvalidResponse)
+    assert events.stream.stage == .TextPosition && events.stream.position_reason == .Some(.ContentOutOfRange)
+    assert events.stream.text_range == .Some(expected)
+    assert events.stream.result.is_none()
+}
+
+test "deferred range diagnostics retain the offending annotation and its sources" {
+    let start = open_message(0, "m")
+    let extra = sse(r#"{"type":"response.output_text.annotation.added","item_id":"m","content_index":1,"annotation":{"text":"PRIVATE"}}"#)
+    let pending = "$start$extra${annotation_at(0)}"
+    let expected = TextRange {
+        event: .OutputItemDone, check: .PendingAnnotation, output_index: 0, output_source: .Inferred,
+        content_index: 1, content_source: .Explicit, part_count: .Some(1), sealed_by: .Some(.OutputItemDone)
+    }
+    let done = item_done(0, OK_MESSAGE)
+    expect_range("$pending$done", expected)
+    expected.event = .Completed
+    expected.sealed_by = .Some(.Completed)
+    expect_range("$pending${terminal(completed(OK_MESSAGE))}", expected)
+    expected.event = .Done
+    expected.check = .StreamedAnnotation
+    expected.part_count = .None
+    expected.sealed_by = .None
+    let fallback = terminal(completed("")).replace("response.completed", "response.done")
+    expect_range("$pending${sse(OK_DELTA)}$fallback", expected)
+    expected.event = .OutputTextAnnotationAdded
+    expected.check = .SealedAnnotation
+    expected.part_count = .Some(1)
+    expected.sealed_by = .Some(.OutputItemDone)
+    expect_range("$done$extra", expected)
+}
+
+test "range diagnostics distinguish an explicit zero size from unknown and preserve the first seal" {
+    let empty = r#"{"type":"message","id":"m","status":"completed","content":[]}"#
+    let done = item_done(0, empty)
+    let added = done.replace("output_item.done", "output_item.added")
+    let next = sse(r#"{"type":"response.content_part.added","item_id":"m","part":{"type":"output_text","text":"PRIVATE"}}"#)
+    let expected = TextRange {
+        event: .ContentPartAdded, check: .PartSnapshot, output_index: 0, output_source: .Inferred,
+        content_index: 0, content_source: .Inferred, part_count: .Some(0), sealed_by: .Some(.OutputItemAdded)
+    }
+    expect_range("$added$done$next", expected)
+    let note = sse(r#"{"type":"response.output_text.annotation.added","output_index":0}"#)
+    expected.event = .OutputTextAnnotationAdded
+    expected.check = .SealedAnnotation
+    expected.output_source = .Explicit
+    expect_range("$added$note", expected)
+    expected.event = .OutputItemAdded
+    expected.check = .PartSnapshot
+    let late = item_done(0, OK_MESSAGE).replace("output_item.done", "output_item.added")
+    expect_range("$added$late", expected)
+}
+
+test "first range failure survives draining but not a provider stop or HTTP error" {
+    let bad = "${item_done(0, OK_MESSAGE)}${annotation_at(1)}"
+    let later = sse(r#"{"type":"response.output_text.done","output_index":0,"content_index":3,"text":"PRIVATE"}"#)
+    let end = terminal(completed("$OK_MESSAGE,$CALL_ITEM"))
+    let expected = TextRange {
+        event: .OutputTextAnnotationAdded, check: .SealedAnnotation, output_index: 0, output_source: .Explicit,
+        content_index: 1, content_source: .Explicit, part_count: .Some(1), sealed_by: .Some(.OutputItemDone)
+    }
+    provide { std.sys.SystemProcess } {
+        let echo = std.sys.command("/usr/bin/cat")
+        // Normal finish_events rejection and early feed_events failure on a malformed UTF-8 line.
+        let broken = std.sys.argv_command(["/usr/bin/sh", "-c", "/usr/bin/cat; printf '\\377\\n200'"])
+        for (cmd, suffix) in [(echo.clone(), "200"), (broken, "")] {
+            let preview = ""
+            let reply = try stream_curl(cmd, "$bad$later$end$suffix") { delta => preview.push(delta) }
+            assert preview == "ok"
+            assert reply is .Err(f) && f.error == .InvalidResponse && f.text_range == .Some(expected)
+            assert !std.text.show(reply.err()).contains("PRIVATE")
+        }
+        let denied = try stream_curl(echo, "${bad}403") { _ => }
+        assert denied is .Err(f) && f.error is .Http { status: 403 } && f.text_range.is_none()
+        for stop in ["response.refusal.delta", "response.cancelled", "response.incomplete"] {
+            let raw = "$bad${sse("{\"type\":\"$stop\"}")}"
+            let events = Events {}
+            assert (try split_stream(mut events, raw)).is_err()
+            assert events.stream.text_range.is_none() && events.stream.position_reason.is_none()
+            let stopped = try stream_curl(echo, "${raw}200") { _ => }
+            assert stopped is .Err(f) && f.error is .Refused | .Incomplete && f.text_range.is_none()
+        }
+    }
+}
