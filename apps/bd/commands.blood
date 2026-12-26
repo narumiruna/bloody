@@ -56,6 +56,7 @@ priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs
         if std.text.is_whitespace(scalar) {
             end = at
             start = at + std.text.scalar_len(text.byte(at))
+            if scalar == '\r' && start < text.len() && text.byte(start) == '\n' { start += 1 }
             break
         }
     }
@@ -184,7 +185,11 @@ priv fn recall(mut app: App, older: bool) {
         }
     }
     let _ = app.editor.take()
-    app.editor.apply(.Text(app.sent[app.sent.len() - app.history_offset].clone()))
+    let saved = app.sent[app.sent.len() - app.history_offset]
+    // Pasting normalizes line endings. Recalling a skill must not change
+    // arguments originally supplied via -p.
+    if saved.starts_with(SKILL_PREFIX) { app.editor.text = saved.clone() }
+    else { app.editor.apply(.Text(saved.clone())) }
 }
 
 priv fn reset_recall(mut app: App) {

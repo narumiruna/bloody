@@ -173,6 +173,30 @@ test "the model receives one expansion; the picker, transcript and recall restor
     }
 }
 
+test "CRLF separates a startup skill from its arguments once, including after recall" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let args = "Explain\r\n  next  \n"
+        let command = "/skill:check\r\n$args"
+        let .Some(prompt) = initial_prompt(["-p", command.clone()]) else { assert false; return }
+        submit(mut app, prompt, false)
+        let .Message(first) = app.session.history[1] else { assert false; return }
+        let sent = first.content.clone()
+        assert sent.ends_with("</skill>\n\n$args")
+        schedule(mut app)
+        let _ = app.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        on_key(mut app, .Up)
+        assert app.editor.text == command
+        on_key(mut app, .Enter)
+        assert app.session.history[3] is .Message(repeated) && repeated.content == sent
+        assert expand_skill(app, "/skill:check\r\n\n more") is .Ok(text) && text.ends_with("</skill>\n\n\n more")
+    }
+}
+
 test "manual command indices exclude queue records and do not change plain message entries" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?

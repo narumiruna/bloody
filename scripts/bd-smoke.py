@@ -61,8 +61,9 @@ class Terminal:
         if cwd == "/mock/bundle-alias":
             sessions = self.root / "home/.bd/sessions"
             bundle = "/mock/home/store/guide"
+            # The private filesystem root is searchable but cannot be listed.
             mounts = ["--ro-bind", sessions, bundle + "/refs", "--ro-bind", sessions / "private.jsonl", bundle + "/file",
-                      "--ro-bind", self.root / "other", bundle + "/nested"]
+                      "--ro-bind", self.root / "other", bundle + "/nested", "--chmod", "0111", "/"]
         if cwd == "/mock/mounted/src":
             mounts = ["--bind", self.root / "home/skill-store/repo", "/mock/mounted"]
         if cwd == "/mock/aliases":
