@@ -107,6 +107,7 @@ test "reload replaces the skill catalog and invalidates an outstanding handoff; 
         defer pins.close()
         let path = "${app.dir}/settings.json"
         let guide = "${app.home}/.agents/skills/check/SKILL.md"
+        save_login(app.dir, app.settings, fake_key())?
         let long = std.text.repeat("user request ", 100)
         submit(mut app, long, false)
         schedule(mut app)
@@ -124,7 +125,6 @@ test "reload replaces the skill catalog and invalidates an outstanding handoff; 
         assert !app.transcript.contains("✓ Reloaded")
         assert app.skills.prompt().contains("Check a package") && !app.skills.prompt().contains("Fresh summary")
         write_private(path, std.json.encode(app.settings))?
-        save_login(app.dir, app.settings, fake_key())?
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Reload { .. }
         let cwd = app.cwd.clone()

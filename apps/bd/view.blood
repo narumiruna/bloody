@@ -295,7 +295,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/reload" => "Restart bd in place and keep this conversation"
         "/trust" => "Manage project skill trust"
         "/resume" => "Resume a saved conversation"
-        "/compact" => "Summarize conversation context"
+        "/compact" => "Summarize or recover oversized context"
         "/new" => "Start a new session"
         _ => ""
     }
@@ -415,7 +415,7 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
 }
 
 priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
-    if (app.screen is .TrustSkills || app.screen is .ConfirmShell) && (width != app.cols || height_hint != app.rows) {
+    if (app.screen is .TrustSkills || confirming(app.screen)) && (width != app.cols || height_hint != app.rows) {
         app.menu.index = 0
         if app.screen is .TrustSkills && width != app.cols { app.trust_offset = 0 }
     }
@@ -428,6 +428,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     if app.screen is .Help { out.push(help_page(app, cols, rows)); return out }
     if app.screen is .TrustSkills { out.push(trust_page(mut app, cols, rows)); return out }
     if app.screen is .ConfirmShell { out.push(shell_page(mut app, cols, rows)); return out }
+    if app.screen is .ConfirmRecovery { out.push(recovery_page(mut app, cols, rows)); return out }
     let cells = cols - 1
     let available = available_rows(rows)
     let top = rows + 1 - available

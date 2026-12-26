@@ -1,0 +1,125 @@
+namespace bd
+
+// History is append-only within an epoch. A new session, resume or change to
+// the leading instructions invalidates the epoch, even at the same length.
+@derive(Eq)
+priv struct RecoveryScope {
+    epoch: u64
+    generation: u64
+    length: u64
+    binding: Option<[u8; 32]>
+    settings: Settings
+}
+
+priv fn recovery_scope(app: App) -> RecoveryScope {
+    RecoveryScope { epoch: app.compact.epoch, generation: app.session.generation(), length: app.session.history.len(),
+        binding: app.binding, settings: app.settings.clone() }
+}
+
+priv struct LocalCheckpoint {
+    scope: RecoveryScope
+    checkpoint: agent.Checkpoint
+    results: u64
+}
+
+priv fn excerpt(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let marker = " [truncated]"
+    let end = text.floor_char_boundary(limit - marker.len())
+    "${text[..end]}$marker"
+}
+
+priv fn local_checkpoint(app: App, start: u64, boundary: u64) -> LocalCheckpoint {
+    let results: u64 = 0
+    for i in start..boundary {
+        if app.session.history[i] is .Output { .. } | .ImageOutput { .. } { results += 1 }
+    }
+    let summary = "Local recovery: incomplete history. $results tool results omitted. Outcomes may be unknown. Do not repeat actions."
+    if app.session.checkpoint is .Some(old) { summary.push("\nPrevious handoff:\n${excerpt(old.summary, 16384)}") }
+    // Keep the newest requests that fit, then restore chronological order.
+    let remaining = 32768 - summary.len()
+    let requests: Vec<str> = []
+    let i = boundary
+    while i > start {
+        i -= 1
+        if app.session.history[i] is .Message(msg) && msg.role == .User {
+            let prefix = "\nUser: "
+            if remaining < prefix.len() + 16 { break }
+            let text = display_prompt(msg.content, app.skill_commands.lookup(i), app.journal.attachments.lookup(i))
+            let part = excerpt(text, remaining - prefix.len())
+            remaining -= prefix.len() + part.len()
+            requests.push("$prefix$part")
+            if part.len() < text.len() { break }
+        }
+    }
+    while (try requests.pop()) is .Ok(request) { summary.push(request) }
+    let checkpoint = agent.Checkpoint { generation: app.session.generation() + 1, boundary, summary: move summary }
+    LocalCheckpoint { scope: recovery_scope(app), checkpoint: move checkpoint, results }
+}
+
+// Only try cuts around the last complete group, then the remaining messages.
+// A parallel group has all calls first and all results second.
+priv fn recovery_cuts(history: [ai.Item], start: u64) -> Vec<u64> {
+    let before = start
+    let after = start
+    let end = history.len()
+    if end > start && history[end - 1] is .Message(m) && m.role == .Developer && m.content == agent.STOP_NOTICE { end -= 1 }
+    for i in start..end {
+        if history[i] is .Call(_) && (i == start || !(history[i - 1] is .Call(_))) { before = i }
+        if history[i] is .Output { .. } | .ImageOutput { .. } { after = i + 1 }
+    }
+    let cuts: Vec<u64> = []
+    if before > start { cuts.push(before) }
+    if after > start { cuts.push(after) }
+    if end > after { cuts.push(end) }
+    move cuts
+}
+
+priv fn offer_recovery(mut app: App, model: ai.Model, start: u64, credential: Option<ai.Credential>) {
+    let tools = coding_agent.tools(app.settings.approval)
+    let effort = effective_thinking(app.settings)
+    let trial = app.session.clone()
+    for boundary in recovery_cuts(app.session.history, start) {
+        let candidate = local_checkpoint(app, start, boundary)
+        trial.checkpoint = app.session.checkpoint.clone()
+        if !trial.restore_checkpoint(candidate.checkpoint.clone()) { break }
+        let input = trial.context()
+        input.push(.Message(ai.Message { role: .User, content: std.text.repeat("x", 1024) }))
+        let tokens = ai.tool_tokens(tools) + agent.estimate(input)
+        if tokens + std.num.min(model.max_tokens, 16384) > model.context_window { continue }
+        if (try ai.check_fit(model, input, tools, effort, .Parallel, credential)).is_err() { continue }
+        app.compact.proposal = .Some(move candidate)
+        choose(mut app, .ConfirmRecovery, "Recover locally?", ["Cancel"], 0)
+        return
+    }
+    line(mut app, "  ! ", "Cannot safely reduce this conversation. The original context is unchanged.")
+}
+
+priv fn recovery_page(mut app: App, cols: u64, rows: u64) -> str {
+    let .Some(proposal) = app.compact.proposal else { return "" }
+    let cells = cols - 1
+    let details = wrap_words("Future requests will omit older details including ${proposal.results} tool results. Only excerpts of older prompts and any prior summary remain. The transcript stays intact. No model request or tool run.", cells)
+    if app.cols == 0 || app.rows == 0 || cols < 26 || rows < details.len() + 3 {
+        app.menu.labels = ["Cancel"]
+        app.menu.index = 0
+        return "\x1b[H${tui.label("Resize to review · Esc cancels", cells)}"
+    }
+    app.menu.labels = ["Cancel", "Recover"]
+    "\x1b[H${app.menu.render_with_details(cols, rows, details)}"
+}
+
+priv fn select_recovery(mut app: App, index: u64) needs { std.sys.Fs } {
+    let .Some(proposal) = app.compact.proposal.take() else { return }
+    if index != 1 || app.menu.labels.len() != 2 { return }
+    if proposal.scope != recovery_scope(app) || app.session.busy() || app.compact.active.is_some() ||
+        (try check_config(app)).is_err() || (saved_identity(app.dir, app.settings.provider) ?? .None) != app.binding ||
+        !app.session.restore_checkpoint(move proposal.checkpoint) {
+        return line(mut app, "  ! ", "Recovery cancelled. Check the conversation and login, then try /compact again.")
+    }
+    app.foreground = .Done
+    app.compact.measured = 0
+    app.compact.failures = 0
+    app.compact.retry_at = 0
+    update_percent(mut app)
+    line(mut app, "  ✓ ", "Context reduced locally. Older details omitted. Restate key constraints in your next message.")
+}

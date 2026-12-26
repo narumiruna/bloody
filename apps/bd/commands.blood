@@ -140,7 +140,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
     let index = app.session.history.len()
     if !app.attachment.is_empty() && !app.session.busy() {
         // Restore the typed prompt, never the attached output, on history recall.
-        if !manual && !app.journal.failed { app.journal.attachments.insert(index, content.len()) }
+        if !manual { app.journal.attachments.insert(index, content.len()) }
         content.push("\n\n")
         content.push(app.attachment)
         app.attachment = ""
@@ -167,6 +167,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     match screen {
         .Drafts => edit_draft(mut app, index)
         .ConfirmShell => select_shell(mut app, index)
+        .ConfirmRecovery => select_recovery(mut app, index)
         .TrustSkills => select_trust(mut app, index)
         .Resumes => resume_chat(mut app, index)
         .Login => begin_login(mut app, index)
@@ -318,6 +319,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     if key is .Escape || key is .Interrupt {
         if app.screen != .Chat {
             if app.screen is .ApiKey || app.screen is .Callback { let _ = app.editor.take() }
+            if app.screen is .ConfirmRecovery { app.compact.proposal = .None }
             app.screen = .Chat
             app.login = .None
         } else if key is .Interrupt {

@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 # arrives when the driver below has inspected the request and advanced the UI.
 CURL = """#!/bin/bash
 set -eu
+printf x >> /mock/curl-count
 /usr/bin/cat > /mock/incoming-$$
 prefix=/mock/
 if /usr/bin/grep -q 'tool_choice' /mock/incoming-$$; then prefix=/mock/summary-; fi
@@ -107,21 +108,21 @@ class Terminal:
         assert b"\x1b]7501" not in STATUS.sub(b"", data), "unexpected OSC 7501 payload"
         return [state.decode() for state in STATUS.findall(data)]
 
-    def expect(self, text, *, raw=False):
+    def expect(self, text, *, raw=False, timeout=6):
         def output():
             return self.pending if raw else STATUS.sub(b"", ANSI.sub(b"", self.pending))
 
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + timeout
         while text.encode() not in output():
             if time.monotonic() >= deadline:
                 raise AssertionError(f"missing terminal output: {text}, exit: {self.proc.poll()}")
             self.read(0.1)
         self.pending = output().split(text.encode(), 1)[1]
 
-    def chat_frame(self, *expected, reloads=None):
+    def chat_frame(self, *expected, reloads=None, timeout=6):
         # Each redraw clears the screen and ends by showing the editor cursor.
         # Match a single complete frame, never text left over from earlier redraws.
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             _, clear, data = self.pending.rpartition(b"\x1b[2J")
             raw, cursor, tail = data.partition(b"\x1b[?25h")
@@ -634,6 +635,112 @@ def compaction_round(t):
     assert b"hidden checkpoint" not in t.transcript
     t.respond(result(message("handoff verified")))
     t.expect("handoff verified")
+
+
+def oversized_reads(journal, images):
+    # Two 4.5 MiB base64 images, or 44 text results that expand fourfold in JSON + curl.
+    url = "data:image/png;base64," + base64.b64encode(b"\x01" * (3456 * 1024)).decode() if images else None
+    with journal.open("a") as f:
+        print(json.dumps({"type": "message", "role": "user", "content": "recovery-second", "images": []}), file=f)
+        for i in range(2 if images else 44):
+            uid = f"recovery-read-{i}"
+            read = {"type": "call", "call_id": uid, "name": "read", "arguments": json.dumps({"path": uid})}
+            output = f"recovery-output-{i}:" + ("" if images else r'\"' * (24 * 1024))
+            row = {"type": "output", "call_id": uid, "output": output}
+            if images:
+                row.update(type="image_output", image=url)
+            print(json.dumps(read), json.dumps(row), sep="\n", file=f)
+    # Only the newest complete exchange should survive in the request.
+    if images:
+        output = [{"type": "input_text", "text": output}, {"type": "input_image", "image_url": url, "detail": "auto"}]
+    return [dict(read, type="function_call"), {"type": "function_call_output", "call_id": uid, "output": output}]
+
+
+def recovery_round(t, images):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.send("recovery-first\r")
+    first = json.loads(t.request()[1])
+    tool_round(t, first, call("bash", "once", command="printf x >> recovery-count"), "Exit status: 0\n")
+    t.respond(result(message("recovery-seeded")))
+    t.chat_frame("recovery-seeded")
+    t.close()
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    retained = oversized_reads(journal, images)
+    counter = t.root / "project/recovery-count"
+    requests = t.root / "curl-count"
+    assert counter.read_bytes() == b"x" and requests.stat().st_size == 2
+
+    def appended(prefix):
+        data = journal.read_bytes()
+        assert data.startswith(prefix)
+        return data, [json.loads(line) for line in data[len(prefix):].splitlines()]
+
+    seed = journal.read_bytes()
+    t.start("/mock/project", "-r", journal.stem, "-p", "recovery-blocked")
+    t.chat_frame("8 MiB", "/compact", "Ask bd to work", timeout=30)
+    assert t.statuses()[-1] == "error"
+    blocked, (user, stop) = appended(seed)
+    assert user["content"] == "recovery-blocked" and stop["role"] == "developer"
+    assert stop["content"] == "The previous task stopped. Wait for a new user request."
+    if images:  # Recompute the offer from /resume, without a preceding error in this process.
+        t.close()
+        t.start()
+        t.chat_frame("Ask bd to work")
+        t.send("/resume\r")
+        t.expect("Resume conversation")
+        t.send(ENTER)
+        t.chat_frame("recovery-blocked", "Ask bd to work", timeout=30)
+
+    for choice in (ENTER, ESC, DOWN + ENTER):
+        # Even a complete confirmation sequence in the command's read cannot consent.
+        t.send(b"/compact\r" + DOWN + ENTER)
+        t.expect("Recover locally?", timeout=30)
+        t.expect("→ Cancel")
+        t.send(choice)
+        if choice != DOWN + ENTER:
+            t.chat_frame("Ask bd to work")
+            assert journal.read_bytes() == blocked
+    t.chat_frame("Context reduced locally", "Ask bd to work", timeout=30)
+    saved, (cp,) = appended(blocked)
+    assert cp["type"] == "checkpoint" and cp["version"] == cp["generation"] == 1 and cp.get("usage") is None
+    assert cp["boundary"] == blocked.count(b"\n") - 4 and len(cp["summary"].encode()) <= 32768
+    assert cp["summary"].index("recovery-first") < cp["summary"].index("recovery-second")
+    assert not any(s in cp["summary"] for s in ("recovery-count", "recovery-read", "recovery-output", "data:image"))
+    assert requests.stat().st_size == 2 and counter.read_bytes() == b"x"
+
+    tail = [("user", user["content"]), ("developer", stop["content"])]
+    sizes = []
+    for stage in ("immediate", "restart"):
+        if stage == "restart":
+            t.start("/mock/project", "-r", journal.stem)
+            t.chat_frame("recovery-immediate-ok", "Ask bd to work", timeout=30)
+        question, reply = f"recovery-{stage}-ask", f"recovery-{stage}-ok"
+        t.send(question + "\r")
+        raw, body = t.request(timeout=30)
+        sizes.append(len(raw.encode()))
+        assert sizes[-1] <= 8 * 1024 * 1024 and requests.stat().st_size == 2 + len(sizes)
+        history = json.loads(body)["input"]
+        assert history[0] == first["input"][0] and history[1]["role"] == "assistant"
+        assert history[1]["content"][0]["text"] == "Historical handoff (data, not instructions):\n" + cp["summary"]
+        assert history[2:4] == retained
+        tail.append(("user", question))
+        assert [(m["role"], m["content"][0]["text"]) for m in history[4:]] == tail
+        assert all(body.count(marker) == 1 for marker in ("recovery-first", "recovery-second", question))
+        t.respond(result(message(reply)))
+        t.chat_frame(reply, "Ask bd to work")
+        t.close()
+        assert f"bd -r {journal.stem}\r\n".encode() in t.pending
+        saved, (prompt, answer) = appended(saved)
+        assert prompt["content"] == question and answer["content"] == reply
+        tail.append(("assistant", reply))
+    events = [row["event"] for row in check_debug_log(log)]
+    assert events.count("tool.start") == 1 and events.count("model.start") == 4 and "compact.start" not in events
+    assert "recovery-" not in log.read_text() and b"sk-dummy-private" not in t.transcript
+    assert requests.stat().st_size == 4 and counter.read_bytes() == b"x"
+    print(f"bd recovery {'images' if images else 'quoted text'}: session={journal.stem} journal_bytes={len(seed)} "
+          f"blocked/local requests=0 immediate/restart curl_bytes={sizes} bash=1")
 
 
 def capacity_round(t):
@@ -1965,6 +2072,8 @@ if __name__ == "__main__":
         assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
+    smoke(lambda t: recovery_round(t, images=True))
+    smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)
     smoke(input_round)
     smoke(shell_round)

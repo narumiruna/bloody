@@ -39,6 +39,7 @@ priv struct Compaction {
     measured_at: u64 = 0
     measured: u64 = 0
     percent: u64 = 0
+    proposal: Option<LocalCheckpoint> = .None
 }
 
 priv fn invalidate_compaction(mut app: App) {
@@ -64,7 +65,9 @@ priv fn finish_compaction(mut app: App, move result: Summary) {
         line(mut app, "  ✓ ", "$message · $before% → ${app.compact.percent}%")
     } else if t.manual {
         if foreground { app.foreground = .Error }
-        line(mut app, "  ! ", "Could not compact context. The conversation is unchanged.")
+        let message = if result.failure is .Provider(.RequestTooLarge) { explain(.RequestTooLarge) }
+            else { "Could not compact context. The conversation is unchanged." }
+        line(mut app, "  ! ", message)
     } else {
         app.compact.failures += 1
         app.compact.retry_at = app.compact.now + app.compact.failures * 30_000_000_000
@@ -84,13 +87,14 @@ priv fn update_percent(mut app: App) {
     app.compact.percent = input_tokens(app) * 100 / model.context_window
 }
 
-priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens: u64, manual: bool) {
+priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens: u64, manual: bool,
+    credential: Option<ai.Credential> = .None) fails { ai.Error } {
     let prompt = ai.Item.Message(ai.Message { role: .Developer, content: coding_agent.handoff_prompt() })
-    if tokens + agent.estimate([prompt.clone()]) + 8192 > model.context_window { return }
     let effort = effective_thinking(app.settings)
     let frozen = input.clone()
-    frozen.push(move prompt)
-    if !ai.fits(model, frozen, coding_agent.tools(app.settings.approval), effort, .Disabled) { return }
+    frozen.push(prompt.clone())
+    ai.check_fit(model, frozen, coding_agent.tools(app.settings.approval), effort, .Disabled, credential)?
+    if tokens + agent.estimate([prompt]) + 8192 > model.context_window { return }
     app.compact.serial += 1
     let ticket = Ticket { epoch: app.compact.epoch, generation: app.session.generation(), manual,
         id: app.compact.serial, boundary: app.session.history.len(), binding: app.binding }
@@ -99,7 +103,12 @@ priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens
     app.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, approval: app.settings.approval })
 }
 
-priv fn manual_compact(mut app: App) {
+priv fn preflight_error(error: ai.Error) -> str {
+    if error is .InvalidResponse { return "Cannot send invalid conversation history." }
+    explain(error)
+}
+
+priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
     if app.compact.active.is_some() {
         line(mut app, "  ! ", "Compaction is already in progress.")
         return
@@ -119,9 +128,21 @@ priv fn manual_compact(mut app: App) {
     }
     let input = app.session.context()
     let tokens = input_tokens(app)
-    queue_summary(mut app, model, input, tokens, true)
+    // A worker can hit the final limit with unusually large headers. Recheck
+    // this exact context rather than remembering a failure across turns.
+    let login = bound_login(app.dir, model.provider, app.binding) catch {
+        e => return line(mut app, "  ! ", storage_message(e))
+    }
+    let credential = Option.Some(move login)
+    try {
+        ai.check_fit(model, input, coding_agent.tools(app.settings.approval), effective_thinking(app.settings), .Parallel, credential)?
+        queue_summary(mut app, model, input, tokens, true, credential)?
+    } catch {
+        ai.Error.RequestTooLarge => return offer_recovery(mut app, model, start, credential)
+        e => return line(mut app, "  ! ", preflight_error(e))
+    }
     if app.compact.active.is_none() {
-        line(mut app, "  ! ", "Cannot compact: the conversation exceeds the token or 8 MiB request limit.")
+        line(mut app, "  ! ", "Cannot compact: the conversation exceeds the token limit.")
     }
 }
 
@@ -133,19 +154,20 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     let threshold = app.settings.compaction_threshold
     app.compact.percent = tokens * 100 / window
     // Keep more headroom for a normal turn than for a bounded handoff.
-    let safe = tokens + std.num.min(model.max_tokens, 16384) <= window &&
-        ai.fits(model, input, coding_agent.tools(app.settings.approval), effort, .Parallel)
+    let fit = try ai.check_fit(model, input, coding_agent.tools(app.settings.approval), effort, .Parallel)
+    let safe = fit.is_ok() && tokens + std.num.min(model.max_tokens, 16384) <= window
     let enabled = threshold > 0 && app.compact.failures < 3 && app.compact.now >= app.compact.retry_at
-    if enabled && !app.compact.waiting && app.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
-        queue_summary(mut app, model, input, tokens, false)
+    if fit.is_ok() && enabled && !app.compact.waiting && app.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
+        queue_summary(mut app, model, input, tokens, false) ?? ()
     }
     if !safe {
         if app.compact.active.is_some() { app.compact.waiting = true; return }
+        if fit is .Err(error) { return stop(mut app, preflight_error(error)) }
         let reason = if threshold == 0 { "automatic compaction is disabled" }
             else if app.compact.failures >= 3 { "compaction failed three times; retries exhausted" }
             else if app.compact.now < app.compact.retry_at { "compaction failed and is in backoff" }
             else if app.compact.waiting { "the remaining context is still too large after compaction" }
-            else { "the complete snapshot exceeds the token or 8 MiB request limit" }
+            else { "the complete snapshot exceeds the token limit" }
         stop(mut app, "Cannot send request: $reason. Use /new to start a fresh conversation.")
         return
     }
@@ -154,15 +176,22 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     app.job = .Some(.Model { model: model.clone(), effort, input: move input, binding: app.binding, approval: app.settings.approval })
 }
 
-// Background work only borrows an existing login. Only foreground workers
-// may rotate single-use refresh tokens under the exclusive directory lock.
-priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
-    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+// Even an expired login can be measured locally without refreshing it.
+priv fn bound_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let auth = read_auth(directory_path(lock))?
     let saved = auth.remove(provider.id()) ?? fail .LoginRequired
     if binding != .Some(identity(saved)) { fail .LoginChanged }
+    saved
+}
+
+// Background work only borrows an existing login. Only foreground workers
+// may rotate single-use refresh tokens under the exclusive directory lock.
+priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let saved = bound_login(dir, provider, binding)?
     if saved.expired() { fail .LoginRequired }
     saved
 }

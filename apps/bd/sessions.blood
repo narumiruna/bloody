@@ -37,6 +37,13 @@ priv struct Journal {
     unsaved: Vec<QueueEvent> = []
 }
 
+// Reuse the same prompt for recall and local recovery, never the expanded
+// skill or the shell output attached to the model message.
+priv fn display_prompt(content: str, move command: Option<str>, attachment_at: Option<u64>) -> str {
+    if attachment_at is .Some(at) { return content[..at].clone() }
+    command ?? content.clone()
+}
+
 priv fn reset_session(mut app: App) {
     reset_drafts(mut app)
     invalidate_compaction(mut app)
@@ -134,7 +141,7 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
                 app.journal.results.pop_front()
             } else { .None }
             let index = app.journal.saved
-            let item = session_entry(app.session.history[index], info, app.skill_commands.lookup(index), app.journal.attachments.remove(index))
+            let item = session_entry(app.session.history[index], info, app.skill_commands.lookup(index), app.journal.attachments.lookup(index))
             app.journal.saved += 1
             std.json.encode(item)
         }
@@ -147,6 +154,8 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
             version: 1, generation: cp.generation, boundary: cp.boundary, summary: cp.summary.clone(), usage: cp.usage
         }
         let record = "${std.json.encode(entry)}\n"
+        // A checkpoint must not make a previously readable journal impossible to resume.
+        if app.journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
         std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
         app.journal.bytes += record.len()
         app.journal.generation = cp.generation
