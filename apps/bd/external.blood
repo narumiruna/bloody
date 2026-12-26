@@ -80,6 +80,9 @@ priv fn external_editor(mut app: App, mut terminal: tui.Terminal) -> bool
     let limit = std.num.max(STORAGE_LIMIT, app.editor.text.len())
     let .Some(text) = edited_text(path, file, limit) else { app.notice = "Invalid or replaced draft"; return true }
     app.notice = ""
-    if text != app.editor.text { app.editor.replace_range(0, app.editor.text.len(), text) }
+    if text != app.editor.text {
+        dismiss_completion(mut app)
+        app.editor.replace_range(0, app.editor.text.len(), text)
+    }
     true
 }

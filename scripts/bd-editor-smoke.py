@@ -150,6 +150,23 @@ def editor_round(t):
     t.close()
 
 
+def check_completion(t, *, handoff):
+    smoke["login_with_debug"](t)
+    (t.root / "project/guide.md").write_text("private file")
+    t.send("review @gui")
+    t.chat_frame("guide.md", "Enter inserts")
+    if handoff:
+        t.send(EDIT)
+        t.chat_frame("Cannot run editor", "guide.md")
+        t.send(smoke["ENTER"])
+    else:
+        t.send(EDIT + smoke["ENTER"])
+    t.chat_frame("review guide.md")
+    check_restored(t)
+    t.send(smoke["CLEAR"])
+    t.chat_frame("Ask bd to work")
+
+
 def failed_launch(t):
     start(t, EDITOR="/mock/missing")
     t.send(EDIT + b"\x1b[200~keep ")
@@ -166,6 +183,7 @@ def failed_launch(t):
     check_restored(t)
     t.send(b"\x03")
     t.chat_frame("Ask bd to work")
+    check_completion(t, handoff=True)
     t.close()
 
 
@@ -178,6 +196,7 @@ def unset_editor(t):
     check_restored(t)
     t.send(smoke["CLEAR"])
     t.chat_frame("Ask bd to work")
+    check_completion(t, handoff=False)
     t.close()
 
 
