@@ -1,14 +1,57 @@
-# CodeMode
+# bloody
 
-CodeMode lets your application pause a script at a tool call and resume it in another process **without repeating earlier calls**.
-
-The **worker** checks and runs a small subset of [Blood](https://github.com/anomalyco/blood) with Promise support. Your application is the **host**: it decides which tools the script can use and runs them. CodeMode is experimental, not a security sandbox.
-
-For the separate terminal coding agent, see the [bd guide](docs/bd.md). It explains how to use [Agent Skills](docs/bd.md#agent-skills) on demand or with `/skill:name`.
+`bd` is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood). Ask it to explore a codebase, edit files, or run tests. While it works, you can steer the current task or queue the next one.
 
 ## Quick start
 
-On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, and `prlimit` from util-linux. From the repository root, build the worker and example host, then run the [lookup script](examples/lookup.blood):
+On Linux, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
+
+The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./cli` and `./host`, see [Build the CodeMode worker and example host](#development).
+
+> [!WARNING]
+> `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
+
+Build and start `bd` from the repository root:
+
+```sh
+blood pkg fetch
+blood build bd.main
+./bd
+```
+
+1. Enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
+2. Enter `/model` to choose a model.
+3. Try a task in this repository:
+
+   > Trace `/model` from the command handler to the model picker. Show me the relevant files without changing them.
+
+`bd` works in the directory where you start it. To use it in another project, [install `bd` on your `PATH`](docs/bd.md) and run `bd` from that project.
+
+## Working with bd
+
+| Task | Action |
+| --- | --- |
+| Change direction while `bd` works | Type a correction and press **Enter**. |
+| Queue a follow-up while `bd` works | Type the task and press **Alt+Enter**. |
+| Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
+| Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
+| Stop the current task and discard queued messages | Press **Ctrl+C**. This does not undo changes. |
+| Continue a previous conversation | Enter `/resume` while idle. |
+| Start a fresh conversation | Enter `/new` while idle. |
+
+Type `/` at an idle prompt to browse commands. See the [bd guide](docs/bd.md) for keyboard shortcuts, settings, and [debug logging](docs/bd.md#debug-logging).
+
+## Development
+
+See the [development guide](docs/development.md) for workspace checks, integration tests, and release notes. The workspace also includes:
+
+- [AI library](docs/ai.md) — call OpenAI models, stream replies, and handle tool calls in a Blood application.
+- [CodeMode](docs/codemode.md) — pause a script at a tool call and resume it in another process without repeating earlier calls. This experimental interpreter is separate from `bd` and is not a security sandbox.
+
+<details>
+<summary>Build the CodeMode worker and example host</summary>
+
+Install `prlimit` from util-linux in addition to Blood and Clang. From the repository root, run:
 
 ```sh
 blood pkg fetch
@@ -17,45 +60,14 @@ blood build host.main
 ./host lookup
 ```
 
-The host prints `44`. Its `lookup` tool doubles the number it receives:
+The worker runs a subset of Blood with Promise support. The host decides which tools the script can call and runs them. In the [lookup example](docs/codemode.md#how-lookup-gets-44), the host replaces the worker during the second call. The new worker restores the first result from a snapshot and returns `44`.
 
-```blood
-let first = Tools.lookup(7)
-first + Tools.lookup(first + 1)
-```
+- [Run tools concurrently](docs/codemode.md#run-tools-concurrently) and reply out of order.
+- [Connect a host](docs/codemode.md#connect-a-host) over JSON Lines or embed the Blood library.
+- Check [script syntax and limits](docs/codemode.md#script-reference) or [build the worker for WASI](docs/codemode.md#run-the-cli-on-wasi).
 
-The first call returns `14`. When the worker requests `lookup(15)`, the host saves a **snapshot** of the script's state and stops the worker. A new worker restores `first` and the pending call, accepts the reply `30`, and returns `14 + 30`.
+</details>
 
-## Usage
+## License
 
-You can act as the host by sending one JSON object per line to `./cli`. This script requests two lookups at once. Supply the second result first:
-
-```sh
-./cli <<'JSON'
-{"op":"start","source":"Promise.all([Tools.lookup(7), Tools.lookup(9)])","allow":["lookup"]}
-{"op":"resume","id":2,"value":18}
-{"op":"resume","id":1,"value":14}
-JSON
-```
-
-The worker returns one response per line:
-
-| Status | What happened |
-| --- | --- |
-| `waiting` | The worker requests `lookup(7)` and `lookup(9)` with IDs `1` and `2`. |
-| `waiting` | The worker has saved `18`. Only ID `1` is still pending. |
-| `done` | `value` is `[14,18]`. `Promise.all` keeps the order of the calls, not the replies. |
-
-To replace the worker after either `waiting` response, send the latest `snapshot`, original `source`, and tool catalog to a fresh worker with [`restore`](docs/codemode.md#try-the-json-lines-protocol). It reports the pending IDs without requesting those tools again.
-
-## Documentation
-
-- [CodeMode examples](docs/codemode.md#examples) — follow a worker restart, filter documents, or query structured data.
-- [Host integration](docs/codemode.md#connect-a-host) — use JSON Lines or embed the Blood library, save sessions, and protect snapshots.
-- [Script reference](docs/codemode.md#script-reference) — check syntax, Promise methods, errors, and resource limits.
-- [WASI](docs/codemode.md#run-the-cli-on-wasi) — build and test the WebAssembly worker.
-- [AI library](docs/ai.md) — call OpenAI models from a Blood application.
-
-## Contributing and license
-
-See the [development guide](docs/development.md) for workspace checks, integration tests, and release notes. CodeMode uses the [MIT license](LICENSE).
+[MIT](LICENSE)
