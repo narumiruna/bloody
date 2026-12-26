@@ -79,53 +79,82 @@ priv fn header(app: App, cells: u64) -> str {
     "\x1b[H$color$text$RESET"
 }
 
-priv fn footer(app: App, cells: u64) -> str {
+// Keep actions whole. Add model information only after the required hints fit.
+priv fn action_bar(info: str, left: str, choices: [str], cells: u64) -> str {
+    let width = std.text.str_width(left)
+    let gap: u64 = if left.is_empty() { 0 } else { 2 }
+    for keys in choices {
+        let size = std.text.str_width(keys)
+        if cells < width + gap + size { continue }
+        let full = if left.is_empty() { info.clone() } else { "$info  ·  $left" }
+        if cells >= std.text.str_width(full) + size + 2 { return bar(full, keys, cells) }
+        return "$left${std.text.repeat(" ", cells - width - size)}$keys"
+    }
+    ""
+}
+
+priv fn suggestion_footer(info: str, busy: bool, queue: str, cells: u64) -> str {
+    let arrows = if queue.is_empty() { "↑↓" } else { "$queue  ↑↓" }
+    if !busy {
+        let keys = action_bar(info, arrows, ["Enter runs · Esc cancel", "Enter runs · Esc", "Enter runs"], cells)
+        if !keys.is_empty() { return keys }
+        return tui.label("Enter runs", cells)
+    }
+    let keys = action_bar(info, arrows, [
+        "Enter fills · Esc cancel · Ctrl+C stop"
+        "Enter fills · Esc cancel · ^C stop"
+        "Enter fills · Esc · ^C stop"
+        "Enter fills Esc ^C stop"
+    ], cells)
+    if !keys.is_empty() { return keys }
+    let compact = action_bar(info, queue, ["Enter fills · ^C stop", "Enter fills ^C", "^C stop", "^C"], cells)
+    if compact.is_empty() { tui.label("^C stop", cells) } else { move compact }
+}
+
+priv fn footer(app: App, cells: u64, progress_visible: bool = true) -> str {
     let info = status(app)
     if app.screen != .Chat { return tui.label(info, cells) }
-    let thinking = "Thinking: ${thinking_name(effective_thinking(app.settings))}"
+    let busy = app.session.busy()
+    let queue = if app.session.queued() > 0 { "${app.session.queued()} queued" } else { "" }
+    if suggesting(app) { return suggestion_footer(info, busy, queue, cells) }
     let toggle = if app.transcript.details() { "Ctrl+O collapse" } else { "Ctrl+O details" }
-    if app.transcript.scrolled() && !suggesting(app) && cells >= 60 {
+    if app.transcript.scrolled() && cells >= 60 {
         let n = app.transcript.pending()
         let latest = if n == 1 { "↓ 1 update · End" } else if n > 0 { "↓ $n updates · End" } else { "End ↓ latest" }
-        let keys = if app.session.busy() { "$toggle  ·  Ctrl+C stop" } else { toggle.clone() }
+        let keys = if busy { "$toggle  ·  Ctrl+C stop" } else { toggle.clone() }
         return bar(latest, keys, cells)
     }
-    if app.session.busy() {
-        let progress = "Working…  ·  $info"
-        let short = "Working…  ·  $thinking"
-        let queue = if app.session.queued() > 0 { "${app.session.queued()} queued" } else { "" }
-        let prefix = if queue.is_empty() { "" } else { "$queue  ·  " }
-        let compact = "${prefix}Ctrl+C stop"
-        let shortcut = if suggesting(app) { "Run when idle" } else { toggle.clone() }
-        let tools = "$prefix$shortcut  ·  Ctrl+C stop"
-        let hints = if suggesting(app) { "${prefix}↑↓ move  ·  Esc cancel  ·  $shortcut  ·  Ctrl+C stop" }
-            else if blocked_command(app, app.editor.text) { tools.clone() }
-            else { "${prefix}Alt+Enter queue  ·  $toggle  ·  Ctrl+C stop" }
-        for keys in [hints, tools.clone()] {
-            for left in [progress.clone(), short.clone(), "Working…"] {
-                if cells >= std.text.str_width(left) + std.text.str_width(keys) + 2 { return bar(left, keys, cells) }
-            }
+    if busy {
+        let left = if progress_visible { queue.clone() } else if queue.is_empty() { "Busy" } else { "Busy  $queue" }
+        let keys = if blocked_command(app, app.editor.text) {
+            action_bar(info, left, ["$toggle  ·  Ctrl+C stop", "Ctrl+C stop", "^C stop", "^C"], cells)
+        } else {
+            action_bar(info, left, [
+                "$toggle  ·  Alt+Enter queue  ·  Ctrl+C stop"
+                "Alt+Enter queue  ·  Ctrl+C stop"
+                "Alt+Enter queue  Ctrl+C stop"
+                "Alt+Enter queue  ^C stop"
+                "Ctrl+C stop"
+                "^C stop"
+                "^C"
+            ], cells)
         }
-        let left = if app.session.queued() > 0 { queue.clone() } else { "Working…" }
-        let narrow = "$left  $shortcut  Ctrl+C stop"
-        if cells >= std.text.str_width(narrow) { return narrow }
-        let minimal = "$left $shortcut Ctrl+C stop"
-        if cells >= std.text.str_width(minimal) { return minimal }
-        if cells >= std.text.str_width(compact) + 10 { return bar("Working…", compact, cells) }
-        return tui.label("Ctrl+C stop $queue", cells)
+        if !keys.is_empty() { return keys }
+        if !progress_visible && cells >= std.text.str_width("Busy ^C") { return "Busy ^C" }
+        return tui.label("^C stop", cells)
     }
     if app.binding.is_some() && cells < std.text.str_width(info) {
-        if !app.transcript.is_empty() && !suggesting(app) && cells >= std.text.str_width(toggle) + 3 {
+        let thinking = "Thinking: ${thinking_name(effective_thinking(app.settings))}"
+        if !app.transcript.is_empty() && cells >= std.text.str_width(toggle) + 3 {
             return bar(thinking, toggle, cells)
         }
         return bar(app.settings.model, thinking, cells)
     }
-    if app.transcript.scrolled() && !suggesting(app) { return bar(info, "End ↓ latest", cells) }
-    let keys = if suggesting(app) { "↑↓ move  ·  Tab complete  ·  Enter select  ·  Esc cancel" }
-        else if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
+    if app.transcript.scrolled() { return bar(info, "End ↓ latest", cells) }
+    let keys = if app.transcript.is_empty() { "/ commands  ·  Ctrl+D exit" }
         else { "PgUp/PgDn scroll  ·  ${toggle}  ·  / commands" }
     if cells < std.text.str_width(info) + std.text.str_width(keys) + 2 {
-        if !suggesting(app) && !app.transcript.is_empty() { return bar(info, toggle, cells) }
+        if !app.transcript.is_empty() { return bar(info, toggle, cells) }
         return tui.label(info, cells)
     }
     bar(info, keys, cells)
@@ -347,7 +376,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${row + extra + 1};1H${app.accent}╰$rule╯$RESET")
     }
     if count > 0 { out.push(suggestions(app, suggestion_top, count, cells)) }
-    if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells)}$RESET") }
+    if controls == 2 { out.push("\x1b[${rows};1H$DIM${footer(app, cells, top > 1 || app.progress_row > 0)}$RESET") }
     let hidden = app.screen != .Chat
     let hint = if hidden { "Esc cancel" }
         else if count > 0 { suggestion_hint(app, count, cells, framed) }

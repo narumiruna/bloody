@@ -99,7 +99,8 @@ priv fn load_skills(mut app: App, pins: coding_agent.SkillPins) needs { std.sys.
         app.lifecycle = .Running
         update_percent(mut app)
         complete(mut app)
-        line(mut app, "  reload  ", "Settings reloaded. Approval: ${approval_name(app.settings.approval)} · Debug: ${debug_name(app.settings.debug)}")
+        let debug = if app.settings.debug { "on" } else { "off" }
+        line(mut app, "", "✓ Reloaded · Conversation kept\n  Settings + skills · ${approval_name(app.settings.approval)} · Debug $debug")
     }
 }
 
