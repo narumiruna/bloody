@@ -17,6 +17,7 @@ priv enum StorageError {
     LoginChanged
     StorageUnavailable
     DraftTooLarge
+    HistoryChanged
     StorageBusy
 }
 

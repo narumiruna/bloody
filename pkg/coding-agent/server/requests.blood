@@ -26,6 +26,7 @@ priv fn live_error(error: StorageError) -> protocol.Error {
     match error {
         .StorageBusy => .Busy
         .DraftTooLarge => .TooLarge
+        .HistoryChanged => .StaleRevision
         .ConfigChanged | .ApprovalChanged | .McpChanged | .LoginChanged => .ProjectMismatch
         _ => .StorageError
     }
@@ -56,8 +57,7 @@ priv fn resume_live(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exe
     } else {
         if !eligible { fail .RuntimeGone }
         if root.review_required { fail .RecoveryRequired }
-        if request.revision.is_some() { fail .StaleRevision }
-        load_current(mut root, mut ids, ctx, request.session_id, true) catch { e => fail live_error(e) }
+        load_current(mut root, mut ids, ctx, request.session_id, true, request.revision) catch { e => fail live_error(e) }
     }
     subscribe(mut root, subscription_key(key), Subscriber { client, eligible, restored: loaded.is_none() }, ctx.cwd, now, mut frames)?
 }
@@ -72,11 +72,7 @@ priv fn execute_switch(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: 
     flush_root(mut root, mut frames)
     let job = begin_switch(mut root, mut ids, target, move action) catch { e => fail live_error(e) }
     let result = try run_context_switch(mut job, ctx, expected)
-    let stale = job.stale_resume
-    let change = finish_switch(mut root, move job, move result) catch {
-        StorageError.ConfigChanged if stale => fail .StaleRevision
-        e => fail live_error(e)
-    }
+    let change = finish_switch(mut root, move job, move result) catch { e => fail live_error(e) }
     if !same_activation(change.previous, change.current) {
         let record = tree_record(root.tree, change.current.agent_id) ?? fail .Internal
         let agent = published_agent(root.tree, record)

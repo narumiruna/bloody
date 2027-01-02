@@ -110,7 +110,7 @@ priv fn publish_copy(lease: DaemonLease, locks: RecoveryLocks, local: std.os.Fd,
     let path = "${directory_path(folder)?}/$next.jsonl"
     let stage = std.sys.AtomicFile.create(path, 0o600) ?? fail .StorageUnavailable
     let (tmp, fd) = std.sys.AtomicFile.into_parts(move stage)
-    defer discard_image_stage(tmp, move fd)
+    defer discard_file_stage(tmp, move fd)
     journal_owner(fd)?
     check_private(std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable)?
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageBusy

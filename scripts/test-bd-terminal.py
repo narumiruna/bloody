@@ -905,7 +905,8 @@ def check_tool_frames(tty):
 
 def shared_inputs(shared):
     with command_chat(shared, writes=True) as (tty, router, journal):
-        for prefix, marker in [('!!', 'private'), ('!', 'attached')]:
+        local_only = 'private-shell-probe-41'
+        for prefix, marker in [('!!', local_only), ('!', 'attached')]:
             tty.send(f"{prefix}printf 'local-%s' {marker}\r")
             mode = 'Terminal only' if prefix == '!!' else 'Share with next message'
             tty.chat_frame('Run Bash?', '→ Cancel', mode)
@@ -916,7 +917,7 @@ def shared_inputs(shared):
         request = chat_reply(tty, router, 'explained.')
         payload = request['messages'][-1]['content']
         assert payload.startswith('explain\n\nUser-provided Bash data') and payload.count('local-attached') == 1
-        assert 'private' not in payload and 'local-private' not in json.dumps(request)
+        assert local_only not in payload and local_only not in json.dumps(request)
         tty.chat_frame('explained.')
         tty.send('work\r')
         tty.chat_frame('Esc stop')
@@ -928,17 +929,18 @@ def shared_inputs(shared):
         tty.chat_frame('Editing Follow-up', 'Enter queue', 'Esc back')
         tty.send(' more\r')
         tty.chat_frame('Follow-up  follow more', '1 queued', 'draft')
-        assert chat_reply(tty, router, 'first done')['messages'][-1]['content'] == 'work'
+        work = chat_reply(tty, router, 'first done')
+        assert work['messages'][-1]['content'] == 'work' and local_only not in json.dumps(work)
         final = chat_reply(tty, router, 'next done')
         assert final['messages'][-1]['content'] == 'follow more'
-        assert json.dumps(final).count('local-attached') == 1 and 'local-private' not in json.dumps(final)
+        assert json.dumps(final).count('local-attached') == 1 and local_only not in json.dumps(final)
         tty.chat_frame('next done', 'draft')
         tty.send('!')
         tty.chat_frame('draf!t')
         tty.send(b'\x03')
         text = journal.read_text()
         records = [json.loads(line) for line in text.splitlines()]
-        assert text.count('local-attached') == 1 and 'private' not in text
+        assert text.count('local-attached') == 1 and local_only not in text
         assert [r['content'] for r in records if r.get('role') == 'user'] == [PROMPT, payload, 'work', 'follow more']
         if shared:
             assert [r['queue_id'] for r in records if r['type'] == 'queued'] == [1, 2]

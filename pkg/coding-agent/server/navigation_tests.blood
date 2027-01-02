@@ -142,6 +142,36 @@ test "navigation validates the current grant, subscription, journal and agent be
     }
 }
 
+test "a pinned resume can load an unchanged current session in a resident tree but never a newer journal" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, "before")?
+            let earlier = saved_revision(root.owners[0].runtime.journal, root.tree.sessions[0])?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "after")?
+            let key = root.owners[0].runtime.key.clone()
+            let current = saved_revision(root.owners[0].runtime.journal, root.tree.sessions[0])?
+            assert earlier != current
+            let child = child_session(mut root, mut ids, key, false, "resident")?
+            let peer = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            attach_owner(mut root, peer, 10)?
+            assert claim_controller(mut root, 10)
+            evict_idle(mut root, 0)?
+            let frames: Vec<DeliveryFrame> = []
+            let project = protocol.Project { cwd: ctx.cwd.clone(), dev: ctx.id.dev, inode: ctx.id.low, env: [], no_mcp: true }
+            let request = protocol.Resume { session_id: key.session_id.clone(), project: .Some(project), revision: .Some(earlier) }
+            assert (try resume_live(mut root, mut ids, ctx, 11, request, 1, mut frames)) is .Err(.StaleRevision)
+            assert root.loads.is_empty() && root.owners.len() == 1 && root.owners[0].runtime.key == peer && frames.is_empty()
+            request.revision = .Some(current)
+            let selected = try resume_live(mut root, mut ids, ctx, 11, request, 2, mut frames)
+            assert selected.is_ok()
+            let .Ok(snapshot) = selected else { fail protocol.Error.InvalidResponse }
+            assert snapshot.session_id == key.session_id && snapshot.runtime_id != key.runtime_id
+            assert snapshot.control.controller == .Some(10) && root.owners.len() == 2 && root.owners[1].subscribers.contains(11)
+            assert root.owners[1].runtime.session.history.len() == 5
+        }?
+    }
+}
+
 test "navigation bounds and masks labels without including attachments, skill expansions or tool results" {
     let (_, text) = history_fixture(history_journal(4), [
         .Message { role: .User, content: "expanded skill", skill_command: .Some("/skill:check"), images: [] }
