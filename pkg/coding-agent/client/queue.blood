@@ -1,0 +1,80 @@
+namespace coding_agent
+
+priv fn withdraw_drafts(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    -> protocol.QueueReport needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let command = next_command(state, target)?
+    let slot = view_slot(state, target.session_id)?
+    let generation = state.sessions[slot].generation
+    let run_id = state.sessions[slot].snapshot.run_id ?? fail .StaleRun
+    let .Queue(report) = client_inspect(mut client, mut state, target, .Queue)? else { fail .InvalidResponse }
+    if report.run_id != run_id || state.sessions[slot].snapshot.run_id != .Some(run_id) { fail .StaleRun }
+    if report.drafts.is_empty() { return move report }
+    let ids = [draft.queue_id for draft in report.drafts]
+    if !protocol.valid_queue_ids(ids) { fail .InvalidResponse }
+    for draft in report.drafts {
+        if draft.text.trim().is_empty() || !catalog_visible(draft.text) { fail .InvalidResponse }
+    }
+    let epoch = command.command_id.control_epoch
+    let request = protocol.RunTarget { command, run_id, queue_ids: .Some(move ids) }
+    let receipt = issue_command(mut client, mut state, .RunWithdraw(move request))?
+    match receipt.outcome {
+        .Pending => fail .OutcomeUnknown
+        .Rejected { error } => fail error
+        .Accepted { run_id: .Some(id) } if id == run_id => {}
+        _ => fail .InvalidResponse
+    }
+    let current = view_target(state, target.session_id)?
+    if current.runtime_id != target.runtime_id || state.sessions[slot].generation != generation { fail .StaleBinding }
+    if current.control.controller != .Some(state.client_id) || current.control.control_epoch != epoch { fail .StaleEpoch }
+    move report
+}
+
+priv fn client_take_queue(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if app.chat.screen != .Chat || app.chat.editing_follow.is_some() { return }
+    let slot = view_slot(state, target.session_id)?
+    let snap = state.sessions[slot].snapshot
+    if !state.parity || !state.extended || snap.control.controller != .Some(state.client_id) || snap.queue.is_empty() {
+        if !app.chat.drafts.is_empty() { draft_menu(mut app, 0) }
+        else if !state.parity || !state.extended { app.chat.notice = "Queue retrieval unavailable on this daemon." }
+        else if snap.control.controller != .Some(state.client_id) { app.chat.notice = "Only the controller can retrieve queued messages." }
+        else { app.chat.notice = "No queued messages to retrieve." }
+        return
+    }
+    if app.chat.remote_id != target.session_id || app.chat.remote_runtime != target.runtime_id ||
+        app.chat.remote_revision != snap.revision || app.chat.remote_generation != state.sessions[slot].generation {
+        app.chat.notice = "Session changed. Check the queue again."
+        return
+    }
+    let report = withdraw_drafts(mut client, mut state, target) catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+        error => {
+            if client.failed { fail error }
+            app.chat.notice = client_rejection(state, error)
+            return
+        }
+    }
+    for draft in move report.drafts {
+        app.chat.drafts.push(agent.QueuedInput {
+            queue_id: draft.queue_id, text: move draft.text, follow: draft.follow_up, literal: draft.literal
+        })
+    }
+    draft_menu(mut app, 0)
+    if report.withheld > 0 { app.chat.notice = "Redacted messages remain queued." }
+}
+
+priv fn recover_queue_drafts(mut chat: Chat, mut session: SessionView) {
+    while (try chat.drafts.pop()) is .Ok(draft) {
+        let editor = if chat.editing_follow.is_some() && chat.drafts.len() == chat.draft_index {
+            chat.editing_follow = .None
+            std.mem.replace(mut chat.editor, std.mem.replace(mut chat.parked, tui.Editor.new()))
+        } else {
+            let saved = tui.Editor.new()
+            saved.text = move draft.text
+            move saved
+        }
+        if editor.text.is_empty() { continue }
+        editor.protect_literal()
+        session.recovered.push(move editor)
+    }
+}

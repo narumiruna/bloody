@@ -1,0 +1,195 @@
+namespace coding_agent
+
+priv struct CardEntry {
+    item: u64
+    head: u64
+    call: str
+}
+
+priv struct CardLoad {
+    item: u64
+    revision: u64
+    call: str
+    pages: HistoryPages = HistoryPages {}
+    data: str = ""
+}
+
+priv struct RemoteCards {
+    epoch: u64 = 0
+    items: Vec<CardEntry> = []
+    bodies: Map<u64, ToolBody> = Map.new()
+    failed: Set<u64> = Set.new()
+    loading: Option<CardLoad> = .None
+    dirty: bool = false
+    heads: Map<u64, u64> = Map.new()
+    saved: SavedView = SavedView {}
+}
+
+priv fn card_grant(state: ConversationView, session: SessionView) -> Option<protocol.CardRead> {
+    let s = session.snapshot
+    if !state.parity || state.client_id == 0 || session.status != .Live || s.storage != .Healthy ||
+        s.control.controller != .Some(state.client_id) || s.control.control_epoch == 0 ||
+        s.agent.current_session_id != s.session_id || s.agent.closed { return .None }
+    .Some(protocol.CardRead { runtime_id: s.runtime_id.clone(), revision: s.revision, control_epoch: s.control.control_epoch })
+}
+
+priv fn purge_private_tab(mut chat: Chat, mut state: ConversationView) {
+    let i = view_slot(state, chat.remote_id) ?? return
+    let s = state.sessions[i]
+    if card_grant(state, s) is .Some(grant) && grant.runtime_id == chat.remote_runtime &&
+        (chat.remote_cards.epoch == 0 || grant.control_epoch == chat.remote_cards.epoch) { return }
+    if chat.remote_preview { chat.transcript.dismiss_preview(); chat.remote_preview = false }
+    chat.remote_context = .None
+    if chat.shell_access.is_some() {
+        chat.attachment = ""
+        chat.shell_access = .None
+        if chat.screen == .ConfirmShell { chat.screen = .Chat }
+    }
+    if chat.remote_cards.epoch == 0 { return }
+    client_finish_recall(mut chat, mut state.sessions[i])
+    chat.history_offset = 0
+    save_position(mut chat)
+    let saved = std.mem.replace(mut chat.remote_cards.saved, SavedView {})
+    if state.sessions[i].snapshot.control.controller != .Some(state.client_id) ||
+        state.sessions[i].snapshot.control.control_epoch != chat.remote_cards.epoch { saved.reports.clear() }
+    chat.remote_cards = RemoteCards { saved }
+    chat.transcript = tui.Transcript.new()
+    chat.streaming.clear()
+    chat.remote_rows = 0
+    chat.remote_generation = 0
+    chat.remote_runtime = ""
+    chat.sent.clear()
+    chat.literal_sent.clear()
+}
+
+priv fn purge_private_tabs(mut app: App, mut state: ConversationView) {
+    purge_private_tab(mut app.chat, mut state)
+    for chat in mut app.peers { purge_private_tab(mut chat, mut state) }
+}
+
+priv fn card_activity(card: ToolCard) -> Activity {
+    let call = ai.Call { call_id: card.call_id.clone(), name: card.name.clone(), arguments: "{}" }
+    let a = activity(call, .Yolo)
+    a.literal = card.literal.clone()
+    a.summary = card.summary.clone()
+    a.action = card.action.clone()
+    a.target = card.target.clone()
+    a.flags = card.flags.clone()
+    a.stats = card.stats.clone()
+    a.duration_ms = card.duration_ms
+    move a
+}
+
+priv fn render_body(mut transcript: tui.Transcript, card: ToolCard, body: ToolBody, approval: Approval) {
+    let call = ai.Call { call_id: card.call_id.clone(), name: card.name.clone(), arguments: body.arguments.clone() }
+    let a = activity(call, approval)
+    if call.name == "bash" && a.summary.is_empty() {
+        a = activity(call, if approval == .Auto { .Yolo } else { .Auto })
+    }
+    a.duration_ms = card.duration_ms
+    let blocks: Vec<ai.ToolBlock> = []
+    for part in body.blocks {
+        if part is .Text { text } { blocks.push(.Text(text.clone())) }
+    }
+    let extra: Vec<tui.ToolPart> = []
+    if card.status.is_none() { extra.push(.Heading("status unknown")) }
+    if card.truncated { extra.push(.Heading("output truncated")) }
+    if a.tool == "CodeMode" {
+        for dialect in [codemode.host.Dialect.Script, .Blood] {
+            if guest_source(call, approval, dialect) is .Some(source) {
+                extra.push(.Code(move source.code))
+                break
+            }
+        }
+    } else if a.tool is "MCP" | "Tool search" | "Unknown tool" | "Imagegen" {
+        extra.push(.Heading("Arguments"))
+        extra.push(.Code(body.arguments.clone()))
+    }
+    if !body.image.is_empty() && !body.output.contains(body.image) { extra.push(.Heading(body.image.clone())) }
+    let output = if body.output.is_empty() && body.image.is_empty() && blocks.is_empty() { "(no output)" } else { body.output.clone() }
+    let _ = completed(mut transcript, a, output, card.status ?? .Ok, card.truncated, blocks, .None, false, move extra, card.status.is_none())
+}
+
+priv fn client_card(mut chat: Chat, item: u64, card: ToolCard, approval: Approval) {
+    let cards = chat.remote_cards
+    if !card.restricted && cards.bodies.get_view(item) is .Some(body) && body.call_id == card.call_id {
+        render_body(mut chat.transcript, card, body, approval)
+    } else {
+        let failed = cards.failed.contains(item)
+        let message = if card.restricted { "Details restricted" } else if failed { "Could not load details" } else { "Loading details…" }
+        let a = card_activity(card)
+        let _ = completed(mut chat.transcript, a, "", card.status ?? .Ok, card.truncated, [], .None, true,
+            [.Heading(message)], card.status.is_none())
+    }
+    if !card.restricted {
+        chat.remote_cards.items.push(CardEntry { item, head: chat.transcript.latest_entry(), call: card.call_id.clone() })
+    }
+}
+
+priv fn next_card(chat: Chat) -> Option<CardLoad> {
+    let cards = chat.remote_cards
+    let pick: Option<u64> = .None
+    for i in 0..cards.items.len() {
+        let entry = cards.items[i]
+        if cards.bodies.contains(entry.item) || cards.failed.contains(entry.item) || !chat.transcript.entry_expanded(entry.head) { continue }
+        if chat.transcript.entry_visible(entry.head) { pick = .Some(i); break }
+    }
+    let index = pick ?? return .None
+    let entry = cards.items[index]
+    .Some(CardLoad { item: entry.item, call: entry.call.clone(), revision: chat.remote_revision })
+}
+
+priv fn append_card_page(mut pending: CardLoad, page: protocol.Page) -> Option<ToolBody> fails { protocol.Error } {
+    if page.revision != pending.revision { fail .StaleCursor }
+    if page.rows.len() != 1 { fail .InvalidResponse }
+    let row = page.rows[0]
+    if row.item_id != pending.item || row.offset != pending.data.len() || row.total_bytes > SESSION_LIMIT ||
+        row.offset > row.total_bytes || row.data.len() > row.total_bytes - row.offset || row.data.len() > 64 * 1024 ||
+        (page.next is .Some(n) && n.item_id != pending.item) { fail .InvalidResponse }
+    advance_history_page(mut pending.pages, page)?
+    pending.data.push(row.data)
+    if page.next.is_some() { return .None }
+    let body = std.json.decode<ToolBody>(pending.data) ?? fail .InvalidResponse
+    if body.call_id != pending.call { fail .InvalidResponse }
+    .Some(move body)
+}
+
+priv fn client_card_page(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if !app.remote_controller || !state.parity || app.chat.screen != .Chat || app.chat.remote_cards.items.is_empty() { return false }
+    let i = view_slot(state, target.session_id)?
+    let grant = card_grant(state, state.sessions[i]) ?? return false
+    if !state.sessions[i].history_done || grant.control_epoch != app.chat.remote_cards.epoch ||
+        grant.revision != app.chat.remote_revision || grant.runtime_id != app.chat.remote_runtime { return false }
+    let pending = app.chat.remote_cards.loading.take() ?? next_card(app.chat) ?? return false
+    if pending.revision != grant.revision { return true }
+    let index = app.chat.remote_cards.items.find_index { entry => entry.item == pending.item } ?? return true
+    let head = app.chat.remote_cards.items[index].head
+    if !app.chat.transcript.entry_expanded(head) || !app.chat.transcript.entry_visible(head) { return true }
+    let item = pending.item
+    let request = protocol.Read {
+        session_id: target.session_id.clone(), cursor: pending.pages.cursor
+        cards: .Some(protocol.CardRead { item_id: .Some(item), ..grant.clone() })
+    }
+    let result = conversation_rpc(mut client, mut state, .SessionRead(move request)) catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+        error => {
+            if client.failed { fail error }
+            if error is .StaleRevision | .StaleEpoch | .NotController | .RuntimeGone {
+                state.sessions[i].status = .OutOfSync
+                return true
+            }
+            let _ = app.chat.remote_cards.failed.insert(item)
+            app.chat.remote_cards.dirty = true
+            return true
+        }
+    }
+    if card_grant(state, state.sessions[i]) != .Some(grant.clone()) ||
+        state.sessions[i].generation != app.chat.remote_generation || state.selected != .Some(target.session_id.clone()) { return true }
+    let .Page(page) = move result else { fail .InvalidResponse }
+    let body = append_card_page(mut pending, page)?
+    if move body is .Some(value) { app.chat.remote_cards.bodies.insert(item, move value) }
+    else { app.chat.remote_cards.loading = .Some(move pending); return true }
+    app.chat.remote_cards.dirty = true
+    true
+}

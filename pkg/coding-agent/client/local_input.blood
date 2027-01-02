@@ -1,0 +1,137 @@
+namespace coding_agent
+
+priv const LOCAL_INPUT_CHANGED: str = "Session or project changed. Cancelled."
+
+priv fn client_input_context(state: ConversationView, project: protocol.Project, target: protocol.Subscription, shell: bool)
+    -> bool needs { std.sys.Fs } {
+    let snap = view_target(state, target.session_id) ?? return false
+    snap.runtime_id == target.runtime_id && snap.storage == .Healthy && (!shell || snap.agent.writer) &&
+        snap.queue.is_empty() && snap.decisions.is_empty() && snap.turn_id.is_none() && snap.partial.is_empty() &&
+        snap.preview_cursor.is_none() && client_project_matches(project, snap, false, ".")
+}
+
+priv fn client_input_access(mut app: App, state: ConversationView, project: protocol.Project, target: protocol.Subscription, shell: bool)
+    -> Option<AccountAccess> needs { std.sys.Fs } {
+    if !state.parity { app.chat.notice = "Unavailable on this daemon. Check bd daemon status and restart when safe." }
+    else if !app.remote_controller { app.chat.notice = "Only the controller can use this shortcut." }
+    else if app.chat.editing_follow.is_some() { app.chat.notice = DRAFT_COMMAND.clone() }
+    else if shell && !app.chat.writer { app.chat.notice = READ_ONLY_SHELL.clone() }
+    else if polling(app) { app.chat.notice = BUSY_COMMAND.clone() }
+    else if client_input_context(state, project, target, shell) && client_model_access(app, state, target) is .Some(access) {
+        return .Some(move access)
+    } else { app.chat.notice = LOCAL_INPUT_CHANGED.clone() }
+    .None
+}
+
+priv fn client_shell_review(mut app: App, state: ConversationView, project: protocol.Project, target: protocol.Subscription)
+    needs { std.sys.Fs } {
+    let access = client_input_access(mut app, state, project, target, true)
+    if access.is_none() { return }
+    if !app.chat.attachment.is_empty() && app.chat.shell_access != access {
+        app.chat.notice = "Esc to detach shell output from an earlier session."
+        return
+    }
+    confirm_shell(mut app)
+    if app.chat.screen == .ConfirmShell { app.chat.shell_access = move access }
+}
+
+priv fn client_input_guard(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
+    access: Option<AccountAccess>, cwd: std.os.Fd, shell: bool, confirm: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, protocol.Error } {
+    let .Some(grant) = access else { return false }
+    conversation_heartbeat(mut client, mut state)?
+    if !client_model_guard(mut client, mut state, access, confirm)? { return false }
+    if !confirm { return true }
+    let id = std.sys.FileId { dev: project.dev, low: project.inode }
+    client_input_context(state, project, grant.target, shell) && (try check_project(cwd, project.cwd, id)).is_ok()
+}
+
+priv fn client_local_input(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    project: protocol.Project, target: protocol.Subscription, cwd: std.os.Fd, key: tui.Key, pending: [tui.Key]) -> bool
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error, StorageError } {
+    let shell = app.chat.screen == .ConfirmShell && key is .Enter
+    if !shell && !(app.chat.screen == .Chat && key is .Shortcut("codex_voice")) { return false }
+    defer terminal.discard_partial_paste()
+    if shell {
+        app.chat.screen = .Chat
+        for next in pending {
+            if next is .Eof { app.lifecycle = .Quit; return true }
+            if next is .Escape | .Interrupt { return true }
+        }
+        if app.menu.index != 1 || app.menu.labels.len() != 2 || !shell_input(app.chat.editor.text) || literal_input(app) { return true }
+    } else {
+        request_voice(mut app)
+        if !app.dictate { return true }
+        check_voice_start(mut app, mut terminal, pending)?
+        if !std.mem.replace(mut app.dictate, false) { return true }
+    }
+    let access = client_input_access(mut app, state, project, target, shell)
+    if access.is_none() { return true }
+    if (shell && access != app.chat.shell_access) || !client_input_guard(mut client, mut state, project, access, cwd, shell, true)? {
+        app.chat.notice = LOCAL_INPUT_CHANGED.clone()
+        return true
+    }
+    if shell {
+        let draft = std.mem.replace(mut app.chat.draft, tui.Editor.new())
+        select_shell(mut app, 1)
+        app.chat.editor = move draft
+        guarded_shell(mut app, mut terminal, cwd) { confirm =>
+            client_input_guard(mut client, mut state, project, access, cwd, true, confirm)?
+        }?
+    } else {
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let io: Option<std.sys.IoError> = .None
+        let failure: Option<protocol.Error> = .None
+        guarded_voice(mut app, mut terminal, gate) { confirm =>
+            client_input_guard(mut client, mut state, project, access, cwd, false, confirm) catch {
+                std.sys.IoError { kind, path } => { io = .Some(std.sys.io(kind, path)); false }
+                e => { failure = .Some(e); false }
+            }
+        }?
+        if io is .Some(e) { fail e }
+        if failure is .Some(e) { fail e }
+    }
+    true
+}
+
+priv fn client_shell_send(mut app: App, mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
+    target: protocol.Subscription, mut editor: tui.Editor) -> bool
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    if !state.parity || editor.literal { return false }
+    let text = terminal_command(editor)
+    let skill = text.starts_with(SKILL_PREFIX)
+    if (text.starts_with("/") && !skill) || text.starts_with("@") || text.starts_with("!") { return false }
+    if text.starts_with("\\") && bang_prefix(text) {
+        editor.text = text[1..].clone()
+        editor.literal = true
+    }
+    if app.chat.attachment.is_empty() { return false }
+    if polling(app) { fail protocol.Error.Busy }
+    let access = client_model_access(app, state, target)
+    if access.is_none() || access != app.chat.shell_access || !view_target(state, target.session_id)?.agent.writer {
+        app.chat.attachment = ""
+        fail protocol.Error.StaleBinding
+    }
+    let command = next_command(state, target)?
+    let method = if skill { client_skill_method(state, target, project, command, terminal_command(editor).to_owned(), false)? }
+        else { client_project_start(state, target, project, false, command.command_id.counter, editor.text)? }
+    let .RunStart(submit) = move method else { fail protocol.Error.InvalidParams }
+    submit.attachment_at = .Some(submit.text.len())
+    submit.text.push("\n\n")
+    submit.text.push(app.chat.attachment)
+    let receipt = issue_command(mut client, mut state, .RunStart(move submit)) catch {
+        e => {
+            if state.uncertain.is_some() { app.chat.attachment = "" }
+            fail e
+        }
+    }
+    if receipt.outcome is .Rejected { error } {
+        if error is .StorageError | .OutcomeUnknown { app.chat.attachment = "" }
+        fail error
+    }
+    app.chat.attachment = ""
+    if !(receipt.outcome is .Accepted { run_id: .Some(_) }) { fail protocol.Error.OutcomeUnknown }
+    true
+}

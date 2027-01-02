@@ -1,0 +1,116 @@
+namespace coding_agent
+
+test "shared dictation respects remapping, rejects observers and cancels pending Enter before opening any recorder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (app, state, target, project) = local_input_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let cwd = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move cwd)
+        app.chat.editor.apply(.Text("draft"))
+        app.keys = parse_keys(r#"{"codex_voice":"Ctrl+R"}"#, false)?
+        let key = bound_key(app, .Shortcut("Ctrl+R"))
+        assert key is .Shortcut("codex_voice") && bound_key(app, .Shortcut("F8")) is .Shortcut("")
+        provide { std.sys.Stdio.Capture, std.sys.Poll.Test, McpMenuTty, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test } {
+            let fd = std.os.Fd.virtual(0) ?? { assert false; return }
+            let terminal = tui.Terminal.open(move fd)?
+            defer terminal.close()
+            assert client_local_input(mut app, mut terminal, mut client, mut state, project, target, cwd, key, [.Enter])?
+            assert app.voice_enter && !app.dictate && app.chat.notice.contains("cancelled")
+            assert after_dictation(mut app, [.Enter, .Enter], "").is_empty()
+            app.remote_controller = false
+            assert client_local_input(mut app, mut terminal, mut client, mut state, project, target, cwd, key, [])?
+            assert app.chat.notice.contains("controller") && !app.dictate
+            app.remote_controller = true
+            app.peers.push(Chat { id: 2, remote_active: true })
+            assert client_local_input(mut app, mut terminal, mut client, mut state, project, target, cwd, key, [])?
+            assert app.chat.notice == BUSY_COMMAND && !app.dictate
+            assert voice_microphone(mut app) is .Err(message) && message.contains("Install ffmpeg")
+        }
+        assert app.chat.editor.text == "draft" && app.remote_submit.is_none() && app.remote_command.is_empty()
+        assert client.next_id == 1 && std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "fake shared audio waits for consent, inserts one undoable literal edit and consumes held Enter" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, McpMenuTty } {
+        provide { LocalInputPoll } {
+            let app = sample_app()
+            app.shared = true
+            app.chat.editor.apply(.Text("左右"))
+            app.chat.editor.apply(.Home)
+            let events = std.sync.Channel.new<VoiceEvent>(3)
+            defer std.sync.Channel.release(move events)
+            let control = std.sync.Channel.new<VoiceAction>(2)
+            defer std.sync.Channel.release(move control)
+            let fd = std.os.Fd.virtual(0) ?? { assert false; return }
+            let terminal = tui.Terminal.open(move fd)?
+            defer terminal.close()
+            let _ = events.try_send(.Recording)
+            let _ = events.try_send(.Confirm)
+            let step = 0u64
+            let result = voice_dialog(mut app, mut terminal, events, control, || true) { confirm =>
+                step += 1
+                if step == 1 { std.sys.Stdio.Capture.feed_text("\x1b[19~") }
+                if step == 2 { std.sys.Stdio.Capture.feed_text("\r") }
+                if step == 3 {
+                    assert confirm && control.try_recv() is .Ok(.Stop)
+                    let _ = events.try_send(.Text("!!spoken"))
+                }
+                step <= 4
+            }?
+            assert result is .Ok && step == 4 && control.try_recv() is .Ok(.Send) && control.try_recv().is_err()
+            assert app.chat.editor.text == "!!spoken左右" && literal_input(app) && app.chat.editor.position() == 8
+            assert app.remote_submit.is_none() && app.local_shell.is_empty() && app.chat.journal.unsaved.is_empty()
+            assert app.chat.sent.is_empty() && app.chat.transcript.is_empty() && app.voice_enter
+            assert after_dictation(mut app, [.Enter, .Enter], "Enter").is_empty() && !app.voice_enter
+            app.chat.editor.apply(.Undo)
+            assert app.chat.editor.text == "左右" && !literal_input(app)
+        }
+    }
+}
+
+test "fake shared audio discards cancellation, late results, failures and tab switches without touching either draft" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, McpMenuTty } {
+        provide { LocalInputPoll } {
+            for reason in ["cancel", "tab", "failure", "control", "account", "unsolicited"] {
+                let app = sample_app()
+                app.shared = true
+                app.chat.editor.apply(.Text("draft"))
+                app.peers.push(Chat { id: 2, name: "peer" })
+                app.peers[0].editor.apply(.Text("other"))
+                let events = std.sync.Channel.new<VoiceEvent>(2)
+                defer std.sync.Channel.release(move events)
+                let control = std.sync.Channel.new<VoiceAction>(1)
+                defer std.sync.Channel.release(move control)
+                let fd = std.os.Fd.virtual(0) ?? { assert false; return }
+                let terminal = tui.Terminal.open(move fd)?
+                defer terminal.close()
+                let _ = events.try_send(.Recording)
+                if reason == "failure" { let _ = events.try_send(.Failure("Synthetic recorder failure")) }
+                else if reason != "account" && reason != "control" { let _ = events.try_send(.Text("discard this")) }
+                let step = 0u64
+                let result = voice_dialog(mut app, mut terminal, events, control, || reason != "account") { _ =>
+                    step += 1
+                    if step == 1 {
+                        if reason == "cancel" { std.sys.Stdio.Capture.feed_text("\x03") }
+                        if reason == "tab" { std.sys.Stdio.Capture.feed_text("\r\x1b[50:64;195:1u") }
+                        if reason is "account" | "control" { std.sys.Stdio.Capture.feed_text("\r") }
+                    }
+                    if step == 2 && reason is "account" | "control" { let _ = events.try_send(.Text("discard this")) }
+                    step <= 3 && !(reason == "control" && step == 3)
+                }?
+                if reason == "failure" { assert result is .ToolError && app.chat.transcript.contains("Synthetic recorder failure") }
+                else if reason == "account" { assert result is .StorageError }
+                else { assert result is .Cancelled }
+                if reason is "control" | "account" { assert control.try_recv() is .Ok(.Send) }
+                else { assert control.try_recv().is_err() }
+                if reason == "tab" { assert app.remote_command == "/agent use peer" } else { assert app.remote_command.is_empty() }
+                assert app.chat.id == ROOT_ID && app.chat.editor.text == "draft" && app.peers[0].editor.text == "other"
+                assert app.remote_submit.is_none() && app.chat.sent.is_empty() && !app.chat.transcript.contains("discard this")
+            }
+        }
+    }
+}

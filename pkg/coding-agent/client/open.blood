@@ -30,7 +30,7 @@ priv fn refresh_session(mut client: DaemonClient, mut state: ConversationView, t
     }
     for preview in [false, true] {
         conversation_history(mut client, mut state, target.session_id, preview) catch {
-            protocol.Error.StaleCursor => {
+            protocol.Error.StaleCursor | protocol.Error.StaleRevision | protocol.Error.StaleEpoch | protocol.Error.NotController => {
                 let _ = conversation_rpc(mut client, mut state, .SessionReconnect(target.clone()))?
                 conversation_history(mut client, mut state, target.session_id, false)?
                 conversation_history(mut client, mut state, target.session_id, true)?

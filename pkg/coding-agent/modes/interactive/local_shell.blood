@@ -40,6 +40,11 @@ priv fn shell_literal(command: str) -> str {
 }
 
 priv fn shell_page(mut app: App, cols: u64, rows: u64) -> str {
+    if !shell_input(app.chat.editor.text) || literal_input(app) {
+        app.menu.labels = ["Cancel"]
+        app.menu.index = 0
+        return "\x1b[H${tui.label("Draft changed · Esc cancels", cols - 1)}"
+    }
     let command = shell_literal(shell_command(app.chat.editor.text))
     let cells = cols - 1
     // Reserve title, sharing mode and both choices. A fallback size when the
@@ -91,8 +96,15 @@ priv fn finish_shell(mut app: App, text: str, result: ToolResult) {
 priv fn run_shell(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, StorageError } {
-    check_config(app)?
+    guarded_shell(mut app, mut terminal, project) { _ => true }?
+}
+
+@inline
+priv fn guarded_shell(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd, permitted: |bool| -> bool fails E)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, StorageError, E } {
     let text = std.mem.take(mut app.local_shell)
+    check_config(app)?
     app.chat.startup_notices = false
     app.chat.working = "Running Bash"
     report_status(mut app)
@@ -105,15 +117,16 @@ priv fn run_shell(mut app: App, mut terminal: tui.Terminal, project: std.os.Fd)
         let worker = fork { let _ = replies.try_send(execute_shell(text, project)) }
         defer worker.cancel()
         loop {
-            if replies.try_recv() is .Ok(result) {
-                finish_shell(mut app, text, result)
-                break
-            }
             let keys = terminal.read(true)?
-            if keys.contains(.Eof) || keys.contains(.Escape) {
+            let result = replies.try_recv()
+            if keys.contains(.Eof) || keys.contains(.Escape) || keys.contains(.Interrupt) || !permitted(result.is_ok())? {
                 if keys.contains(.Eof) { app.lifecycle = .Quit }
                 app.chat.foreground = .Idle
                 line(mut app, "  ! ", "Bash stopped. Changes were not undone.")
+                break
+            }
+            if result is .Ok(output) {
+                finish_shell(mut app, text, output)
                 break
             }
             let (cols, rows) = terminal.size()

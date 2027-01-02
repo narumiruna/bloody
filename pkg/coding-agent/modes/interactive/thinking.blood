@@ -105,7 +105,7 @@ priv fn thinking_command(mut app: App, arg: str) needs { std.sys.Fs } {
     let saved = load_settings(app.dir) catch {
         e => return thinking_feedback(mut app, "Cannot load defaults. ${storage_message(e)}", true)
     }
-    app.picker = ModelPicker {}
+    app.picker = ModelPicker { observed: picker_default(app, .Thinking, saved) }
     let index: u64 = 0
     for i in 0..efforts.len() {
         let level = efforts[i]

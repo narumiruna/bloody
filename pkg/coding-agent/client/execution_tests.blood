@@ -1,0 +1,184 @@
+namespace coding_agent
+
+priv fn execution_app() -> App {
+    let app = sample_app()
+    app.shared = true
+    app.parity = true
+    app.chat.remote_id = "s"
+    move app
+}
+
+priv fn execution_report(s: protocol.Snapshot) -> protocol.ExecutionReport {
+    protocol.ExecutionReport {
+        subscription: protocol.Subscription { session_id: s.session_id.clone(), runtime_id: s.runtime_id.clone() }
+        revision: s.revision, control_epoch: s.control.control_epoch, event_seq: s.event_seq, run_id: s.run_id, turn_id: s.turn_id
+        context: .Some(protocol.ExecutionContext { percent: 47, threshold: 60, phase: .Idle })
+    }
+}
+
+priv fn execution_wire(id: u64, report: protocol.ExecutionReport) -> str fails { protocol.Error } {
+    let frame = protocol.encode_response(id, .Inspection(.Execution(report.clone())))?
+    "$frame\n"
+}
+
+test "controller reconnect restores a parallel preview, retires finished slots without events and preserves the next stream" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let state = ConversationView { client_id: 1, extended: true, parity: true }
+            view_snapshot(mut state, streaming_fixture())?
+            view_select(mut state, "s")?
+            let target = view_reconnect(state, "s")?
+            view_disconnect(mut state)
+            state.client_id = 2
+            let snapshot = streaming_fixture()
+            snapshot.control.controller = .Some(2)
+            snapshot.control.control_epoch += 1
+            let report = execution_report(snapshot)
+            report.tools = [
+                protocol.RunningTool { operation_id: 11, call_id: "a", label: "Read", literal: "Read   one" }
+                protocol.RunningTool { operation_id: 11, call_id: "b", label: "Read", literal: "Read   two" }
+            ]
+            view_snapshot(mut state, move snapshot)?
+            assert state.sessions[0].tools.is_empty() && state.sessions[0].generation == 2
+            let app = execution_app()
+            std.sys.Net.send(peer, execution_wire(1, report)?)?
+            client_execution(mut client, mut state, target)?
+            client_present(mut app, mut state.sessions[0], true)
+            assert app.chat.working == "Running 2 tools" && app.chat.remote_context == report.context
+            let collapsed = plain_screen(app.chat.transcript.render(100, 24))
+            assert collapsed.contains("one") && collapsed.contains("two")
+            app.chat.transcript.toggle_tools()
+            client_present(mut app, mut state.sessions[0], true)
+            let expanded = plain_screen(app.chat.transcript.render(100, 24))
+            assert expanded.split("one").len() == 2 && expanded.split("two").len() == 2
+            std.sys.Clock.Test.advance(std.time.nanos(249_999_999))
+            client_execution(mut client, mut state, target)?
+            assert client.next_id == 2
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            let _ = report.tools.try_remove(0)
+            std.sys.Net.send(peer, execution_wire(2, report)?)?
+            client_execution(mut client, mut state, target)?
+            client_present(mut app, mut state.sessions[0], true)
+            assert app.chat.working == "Running Read" && app.chat.transcript.contains("two") && !app.chat.transcript.contains("one")
+            let done = protocol.ToolEnd { event: client_event(8), run_id: 5, turn_id: 1, operation_id: 11, call_id: "b", failed: false }
+            assert view_notify(mut state, .ToolCompleted(move done)) == .Applied
+            client_present(mut app, mut state.sessions[0], true)
+            assert !app.chat.remote_preview && !app.chat.transcript.contains("two")
+            report.event_seq = 8
+            report.tools[0].call_id = "c"
+            report.tools[0].literal = "Read   three"
+            std.sys.Net.send(peer, execution_wire(3, report)?)?
+            client_execution(mut client, mut state, target)?
+            client_present(mut app, mut state.sessions[0], true)
+            assert app.chat.transcript.contains("three")
+            assert view_notify(mut state, .TurnCompleted(protocol.TurnEvent { event: client_event(9), run_id: 5, turn_id: 1 })) == .Applied
+            assert view_notify(mut state, .TurnStarted(protocol.TurnEvent { event: client_event(10), run_id: 5, turn_id: 2 })) == .Applied
+            let delta = protocol.Delta { event: client_event(11), run_id: 5, turn_id: 2, text: "next stream" }
+            assert view_notify(mut state, .MessageDelta(move delta)) == .Applied
+            client_present(mut app, mut state.sessions[0], true)
+            assert !app.chat.remote_preview && !app.chat.transcript.contains("three") && app.chat.transcript.contains("next stream")
+        }
+    }
+}
+
+test "execution inspection ignores stale or cross-session replies and never requests private state as observer or legacy client" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1, extended: true }
+        view_snapshot(mut state, streaming_fixture())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        client_execution(mut client, mut state, target)?
+        assert client.next_id == 1
+        state.parity = true
+        let current = execution_report(state.sessions[0].snapshot)
+        for mismatch in ["session", "runtime", "revision", "event", "control", "run", "turn"] {
+            let report = current.clone()
+            match mismatch {
+                "session" => report.subscription.session_id = "other"
+                "runtime" => report.subscription.runtime_id = "previous"
+                "revision" => report.revision += 1
+                "event" => report.event_seq -= 1
+                "control" => report.control_epoch += 1
+                "run" => report.run_id = .Some(77)
+                _ => report.turn_id = .Some(77)
+            }
+            std.sys.Net.send(peer, execution_wire(client.next_id, report)?)?
+            client_execution(mut client, mut state, target)?
+            assert state.sessions[0].execution.report.is_none() && !client.failed
+        }
+        let control = protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+        let event = protocol.encode_notification(.ControlChanged(protocol.ControlChange { event: client_event(8), control }))?
+        std.sys.Net.send(peer, "$event\n${execution_wire(client.next_id, current)?}")?
+        client_execution(mut client, mut state, target)?
+        assert state.sessions[0].snapshot.control.controller == .Some(2) && state.sessions[0].execution.report.is_none()
+        let before = client.next_id
+        client_execution(mut client, mut state, target)?
+        assert client.next_id == before && state.sessions[0].counter == 0 && state.uncertain.is_none()
+    }
+}
+
+test "remote status distinguishes retry deadline, approval, compaction, stopping and a recovered failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        let app = execution_app()
+        let state = ConversationView { client_id: 1, extended: true, parity: true }
+        let snap = streaming_fixture()
+        snap.activity = .Waiting
+        let report = execution_report(snap)
+        report.retry_after_ns = .Some(2_000_000_000)
+        report.failure = .Some(.Network)
+        view_snapshot(mut state, snap.clone())?
+        state.sessions[0].execution = ClientExecution { report: .Some(report.clone()), sampled_at: std.sys.Clock.now() }
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.working == "Retry in 2s · Network error"
+        std.sys.Clock.Test.advance(std.time.nanos(1_999_999_999))
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.working == "Retry in 1s · Network error"
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.working == "Retrying · Network error"
+        let decision = protocol.Decision { decision_id: 1, operation_id: 3, run_id: 5, reason: "check", allowed: [.Allow, .Deny] }
+        state.sessions[0].snapshot.decisions.push(move decision)
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.working == "Waiting for approval"
+        state.sessions[0].snapshot.activity = .Cancelling
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.working == "Stopping"
+        for phase in [protocol.CompactionPhase.Waiting, .Manual] {
+            snap.activity = if phase == .Manual { .Running } else { .Waiting }
+            snap.turn_id = .None
+            let compact = execution_report(snap)
+            compact.context = .Some(protocol.ExecutionContext { percent: 95, threshold: 60, phase })
+            view_snapshot(mut state, snap.clone())?
+            state.sessions[0].execution = ClientExecution { report: .Some(move compact) }
+            client_present(mut app, mut state.sessions[0], true)
+            assert app.chat.working == if phase == .Manual { "Compacting" } else { "Waiting for compaction" }
+            assert plain_screen(header(app, 110)).contains("Context 95% · Compacting")
+        }
+        view_snapshot(mut state, view_fixture())?
+        let cases: Vec<(protocol.ExecutionFailure, str)> = [
+            (.Network, "connection"), (.RateLimit, "Wait"), (.Authentication, "/login"), (.Storage, "/recover")
+            (.Configuration, "/reload"), (.Model, "/model"), (.Context, "/compact"), (.Compaction, "/compact")
+            (.Cancelled, "Cancelled"), (.Unknown, "/session")
+        ]
+        for (failure, hint) in cases {
+            let failed = execution_report(state.sessions[0].snapshot)
+            failed.failure = .Some(failure)
+            state.sessions[0].execution = ClientExecution { report: .Some(move failed) }
+            client_present(mut app, mut state.sessions[0], true)
+            assert state.sessions[0].completion.is_none() && app.remote_hint.contains(hint)
+            assert app.remote_hint.contains("/login") == (failure == .Authentication)
+        }
+        client_present(mut app, mut state.sessions[0], false)
+        assert app.chat.remote_context.is_none() && app.remote_hint.contains("Read only")
+    }
+}

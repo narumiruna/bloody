@@ -13,6 +13,7 @@ priv fn terminal_line(mut page: tui.Frame, row: u64, cols: u64, text: str) {
 priv fn client_review(mut app: App, mut terminal: tui.Terminal, snap: protocol.Snapshot, controller: bool) -> bool
     needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     let (cols, rows) = terminal.size()
+    if app.chat.editing_follow.is_some() { finish_draft(mut app, false) }
     app.chat.screen = .Chat
     dismiss_completion(mut app)
     app.cols = cols
@@ -22,7 +23,7 @@ priv fn client_review(mut app: App, mut terminal: tui.Terminal, snap: protocol.S
     if rows >= 5 && cols >= 5 {
         let role = if controller { "controller" } else { "observer" }
         terminal_line(mut page, 1, cols, "◆ bd · Review request")
-        terminal_line(mut page, 2, cols, "${snap.agent.name} · $role · waiting")
+        terminal_line(mut page, 2, cols, "${snap.agent.name} · $role · waiting for approval")
         for j in 0..request.len() { terminal_line(mut page, j + 4, cols, request[j]) }
         if request.is_empty() { terminal_line(mut page, 3, cols, "Full review unavailable. Enlarge the window or deny.") }
         let id = review_label(snap, snap.decisions[0])
@@ -95,12 +96,16 @@ priv fn terminal_interrupt(mut client: DaemonClient, mut state: ConversationView
 }
 
 priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
-    target: protocol.Subscription, editor: tui.Editor, follow: bool, visible: bool, mut notice: str) -> protocol.Subscription
+    target: protocol.Subscription, editor: tui.Editor, follow: bool, visible: bool, mut notice: str, selected: Option<protocol.Session> = .None) -> protocol.Subscription
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     let text = terminal_command(editor)
     if text.starts_with("/resume ") {
         let id = text[8..].trim()
         if !valid_session_id(id) { fail .InvalidParams }
+        if selected is .Some(session) {
+            if session.session_id != id { fail .StaleBinding }
+            return select_resume(mut client, mut state, project, target, session)?
+        }
         let .Sessions(list) = conversation_rpc(mut client, mut state, .SessionList)? else { fail .InvalidResponse }
         let i = list.sessions.find_index { s => s.session_id == id } ?? fail .NotFound
         let slot = view_slot(state, target.session_id)?
@@ -115,7 +120,7 @@ priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, p
         return open_conversation(mut client, mut state, Options { resume: .Some(id.clone()) }, project)?
     }
     if text.starts_with("/agent use ") || text.starts_with("/agent stop ") || text.starts_with("@") {
-        return terminal_route(mut client, mut state, project, target, text)?
+        return terminal_route(mut client, mut state, project, target, text, follow)?
     }
     let snapshot = view_target(state, target.session_id)?
     let root = snapshot.agent.root_agent_id.clone()
@@ -147,13 +152,19 @@ priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, p
         else if text == "/agent close" { .AgentClose(command) }
         else if text.starts_with("/recover ") { terminal_storage(snapshot, move command, text)? }
         else if text.starts_with("/allow ") || text.starts_with("/deny ") { terminal_decision(state, target, text, visible)? }
+        else if text.starts_with(SKILL_PREFIX) { client_skill_method(state, target, project, command, text.to_owned(), follow)? }
         else if text.starts_with("/") { .SessionAction(protocol.SessionAction { command, action: terminal_action(text.to_owned())? }) }
         else if text.starts_with("!") || text.starts_with("@") || skill_credentials(editor.text) { fail .InvalidParams }
         else if snapshot.run_id is .Some(run_id) {
             let input = protocol.Input { command, run_id, text: editor.text.clone() }
+            if editor.literal && state.parity { input.addressed = .Some(follow) }
             if follow { .RunEnqueue(input) } else { .RunSteer(input) }
         }
-        else { client_project_start(state, target, project, false, command.command_id.counter, editor.text)? }
+        else {
+            let .RunStart(submit) = client_project_start(state, target, project, false, command.command_id.counter, editor.text)? else { fail .InvalidParams }
+            if editor.literal && state.parity { submit.addressed = .Some(false) }
+            .RunStart(move submit)
+        }
     let receipt = issue_command(mut client, mut state, method)?
     if receipt.outcome is .Rejected { error } { fail error }
     if receipt.outcome is .Switched { .. } { return follow_switch(mut client, mut state, receipt)? }
@@ -188,11 +199,16 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
     defer client_save_drafts(app, mut state)
     defer { app.lifecycle = .Quit; report_status(mut app) }
     app.extended = state.extended
+    app.parity = state.parity
     let pending: Vec<tui.Key> = []
     while app.lifecycle is .Running {
         conversation_heartbeat(mut client, mut state)?
         terminal_events(mut client, mut state, target)?
+        purge_private_tabs(mut app, mut state)
         client_tabs(mut app, mut client, mut state, target)?
+        client_execution(mut client, mut state, target)?
+        client_skills(mut app, mut client, mut state, target)?
+        purge_private_tabs(mut app, mut state)
         let i = view_slot(state, target.session_id)?
         let control = state.sessions[i].snapshot.control.controller == .Some(state.client_id)
         client_present(mut app, mut state.sessions[i], control)
@@ -202,9 +218,15 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
         let review = !state.sessions[i].snapshot.decisions.is_empty()
         let visible = if review { client_review(mut app, mut terminal, state.sessions[i].snapshot, control)? }
             else { render(mut app, mut terminal)?; false }
+        let loading = if review || !pending.is_empty() { false } else { client_card_page(mut app, mut client, mut state, target)? }
+        if loading {
+            if pending.is_empty() { pending = terminal.read_timeout(0)? }
+            continue
+        }
         let busy = app.chat.remote_active || app.paths.pending
         let keys = if pending.is_empty() { client_read_keys(mut app, mut terminal, busy, review)? }
             else { std.mem.take(mut pending) }
+        if app.voice_enter { keys = after_dictation(mut app, move keys, terminal.released_shortcut()) }
         if keys.is_empty() { continue }
         let resized = terminal.size() != (app.cols, app.rows)
         if resized {
@@ -236,7 +258,11 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 app.chat.notice = client_exit_hint(state)
                 continue
             }
-            if key is .Escape && input_focus(app) is .Chat && app.chat.remote_active {
+            if !review && key is .TakeQueue && app.chat.screen == .Chat {
+                client_take_queue(mut app, mut client, mut state, target)?
+                break
+            }
+            if key is .Escape && input_focus(app) is .Chat && app.chat.remote_active && app.chat.editing_follow.is_none() {
                 if app.remote_interrupt && state.sessions[i].snapshot.run_id is .Some(id) {
                     terminal_interrupt(mut client, mut state, target, id, mut app.chat.notice)?
                 }
@@ -254,6 +280,8 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 else { app.chat.editor.apply(key) }
             } else if edit {
                 if chat_busy(app.chat) || peers_busy(app) { app.chat.notice = BUSY_COMMAND.clone(); continue }
+            } else if client_local_input(mut app, mut terminal, mut client, mut state, project, target, cwd, key, keys[index + 1..])? {
+                if app.remote_command.is_empty() { break }
             } else if !client_chat_key(mut app, mut terminal, mut client, mut state, key)? { break }
             let action: Option<LocalInput> = if edit { .Some(.Editor) }
                 else if !review && app.remote_submit.is_some() && !literal_input(app) {

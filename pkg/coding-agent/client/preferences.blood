@@ -39,6 +39,16 @@ priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client
 priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, key: tui.Key)
     -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
         std.sys.Random, std.os.Libc } fails { std.sys.IoError, StorageError, protocol.Error } {
+    if app.parity && app.chat.screen is .Models | .Thinking && key is .Shortcut("Ctrl+S") {
+        client_save_default(mut app, mut client, mut state) catch {
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+            error => {
+                if client.failed { fail error }
+                app.chat.notice = client_rejection(state, error)
+            }
+        }
+        return false
+    }
     if app.chat.screen == .ScopedModels && key is .Shortcut("Ctrl+S") {
         let target = protocol.Subscription { session_id: app.chat.remote_id.clone(), runtime_id: app.chat.remote_runtime.clone() }
         let access = client_model_access(app, state, target)
@@ -71,6 +81,103 @@ priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: Da
         return false
     }
     true
+}
+
+priv struct PickerDefault {
+    source: PickerTarget
+    epoch: u64
+    model: str
+    thinking: Option<ai.Effort>
+}
+
+priv fn picker_default(app: App, screen: Screen, saved: Settings) -> Option<PickerDefault> {
+    if !app.shared || !app.parity || !app.remote_controller || !app.chat.writer || app.chat.remote_id.is_empty() { return .None }
+    let binding = protocol.Subscription { session_id: app.chat.remote_id.clone(), runtime_id: app.chat.remote_runtime.clone() }
+    let source = PickerTarget { binding, revision: app.chat.remote_revision, generation: app.chat.remote_generation, screen }
+    .Some(PickerDefault { source, epoch: app.chat.remote_epoch, model: settings_id(saved), thinking: saved.thinking })
+}
+
+priv fn default_available(app: App) -> bool {
+    if !app.shared { return true }
+    let .Some(pick) = app.picker.observed else { return false }
+    app.parity && app.remote_controller && app.chat.writer && !chat_busy(app.chat) && !peers_busy(app) &&
+        pick.source.screen == app.chat.screen && picker_current(app, pick.source) && pick.epoch == app.chat.remote_epoch
+}
+
+priv fn merge_default(app: App, pick: PickerDefault, choice: ModelChoice, expected: Option<[u8; 32]>, commit: bool)
+    -> bool needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    check_config(app)?
+    let root = directory_path(lock)?
+    let path = "$root/settings.json"
+    let previous = read_private(path)?
+    let settings = decode_settings(previous)?
+    if settings.approval != app.settings.approval { fail .ApprovalChanged }
+    let auth = read_auth(root)?
+    let login = auth.get_view(choice.provider) ?? fail .LoginRequired
+    if expected != .Some(identity(login)) { fail .LoginChanged }
+    if pick.source.screen == .Thinking {
+        if settings.thinking != pick.thinking { return false }
+        settings.thinking = choice.thinking
+    } else {
+        if settings_id(settings) != pick.model { return false }
+        settings.provider = choice.provider.clone()
+        settings.model = choice.model.clone()
+    }
+    if commit { write_preference_file(path, previous, std.json.encode(settings))? }
+    true
+}
+
+priv fn client_save_default(mut app: App, mut client: DaemonClient, mut state: ConversationView)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if app.menu.labels.is_empty() { return }
+    if !state.parity || !default_available(app) {
+        app.chat.screen = .Chat
+        app.chat.notice = "Save defaults from an idle controller tab with write access."
+        return
+    }
+    let pick = app.picker.observed.clone() ?? return
+    let target = pick.source.binding
+    let access = client_model_access(app, state, target)
+    let expected = if app.chat.screen == .Thinking { app.binding } else {
+        let id = app.picker.visible.get_view(app.menu.index) ?? return
+        let row = app.picker.rows.get_view(id) ?? return
+        app.picker.bindings.lookup(row.provider)
+    }
+    if !(access is .Some(current) && current.control.control_epoch == pick.epoch) ||
+        !client_model_guard(mut client, mut state, access, true)? {
+        app.chat.screen = .Chat
+        app.chat.notice = "Session changed. Reopen the picker."
+        return
+    }
+    let grant = access ?? fail .StaleBinding
+    let before = view_target(state, target.session_id)?
+    if !before.agent.writer || before.storage != .Healthy { fail .Forbidden }
+    picker_select(mut app, false)
+    if app.remote_command.is_empty() { return }
+    let action = terminal_action(std.mem.take(mut app.remote_command))?
+    let .Model { provider, model, effort } = action else { fail .InvalidParams }
+    let choice = ModelChoice { provider: provider.clone(), model: model.clone(), thinking: effort.map { move e => action_effort(e) } }
+    let ready = merge_default(app, pick, choice, expected, false) catch {
+        e => { app.chat.notice = "Cannot save default. ${storage_message(e)}"; return }
+    }
+    if !ready { app.chat.notice = "Default changed elsewhere. Reopen the picker."; return }
+    let command = next_command(state, target)?
+    let receipt = issue_command(mut client, mut state, .SessionAction(protocol.SessionAction { command, action }))?
+    if receipt.outcome is .Rejected { error } { fail error }
+    if !(receipt.outcome is .Accepted { run_id: .None }) { fail .OutcomeUnknown }
+    let _ = conversation_rpc(mut client, mut state, .Ping)?
+    let current = account_access(state)? ?? fail .StaleBinding
+    let after = view_target(state, target.session_id)?
+    if !after.agent.writer || after.storage != .Healthy || current.control != grant.control || current.target != target || current.generation != grant.generation ||
+        current.revision < grant.revision || current.revision - grant.revision > 1 { fail .StaleBinding }
+    let saved = merge_default(app, pick, choice, expected, true) catch {
+        e => { app.chat.notice = "Selected for this session. Cannot save default. ${storage_message(e)}"; return }
+    }
+    app.chat.notice = if !saved { "Selected for this session. Default changed elsewhere." }
+        else if pick.source.screen == .Thinking { "Thinking: ${thinking_name(choice.thinking)} · saved as default" }
+        else { "${choice.model} · saved as default" }
 }
 
 priv fn client_model_command(mut app: App, choice: ModelChoice) {

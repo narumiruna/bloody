@@ -213,7 +213,7 @@ priv fn show_resumes(mut app: App, move picker: ResumePicker) {
     for i in 0..resume_count(picker) {
         let cwd = resume_cwd(picker.chats, picker.sessions, i)
         if !picker.all && (cwd.is_empty() || cwd != app.cwd) { continue }
-        let title = if remote { client_resume_label(picker.sessions[i]) } else { picker.chats[i].title.clone() }
+        let title = if remote { client_resume_label(picker.sessions[i], picker.target) } else { picker.chats[i].title.clone() }
         if !query.is_empty() && !std.text.lower(title).contains(query) &&
             !(remote && (std.text.lower(cwd).contains(query) || activity_name(picker.sessions[i].activity).contains(query))) { continue }
         if preferred == .Some(i) { selected = labels.len() }

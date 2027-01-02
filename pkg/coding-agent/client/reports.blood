@@ -7,12 +7,18 @@ priv fn usage_lines(report: protocol.UsageReport) -> Vec<str> {
     move lines
 }
 
-priv fn show_tool_report(mut app: App, report: protocol.ToolReport) {
+priv fn render_tool_report(mut transcript: tui.Transcript, report: protocol.ToolReport) {
     let calls: Map<str, u64> = Map.new()
     for row in report.calls {
         let count = calls.get(row.name) ?? 0
         calls.insert(row.name.clone(), count + row.count.to_u64())
     }
+    render_session_tools(mut transcript, calls, report.sources)
+}
+
+priv fn show_tool_report(mut app: App, report: protocol.ToolReport) {
+    remember_report(mut app.chat, .Tools(report.clone()))
     app.chat.transcript.follow()
-    show_session_tools(mut app, calls, report.sources)
+    render_tool_report(mut app.chat.transcript, report)
+    restore_preview(mut app)
 }

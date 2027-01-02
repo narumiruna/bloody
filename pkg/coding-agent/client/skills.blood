@@ -1,0 +1,56 @@
+namespace coding_agent
+
+priv struct RemoteSkills {
+    access: Option<AccountAccess> = .None
+    names: Map<str, str> = Map.new()
+}
+
+priv fn client_skills(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let slot = view_slot(state, target.session_id)?
+    let session = state.sessions[slot]
+    let snap = session.snapshot
+    let access: Option<AccountAccess> = if state.parity && state.extended && session.status == .Live && snap.storage == .Healthy &&
+        snap.control.controller == .Some(state.client_id) && state.selected == .Some(target.session_id.clone()) &&
+        snap.runtime_id == target.runtime_id {
+        .Some(AccountAccess { target: target.clone(), revision: snap.revision, generation: session.generation, control: snap.control.clone() })
+    } else { .None }
+    if app.remote_skills.access == access { return }
+    let previous = std.mem.replace(mut app.remote_skills, RemoteSkills {})
+    defer {
+        if previous.names != app.remote_skills.names && (app.chat.suggestions.labels.any { s => s.starts_with(SKILL_PREFIX) }) {
+            dismiss_completion(mut app)
+        }
+    }
+    if access.is_none() { return }
+    let result = client_inspect(mut client, mut state, target, .Skills) catch {
+        protocol.Error.StaleRevision | protocol.Error.StaleEpoch | protocol.Error.StaleBinding | protocol.Error.RuntimeGone |
+            protocol.Error.Busy => return
+        protocol.Error.NotController | protocol.Error.Forbidden | protocol.Error.ProjectMismatch | protocol.Error.StorageError |
+            protocol.Error.RecoveryRequired | protocol.Error.TooLarge => { app.remote_skills.access = access; return }
+        e => fail e
+    }
+    let .Skills(report) = move result else { fail .InvalidResponse }
+    if report.names.len() > 256 { fail .InvalidResponse }
+    for name in report.names.keys_view() {
+        if !skill_name(name) || !catalog_visible(name) { fail .InvalidResponse }
+    }
+    app.remote_skills = RemoteSkills { access, names: move report.names }
+}
+
+priv fn client_skill_method(state: ConversationView, target: protocol.Subscription, project: protocol.Project,
+    command: protocol.Command, text: str, follow: bool) -> protocol.Method needs { std.sys.Fs } fails { protocol.Error } {
+    if !state.parity { fail .CapabilityRequired }
+    if !text.starts_with(SKILL_PREFIX) || !skill_name(text[SKILL_PREFIX.len()..command_end(text)]) ||
+        skill_credentials(text) { fail .InvalidParams }
+    let snap = view_target(state, target.session_id)?
+    if snap.run_id is .Some(run_id) {
+        if snap.storage != .Healthy || !snap.decisions.is_empty() || snap.activity == .Cancelling { fail .Busy }
+        if !client_project_matches(project, snap, false, ".") { fail .ProjectMismatch }
+        let input = protocol.Input { command: command.clone(), run_id, text: text.clone(), skill: .Some(true) }
+        return if follow { .RunEnqueue(move input) } else { .RunSteer(move input) }
+    }
+    let .RunStart(submit) = client_project_start(state, target, project, false, command.command_id.counter, text)? else { fail .InvalidParams }
+    submit.skill = .Some(true)
+    .RunStart(move submit)
+}

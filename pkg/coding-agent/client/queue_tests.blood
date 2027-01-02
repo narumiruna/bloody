@@ -1,0 +1,208 @@
+namespace coding_agent
+
+priv fn queued_client() -> (App, ConversationView, protocol.Subscription) fails { protocol.Error } {
+    let (app, state, target) = client_picker_fixture()?
+    state.parity = true
+    state.extended = true
+    app.parity = true
+    app.extended = true
+    app.remote_controller = true
+    app.chat.remote_active = true
+    state.sessions[0].snapshot.activity = .Running
+    state.sessions[0].snapshot.run_id = .Some(5)
+    state.sessions[0].snapshot.queue = [
+        protocol.QueueItem { text: "same", follow_up: true, sender_agent_id: .None }
+        protocol.QueueItem { text: "same", follow_up: false, sender_agent_id: .None }
+    ]
+    app.chat.remote_queue = state.sessions[0].snapshot.queue.clone()
+    app.chat.editor.apply(.Text("original\n草稿"))
+    app.chat.editor.apply(.Left)
+    (move app, move state, move target)
+}
+
+priv fn exchange_withdrawal(peer: std.os.Fd, command: protocol.Command, target: protocol.Subscription, scenario: str)
+    -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    let inspect = protocol.Method.SessionInspect(protocol.Inspect {
+        subscription: target.clone(), revision: 4, kind: .Queue, control_epoch: .Some(3)
+    })
+    if !expect_daemon_bytes(peer, "${protocol.encode_request(1, inspect)?}\n") { return false }
+    let report = protocol.QueueReport { run_id: 5, drafts: [
+        protocol.QueueDraft { queue_id: 2, text: "same", follow_up: true, literal: false }
+        protocol.QueueDraft { queue_id: 8, text: "same", follow_up: false, literal: true }
+    ] }
+    let first = protocol.encode_response(1, .Inspection(.Queue(report)))?
+    std.sys.Net.send(peer, "$first\n")?
+    let withdraw = protocol.Method.RunWithdraw(protocol.RunTarget { command: command.clone(), run_id: 5, queue_ids: .Some([2, 8]) })
+    if !expect_daemon_bytes(peer, "${protocol.encode_request(2, withdraw)?}\n") { return false }
+    if scenario == "lost" { std.sys.Net.shutdown_write(peer)?; return true }
+    let receipt = protocol.Receipt {
+        command_id: command.command_id.clone()
+        outcome: if scenario == "consumed" { .Rejected { error: .NotFound } } else { .Accepted { run_id: .Some(5) } }
+    }
+    let prefix = if scenario == "handoff" {
+        let change = protocol.ControlChange {
+            event: client_event(8, target.session_id)
+            control: protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+        }
+        "${protocol.encode_notification(.ControlChanged(move change))?}\n"
+    } else {
+        let change = protocol.SessionChange { event: client_event(8, target.session_id), revision: 5, activity: .Running, queue: [] }
+        "${protocol.encode_notification(.SessionChanged(move change))?}\n"
+    }
+    std.sys.Net.send(peer, "$prefix${protocol.encode_response(2, .Receipt(receipt))?}\n")?
+    true
+}
+
+test "shared retrieval sends selected IDs once, parks the caret and resubmits edited follow-ups only on success" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        for scenario in ["accepted", "consumed", "handoff", "lost"] {
+            let (app, state, target) = queued_client()?
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            assert bound_key(app, .Shortcut("Alt+Up")) is .TakeQueue
+            assert plain_screen(frame(mut app, 110, 24)).contains("${key_label(app, .TakeQueue)} retrieve")
+            app.chat.drafts.push(agent.QueuedInput { text: "existing", follow: false })
+            let command = next_command(state, target)?
+            scope {
+                let responder = fork { exchange_withdrawal(peer, command, target, scenario) ?? false }
+                let result: Option<()> = try client_take_queue(mut app, mut client, mut state, target)
+                assert responder.join_ok() && result.is_none() == (scenario == "lost")
+            }
+            assert client.next_id == 3 && std.sys.Net.readable(peer)? == 0
+            assert app.chat.editor.text == "original\n草稿" && app.chat.editor.position() == "original\n草".len()
+            assert app.chat.drafts[0].text == "existing" && app.remote_submit.is_none()
+            if scenario != "accepted" {
+                assert app.chat.drafts.len() == 1 && app.chat.screen == .Chat
+                assert state.uncertain.is_some() == (scenario == "lost")
+                if scenario == "handoff" { assert state.sessions[0].snapshot.control.controller == .Some(2) }
+                continue
+            }
+            assert app.chat.screen == .Drafts && app.menu.labels == ["Steering  existing", "Follow-up  same", "Steering  same"]
+            assert app.chat.drafts[1].queue_id == 2 && app.chat.drafts[2].queue_id == 8 && app.chat.drafts[2].literal
+            assert state.uncertain.is_none() && state.sessions[0].snapshot.queue.is_empty()
+            client_key(mut app, .Down)
+            client_key(mut app, .Enter)
+            client_key(mut app, .Text(" edited"))
+            client_key(mut app, .Escape)
+            assert app.chat.screen == .Drafts && app.chat.drafts[1].text == "same edited"
+            client_key(mut app, .Enter)
+            let project = protocol.Project { cwd: app.cwd.clone(), dev: 1, inode: 1, env: [] }
+            for id in [3u64, 4] {
+                let next = next_command(state, target)?
+                let outcome: protocol.Outcome = if id == 3 { .Rejected { error: .Busy } } else { .Accepted { run_id: .Some(5) } }
+                let receipt = protocol.Receipt { command_id: next.command_id.clone(), outcome }
+                std.sys.Net.send(peer, "${protocol.encode_response(id, .Receipt(receipt))?}\n")?
+                client_key(mut app, .Enter)
+                assert app.remote_submit == .Some(true)
+                let result = try {
+                    let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+                    true
+                } catch { protocol.Error.Busy => false, e => fail e }
+                assert result == (id == 4)
+                let input = protocol.Input { command: next, run_id: 5, text: "same edited" }
+                assert expect_daemon_bytes(peer, "${protocol.encode_request(id, .RunEnqueue(input))?}\n")
+                if id == 3 { assert app.chat.editor.text == "same edited" && app.chat.drafts.len() == 3 }
+            }
+            assert app.chat.editing_follow.is_none() && app.chat.drafts.len() == 2
+            app.chat.editor.apply(.Text("-"))
+            assert app.chat.editor.text == "original\n草-稿"
+            state.sessions[0].snapshot.activity = .Idle
+            assert !client_may_exit(app, state)
+        }
+    }
+}
+
+test "retrieved literal prompts stay text through idle, steering and follow-up resubmission" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (cwd, id) = client_project_pin(".")?
+        let project = protocol.Project { cwd: cwd.clone(), dev: id.dev, inode: id.low, env: [] }
+        for text in ["/exit", "@all hello", "!printf test"] {
+            let (app, state, target) = queued_client()?
+            state.sessions[0].snapshot.cwd = cwd.clone()
+            let idle = text == "/exit"
+            let follow = text.starts_with("@")
+            if idle {
+                state.sessions[0].snapshot.activity = .Idle
+                state.sessions[0].snapshot.run_id = .None
+                state.sessions[0].snapshot.queue.clear()
+                app.chat.remote_active = false
+                app.chat.remote_queue.clear()
+            }
+            app.chat.drafts.push(agent.QueuedInput { queue_id: 9, text: text.clone(), follow, literal: true })
+            draft_menu(mut app, 0)
+            client_key(mut app, .Enter)
+            assert literal_input(app)
+            client_key(mut app, .Enter)
+            assert app.remote_submit == .Some(follow)
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let command = next_command(state, target)?
+            let receipt = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Accepted { run_id: .Some(5) } }
+            std.sys.Net.send(peer, "${protocol.encode_response(1, .Receipt(move receipt))?}\n")?
+            assert client_send(mut app, mut client, mut state, project, target, false, false)? == target
+            let expected: protocol.Method = if idle {
+                .RunStart(protocol.Submit { command, text: text.clone(), addressed: .Some(false) })
+            } else {
+                let input = protocol.Input { command, text: text.clone(), run_id: 5, addressed: .Some(follow) }
+                if follow { .RunEnqueue(move input) } else { .RunSteer(move input) }
+            }
+            assert expect_daemon_bytes(peer, "${protocol.encode_request(1, expected)?}\n")
+            assert app.chat.drafts.is_empty() && app.chat.editor.text == "original\n草稿" && app.lifecycle is .Running
+            app.chat.drafts.push(agent.QueuedInput { queue_id: 10, text: "/exit", follow: false })
+            draft_menu(mut app, 0)
+            client_key(mut app, .Enter)
+            client_key(mut app, .Enter)
+            assert app.chat.notice == DRAFT_COMMAND && app.remote_submit.is_none() && app.chat.editor.text == "/exit"
+        }
+    }
+}
+
+test "legacy and observer clients do not request the queue and stale inspection cannot remove local drafts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = queued_client()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        state.parity = false
+        client_take_queue(mut app, mut client, mut state, target)?
+        assert app.chat.notice.contains("unavailable") && client.next_id == 1
+        state.parity = true
+        state.sessions[0].snapshot.control.controller = .Some(2)
+        client_take_queue(mut app, mut client, mut state, target)?
+        assert app.chat.notice.contains("controller") && client.next_id == 1
+        state.sessions[0].snapshot.control.controller = .Some(1)
+        app.chat.remote_revision -= 1
+        client_take_queue(mut app, mut client, mut state, target)?
+        assert app.chat.notice.contains("Session changed") && client.next_id == 1
+        app.chat.remote_revision = state.sessions[0].snapshot.revision
+        let event = protocol.ControlChange {
+            event: client_event(8, target.session_id)
+            control: protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+        }
+        let report = protocol.QueueReport { run_id: 5, drafts: [
+            protocol.QueueDraft { queue_id: 3, text: "do not restore", follow_up: false, literal: false }
+        ] }
+        let reply = protocol.encode_response(1, .Inspection(.Queue(report)))?
+        std.sys.Net.send(peer, "${protocol.encode_notification(.ControlChanged(event))?}\n$reply\n")?
+        client_take_queue(mut app, mut client, mut state, target)?
+        assert client.next_id == 2 && app.chat.drafts.is_empty() && state.uncertain.is_none()
+        assert app.chat.editor.text == "original\n草稿" && app.chat.screen == .Chat
+        app.chat.drafts = [agent.QueuedInput { text: "first", follow: false }, agent.QueuedInput { text: "/exit", follow: true }]
+        client_take_queue(mut app, mut client, mut state, target)?
+        assert app.chat.screen == .Drafts && client.next_id == 2
+        client_key(mut app, .Enter)
+        client_key(mut app, .Text(" edited"))
+        recover_queue_drafts(mut app.chat, mut state.sessions[0])
+        assert app.chat.editor.text == "original\n草稿" && app.chat.editor.position() == "original\n草".len()
+        let first = state.sessions[0].recovered.pop()?
+        let second = state.sessions[0].recovered.pop()?
+        assert first.text == "first edited" && first.literal
+        assert second.text == "/exit" && second.literal
+        assert state.sessions[0].recovered.is_empty()
+    }
+}

@@ -1,0 +1,52 @@
+namespace coding_agent
+
+test "the shared context meter uses daemon estimates, warning thresholds and the standalone width budget" {
+    let app = execution_app()
+    app.remote_controller = true
+    app.binding = .None
+    app.settings.compaction_threshold = 30
+    app.chat.compact.percent = 99
+    app.accent = tui.SUCCESS.clone()
+    let local = sample_app()
+    local.accent = app.accent.clone()
+    local.settings.compaction_threshold = 80
+    for percent in [0u64, 71, 72, 79, 80, 89, 90, 105] {
+        local.chat.compact.percent = percent
+        app.chat.remote_context = .Some(protocol.ExecutionContext { percent, threshold: 80, phase: .Idle })
+        for width in [12u64, 24, 36, 45, 60, 110] {
+            let remote = context_meter(app, width)
+            assert remote.text == context_meter(local, width).text && remote.cells <= width
+            assert std.text.str_width(plain_screen(header(app, width))[3..]) <= width
+        }
+        let wide = context_meter(app, 110).text
+        assert plain_screen(wide).contains("Context $percent%")
+        assert wide.contains(CAUTION) == (percent >= 72 && percent < 90)
+        assert wide.contains(tui.ERROR) == (percent >= 90)
+        assert !plain_screen(header(app, 24)).contains("%")
+    }
+    app.chat.remote_context = .Some(protocol.ExecutionContext { percent: 80, threshold: 0, phase: .Idle })
+    assert !context_meter(app, 110).text.contains(CAUTION)
+    assert plain_screen(header(app, 110)).contains("━━━━━━━━──  Context 80%")
+    app.compact_ui = true
+    assert !plain_screen(header(app, 110)).contains("━") && plain_screen(header(app, 110)).contains("Context 80%")
+}
+
+test "remote compaction indicators fit narrow headers and unknown or unauthorized context stays hidden" {
+    let app = execution_app()
+    app.remote_controller = true
+    app.chat.compact.percent = 88
+    assert context_meter(app, 110).text.is_empty()
+    for phase in [protocol.CompactionPhase.Automatic, .Manual, .Waiting] {
+        app.chat.remote_context = .Some(protocol.ExecutionContext { percent: 65, threshold: 60, phase })
+        assert plain_screen(header(app, 110)).contains("Context 65% · Compacting")
+        for width in 1..80 {
+            let line = plain_screen(header(app, width))
+            assert line.starts_with("\x1b[H") && std.text.str_width(line[3..]) <= width
+        }
+    }
+    app.remote_controller = false
+    assert context_meter(app, 110).text.is_empty()
+    app.remote_controller = true
+    app.parity = false
+    assert context_meter(app, 110).text.is_empty()
+}

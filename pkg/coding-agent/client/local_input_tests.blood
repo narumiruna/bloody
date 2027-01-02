@@ -1,0 +1,237 @@
+namespace coding_agent
+
+priv layer LocalInputPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Stdio.CaptureControl } {
+    fn wait(mut _poll: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, _timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sys.Stdio.Capture.stdin_left() > 0 { 1 } else { 0 }
+    }
+    ..
+}
+
+priv fn local_input_fixture() -> (App, ConversationView, protocol.Subscription, protocol.Project)
+    needs { std.sys.Fs } fails { protocol.Error } {
+    let (app, state, target) = client_picker_fixture()?
+    let (cwd, id) = client_project_pin(".")?
+    app.cwd = cwd.clone()
+    app.remote_controller = true
+    app.parity = true
+    state.parity = true
+    state.sessions[0].snapshot.cwd = cwd.clone()
+    (move app, move state, move target, protocol.Project { cwd, dev: id.dev, inode: id.low, env: [] })
+}
+
+test "shared Bash requires current controller, writer, project, healthy idle tree and a fresh visible review" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (app, state, target, project) = local_input_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let cwd = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move cwd)
+        let draft = "  !!printf 'private\\n'\n  "
+        client_key(mut app, .Paste(draft.clone()))
+        for reason in ["old", "observer", "read-only", "pin", "recovery", "peer", "session"] {
+            state.parity = reason != "old"
+            state.sessions[0].snapshot.control.controller = if reason == "observer" { .Some(2) } else { .Some(1) }
+            state.sessions[0].snapshot.agent.writer = reason != "read-only"
+            state.sessions[0].snapshot.storage = if reason == "recovery" { .ReviewRequired } else { .Healthy }
+            app.peers.clear()
+            if reason == "peer" { app.peers.push(Chat { id: 2, remote_active: true }) }
+            let start = project.clone()
+            if reason == "pin" { start.inode += 1 }
+            if reason == "session" { state.sessions[0].snapshot.run_id = .Some(1) }
+            client_key(mut app, .Enter)
+            let _ = client_send(mut app, mut client, mut state, start, target, false, false)?
+            assert app.chat.screen == .Chat && !app.chat.notice.is_empty() && app.chat.editor.text == draft
+            assert app.local_shell.is_empty() && client.next_id == 1 && std.sys.Net.readable(peer)? == 0
+        }
+        state.sessions[0].snapshot.run_id = .None
+        provide { std.sys.Stdio.Capture, std.sys.Poll.Test, McpMenuTty, std.sys.Process.Test } {
+            let fd = std.os.Fd.virtual(0) ?? { assert false; return }
+            let terminal = tui.Terminal.open(move fd)?
+            defer terminal.close()
+            for reason in ["unpainted", "cancel", "resize", "changed"] {
+                client_key(mut app, .Enter)
+                let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+                assert app.chat.screen == .ConfirmShell && app.menu.index == 0 && app.menu.labels == ["Cancel"]
+                if reason != "unpainted" {
+                    let page = frame(mut app, 90, 16)
+                    assert page.contains("!! Terminal only") && page.contains("No sandbox") && page.contains("\\n  ")
+                }
+                if reason != "cancel" { client_key(mut app, .Down) }
+                if reason == "resize" { assert frame(mut app, 21, 5).contains("Resize") && app.menu.index == 0 }
+                if reason == "changed" {
+                    let change = protocol.ControlChange {
+                        event: client_event(8, target.session_id), control: protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+                    }
+                    std.sys.Net.send(peer, "${protocol.encode_notification(.ControlChanged(move change))?}\n${protocol.encode_response(1, .Pong)?}\n")?
+                }
+                assert client_local_input(mut app, mut terminal, mut client, mut state, project, target, cwd, .Enter, [])?
+                assert app.chat.screen == .Chat && app.chat.editor.text == draft && app.local_shell.is_empty()
+                assert app.chat.sent.is_empty() && app.chat.attachment.is_empty() && app.chat.transcript.is_empty()
+            }
+        }
+        assert app.chat.notice == LOCAL_INPUT_CHANGED && client.next_id == 2
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, .Ping)?}\n") && std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "shared Bash cancels the active worker without sending the private command or overwriting the parked draft" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let (app, state, target, project) = local_input_fixture()?
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let cwd = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move cwd)
+        app.chat.draft.apply(.Text("parked"))
+        client_key(mut app, .Text("!!printf private"))
+        client_key(mut app, .Enter)
+        let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+        assert frame(mut app, 90, 16).contains("!! Terminal only")
+        client_key(mut app, .Down)
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Pong)?}\n")?
+        provide { std.sys.Stdio.Capture, std.sys.Poll.Test, McpMenuTty, std.sys.Process.Test } {
+            provide { LocalInputPoll } {
+                let fd = std.os.Fd.virtual(0) ?? { assert false; return }
+                let terminal = tui.Terminal.open(move fd)?
+                defer terminal.close()
+                std.sys.Stdio.Capture.feed_text("\x03")
+                assert client_local_input(mut app, mut terminal, mut client, mut state, project, target, cwd, .Enter, [])?
+            }
+        }
+        assert app.chat.editor.text == "parked" && app.chat.working.is_empty() && app.chat.transcript.contains("Bash stopped")
+        assert app.local_shell.is_empty() && app.chat.attachment.is_empty() && app.chat.sent.is_empty() && !app.chat.transcript.contains("private")
+        assert client.next_id == 2 && expect_daemon_bytes(peer, "${protocol.encode_request(1, .Ping)?}\n")
+        assert std.sys.Net.readable(peer)? == 0 && state.uncertain.is_none() && std.sys.Fs.list(app.dir)?.is_empty()
+    }
+}
+
+test "shared shell sends one attachment with the next prompt, never sends private results and never replays on reconnect" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-local-input") { home =>
+            let (app, state, target, project) = local_input_fixture()?
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let pin = std.sys.Fs.open(home, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            for text in ["!printf shared", "!!printf private"] {
+                client_key(mut app, .Text(text.clone()))
+                client_key(mut app, .Enter)
+                let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+                assert app.chat.screen == .ConfirmShell
+                let _ = frame(mut app, 90, 16)
+                client_key(mut app, .Down)
+                client_key(mut app, .Enter)
+                let approved = std.mem.take(mut app.local_shell)
+                assert approved == text && app.chat.editor.text.is_empty()
+                finish_shell(mut app, approved, execute_shell(approved, pin))
+                assert app.chat.attachment == "$SHELL_DATA\nCommand: \"printf shared\"\nExit status: 0\nshared"
+                assert app.chat.sent.is_empty() && app.chat.session.history.len() == 1 && app.chat.journal.unsaved.is_empty()
+                assert !client_may_exit(app, state) && client.next_id == 1 && std.sys.Net.readable(peer)? == 0
+            }
+            assert app.chat.transcript.contains("private") && !app.chat.attachment.contains("private")
+            let prompt = "解釋"
+            let attached = "$prompt\n\n${app.chat.attachment}"
+            for id in 1..=2 {
+                if id == 1 { client_key(mut app, .Text(prompt.clone())) }
+                else { client_key(mut app, .Up); assert app.chat.editor.text == prompt }
+                client_key(mut app, .Enter)
+                let command = next_command(state, target)?
+                let receipt = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Accepted { run_id: .Some(id) } }
+                std.sys.Net.send(peer, "${protocol.encode_response(id, .Receipt(move receipt))?}\n")?
+                let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+                let expected = protocol.Submit {
+                    command, text: if id == 1 { attached.clone() } else { prompt.clone() }
+                    attachment_at: if id == 1 { .Some(prompt.len()) } else { .None }
+                }
+                assert expect_daemon_bytes(peer, "${protocol.encode_request(id, .RunStart(move expected))?}\n")
+                assert app.chat.attachment.is_empty() && app.chat.editor.text.is_empty() && state.uncertain.is_none()
+                let snapshot = state.sessions[0].snapshot.clone()
+                view_snapshot(mut state, move snapshot)?
+                state.sessions[0].history.push(protocol.SerializedRow { item_id: 1, data: "user: $prompt" })
+                client_present(mut app, mut state.sessions[0], true)
+                assert app.chat.sent == [prompt.clone()] && app.local_shell.is_empty() && !app.chat.transcript.contains("private")
+                assert client.next_id == id + 1 && std.sys.Net.readable(peer)? == 0
+            }
+        }?
+    }
+}
+
+test "shared shell attachment excludes routes, preserves skill arguments, and is not retried after an unknown outcome" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target, project) = local_input_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        app.chat.shell_access = account_access(state)?
+        finish_shell(mut app, "!printf share", ToolResult { output: "Exit status: 0\nshare" })
+        for text in ["@all check", "@peer check", "/model", "!next"] {
+            let editor = tui.Editor.new()
+            editor.text = text.clone()
+            assert !client_shell_send(mut app, mut client, mut state, project, target, mut editor)?
+            assert !app.chat.attachment.is_empty() && client.next_id == 1
+        }
+        client_key(mut app, .Escape)
+        assert app.chat.attachment.is_empty()
+        let escaped = tui.Editor.new()
+        escaped.text = "\\!!literal"
+        assert !client_shell_send(mut app, mut client, mut state, project, target, mut escaped)?
+        assert escaped.literal && escaped.text == "!!literal" && terminal_command(escaped).is_empty()
+        finish_shell(mut app, "!printf share", ToolResult { output: "Exit status: 0\nshare" })
+        let command = next_command(state, target)?
+        let prompt = "/skill:review detail  \n"
+        let expected = protocol.Submit {
+            command, text: "$prompt\n\n${app.chat.attachment}", skill: .Some(true), attachment_at: .Some(prompt.len())
+        }
+        app.chat.editor.text = prompt.clone()
+        app.remote_submit = .Some(false)
+        std.sys.Net.shutdown_write(peer)?
+        let result: Option<protocol.Subscription> = try client_send(mut app, mut client, mut state, project, target, false, false)
+        assert result.is_none() && state.uncertain.is_some() && app.chat.attachment.is_empty()
+        assert app.chat.editor.text == prompt && client.failed && (try next_command(state, target)) is .Err(.OutcomeUnknown)
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, .RunStart(move expected))?}\n") && std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "shared Bash attachment metadata survives a journal reload without publishing output or staging a duplicate" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-attached-history") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let owner = load_owner(mut root, mut ids, lineage_id(2))?
+            let prompt = "訊息"
+            let text = "$prompt\n\n$SHELL_DATA\nCommand: \"printf shared\"\nExit status: 0\nshared"
+            let submit = protocol.Submit { command: test_command(root, 1), text: text.clone(), attachment_at: .Some(prompt.len()) }
+            let invalid = submit.clone()
+            invalid.attachment_at = .Some(1)
+            assert (try submit_targets(root, 0, invalid)) is .Err(.InvalidParams)
+            invalid.attachment_at = submit.attachment_at
+            invalid.recipients = address_pair(root).recipients
+            assert (try submit_targets(root, 0, invalid)) is .Err(.InvalidParams)
+            root.owners[0].runtime.writer = false
+            assert (try submit_targets(root, 0, submit)) is .Err(.Forbidden)
+            root.owners[0].runtime.writer = true
+            let .Save(job) = begin_submission(mut root, 10, submit, home)? else { assert false; return }
+            write_submission(mut job)?
+            let receipt = finish_submission(mut root, move job, .Ok(()))?
+            assert receipt.outcome is .Accepted { run_id: .Some(1) }
+            assert begin_submission(mut root, 10, submit, home)? is .Reply(existing) && existing == receipt
+            let history = root.owners[0].runtime.session.history
+            assert history.len() == 2 && history[1] is .Message(msg) && msg.content == text
+            let journal = std.sys.Fs.read_text("${root.store.dir}/sessions/${owner.session_id}.jsonl")?
+            let entries = decode_journal(journal)?
+            assert entries.len() == 2 && entries[1] is .Message { content, attachment_at: .Some(offset), .. } && content == text && offset == prompt.len()
+            let page = catalog_page(root.store.dir, owner.session_id)?
+            assert page.rows.len() == 1 && page.rows[0].data == "user: $prompt"
+        }?
+    }
+}

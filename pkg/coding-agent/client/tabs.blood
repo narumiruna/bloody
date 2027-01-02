@@ -20,7 +20,10 @@ priv fn client_tab(app: App, mut state: ConversationView, id: str) -> Chat {
         parked_model: current_choice(app), parked_binding: app.binding
     }
     if app.detailed_ui { chat.transcript.toggle_tools() }
-    if (try view_slot(state, id)) is .Ok(i) { chat.editor = terminal_draft(mut state.sessions[i]) }
+    if (try view_slot(state, id)) is .Ok(i) {
+        chat.editor = terminal_draft(mut state.sessions[i])
+        chat.remote_cards.saved = std.mem.replace(mut state.sessions[i].saved_view, SavedView {})
+    }
     move chat
 }
 
@@ -66,8 +69,11 @@ priv fn client_tab_roster(mut app: App, mut state: ConversationView, slot: u64, 
     }
     if app.chat.id == 0 { app.chat.id = app.next_id; app.next_id += 1 }
     for peer in move old {
+        let i = view_slot(state, peer.remote_id) ?? continue
+        save_position(mut peer)
+        state.sessions[i].saved_view = std.mem.replace(mut peer.remote_cards.saved, SavedView {})
         if !has_draft(peer) { continue }
-        let i = view_slot(state, peer.remote_id)?
+        recover_queue_drafts(mut peer, mut state.sessions[i])
         client_finish_recall(mut peer, mut state.sessions[i])
         if !peer.editor.text.is_empty() {
             if state.sessions[i].status == .Retired {

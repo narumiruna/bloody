@@ -250,11 +250,12 @@ priv fn show_agents(mut app: App) {
         if !app.chat.transcript.last_is("  bd  ", rows) { line(mut app, "  bd  ", rows) }
         return
     }
-    rows.push(if app.shared { "\n      Alt+1–9 or click · @name" } else { "\n      Alt+1–9 or click · @name or @all" })
+    rows.push(if app.shared && !app.parity { "\n      Alt+1–9 or click · @name" } else { "\n      Alt+1–9 or click · @name or @all" })
     let details = "      ▾ /agent commands\n      /agent new [name]\n      /agent rename <name>\n      /agent use <name>\n      /agent stop <name>\n      /agent close"
     if !app.shared { details.push(" [name]") }
     if !app.chat.transcript.last_is("  bd  ", "$rows\n$details") {
         let guide = tui.Disclosure { summary: .ToggleHint("      ▸ /agent commands"), details }
+        if app.shared { remember_report(mut app.chat, .Message { label: "  bd  ", text: rows.clone(), guide: .Some(guide.clone()) }) }
         app.chat.transcript.push("  bd  ", rows, .Some(move guide))
         restore_preview(mut app)
     }

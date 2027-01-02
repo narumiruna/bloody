@@ -81,6 +81,7 @@ priv fn client_exit_hint(state: ConversationView) -> str {
 }
 
 priv fn client_may_exit(app: App, state: ConversationView) -> bool {
+    if !app.chat.drafts.is_empty() || app.chat.editing_follow.is_some() || !app.chat.attachment.is_empty() { return false }
     if !app.chat.draft.text.is_empty() || peers_busy(app) || (app.peers.any { peer => has_draft(peer) }) { return false }
     for s in state.sessions {
         if !s.draft.is_empty() || !s.recovered.is_empty() || (s.status == .Live && (s.snapshot.activity != .Idle ||
@@ -93,6 +94,14 @@ priv fn client_save_drafts(app: App, mut state: ConversationView) {
     for id in agent_ids(app) {
         let chat = agent_by_id(app, id) ?? continue
         let i = view_slot(state, chat.remote_id) ?? continue
+        if !chat.drafts.is_empty() {
+            for draft in chat.drafts {
+                let editor = tui.Editor.new()
+                editor.text = draft.text.clone()
+                editor.protect_literal()
+                state.sessions[i].recovered.push(move editor)
+            }
+        }
         if has_draft(chat) && state.sessions[i].draft.is_empty() {
             state.sessions[i].draft = if !chat.editor.text.is_empty() { chat.editor.text.clone() } else { chat.draft.text.clone() }
         }
@@ -159,7 +168,11 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
     let typed = app.remote_submit.take()
     let follow = typed ?? false
     let literal = typed.is_some() && literal_input(app)
-    let text = if literal || typed.is_none() { "" } else { terminal_command(app.chat.editor).trim() }
+    let text = if literal || typed.is_none() { "" } else { prompt_text(terminal_command(app.chat.editor)) }
+    if !review && shell_input(text) {
+        client_shell_review(mut app, state, project, target)
+        return target.clone()
+    }
     if text == "/detach" || text == "/exit" {
         if text == "/exit" && !client_may_exit(app, state) { app.chat.notice = client_exit_hint(state) }
         else { app.lifecycle = .Quit }
@@ -191,12 +204,18 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
         else if text.starts_with("/") { client_agent_command(app, text) } else { app.chat.editor.text.clone() }
     if skill_credentials(editor.text) || mcp_redirect_response(editor.text) {
         app.chat.notice = CREDENTIAL_WARNING.clone()
-        if typed.is_some() { client_clear(mut app) }
+        if typed.is_some() && app.chat.editing_follow.is_none() { client_clear(mut app) }
+        return target.clone()
+    }
+    if typed.is_some() && !review && app.chat.editing_follow.is_none() && client_shell_send(mut app, mut client, mut state, project, target, mut editor)? {
+        client_clear(mut app)
         return target.clone()
     }
     let notice = ""
-    let updated = terminal_submit(mut client, mut state, project, target, editor, follow, visible, mut notice)?
-    if typed.is_some() { client_clear(mut app) }
+    let updated = terminal_submit(mut client, mut state, project, target, editor, follow, visible, mut notice, app.pending_resume.take())?
+    if typed.is_some() {
+        if app.chat.editing_follow.is_some() { finish_draft(mut app, true) } else { client_clear(mut app) }
+    }
     if updated == target {
         let slot = view_slot(state, target.session_id)?
         if app.chat.editor.text.is_empty() && !state.sessions[slot].draft.is_empty() { app.chat.editor = terminal_draft(mut state.sessions[slot]) }

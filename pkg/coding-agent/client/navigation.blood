@@ -1,0 +1,82 @@
+namespace coding_agent
+
+priv fn navigation_matches(source: PickerTarget, s: SessionView) -> bool {
+    let snap = s.snapshot
+    if source.binding.session_id != snap.session_id || source.binding.runtime_id != snap.runtime_id ||
+        source.revision != snap.revision || source.generation != s.generation { return false }
+    if source.grant is .Some(control) {
+        return s.status == .Live && snap.storage == .Healthy && control == snap.control &&
+            !snap.agent.closed && snap.agent.current_session_id == snap.session_id
+    }
+    true
+}
+
+priv fn invalidate_navigation(mut app: App, s: SessionView) {
+    if !app.shared { return }
+    if app.resumes is .Some(picker) && picker.target is .Some(source) {
+        if app.chat.screen == source.screen && picker_current(app, source) && navigation_matches(source, s) { return }
+    } else if app.branches is .Some(picker) && picker.source is .Remote(source) {
+        if app.chat.screen == source.screen && picker_current(app, source) && navigation_matches(source, s) { return }
+    } else { return }
+    app.resumes = .None
+    app.branches = .None
+    app.pending_resume = .None
+    if app.chat.screen is .Chat | .Resumes | .Tree | .Fork {
+        app.menu = tui.Menu { title: "", labels: [] }
+        app.chat.screen = .Chat
+        app.chat.notice = "Session changed. Reopen the picker."
+    }
+}
+
+priv fn client_navigation(mut client: DaemonClient, mut state: ConversationView, source: PickerTarget)
+    -> protocol.NavigationReport needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if source.grant.is_none() { fail .NotController }
+    let resumes = source.screen is .Resumes
+    let .Navigation(report) = client_inspect(mut client, mut state, source.binding, .Navigation, resumes)? else { fail .InvalidResponse }
+    let slot = view_slot(state, source.binding.session_id)?
+    if !navigation_matches(source, state.sessions[slot]) { fail .StaleRevision }
+    if resumes && (report.current != 0 || !report.nodes.is_empty()) || !resumes && !report.titles.is_empty() { fail .InvalidResponse }
+    move report
+}
+
+priv fn navigation_branches(mut app: App, move source: PickerTarget, move report: protocol.NavigationReport) fails { protocol.Error } {
+    let screen = source.screen
+    let picker = BranchPicker { source: .Remote(move source), current: report.current }
+    let nodes: Vec<TreeNode> = [TreeNode { line: 0, label: "" }]
+    let positions = Map.new<u64, u64>()
+    positions.insert(0, 0)
+    for row in move report.nodes {
+        let parent = positions.lookup(row.parent_id) ?? fail .InvalidResponse
+        let index = nodes.len()
+        if row.item_id <= nodes[index - 1].line || row.label.is_empty() { fail .InvalidResponse }
+        positions.insert(row.item_id, index)
+        nodes[parent].children.push(index)
+        let label = "#${row.item_id} ${row.label}"
+        if screen is .Fork && row.prompt { picker.items.push((row.item_id, label.clone())) }
+        nodes.push(TreeNode { line: row.item_id, label })
+    }
+    let tip = positions.lookup(report.current) ?? fail .InvalidResponse
+    if screen is .Tree { tree_rows(nodes, tip, mut picker.items) }
+    show_remote_branches(mut app, screen, move picker)
+}
+
+priv fn select_resume(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
+    target: protocol.Subscription, session: protocol.Session) -> protocol.Subscription
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if state.uncertain.is_some() { fail .OutcomeUnknown }
+    if session.storage == .ReviewRequired { fail .RecoveryRequired }
+    if session.storage != .Healthy { fail .StorageError }
+    let i = view_slot(state, target.session_id)?
+    let s = state.sessions[i]
+    if state.selected != .Some(target.session_id.clone()) || target.runtime_id != s.snapshot.runtime_id ||
+        session.session_id == target.session_id { fail .StaleBinding }
+    let request = protocol.Resume { session_id: session.session_id.clone(), project: .None, revision: .Some(session.revision) }
+    if s.status == .Live && s.snapshot.agent.agent_id == session.agent_id {
+        request.switch = .Some(next_command(state, target)?)
+        let result = issue_command(mut client, mut state, .SessionResume(move request))?
+        if result.outcome is .Rejected { error } { fail error }
+        return follow_switch(mut client, mut state, result)?
+    }
+    request.project = .Some(project.clone())
+    attach_conversation(mut client, mut state, .SessionResume(move request))?
+}
