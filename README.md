@@ -46,7 +46,7 @@ By default, `bd` starts one [local daemon](docs/bd.md#manage-the-local-daemon) p
 
 **[CodeMode](docs/bd.md#codemode) is built in.** `root` and agents you add with `/agent new NAME` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
-**[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. In standalone mode, the dictation shortcut defaults to **F8** and requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
+**[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. In standalone mode or the idle daemon controller, **F8** starts dictation. It requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
 
 ## Working with bd
 
@@ -54,9 +54,13 @@ Type `/` to browse commands or enter `/help` for shortcuts. In a shared chat, us
 
 Enter `/session` to see the Session ID and who has control. Use `/detach` to leave a task running. It can still change files and incur charges. Use **Esc** to close a menu or interrupt the selected task. Check `bd ls` for Session IDs, `bd watch ID` for read-only output and `bd daemon status` for the service status.
 
+In the **controlling terminal**, click a tool to see its arguments and result, or press **Ctrl+O** for all details in this tab. Use **Alt+↑** to retrieve pending messages. In an idle writer tab, **Ctrl+S** saves a picker default. Review `!` to share Bash output once or `!!` to keep it local. Use `/skill:name` for an available skill and `@all` to message the team.
+
+Observers, `bd watch` and older connections get tool summaries only. Check `bd daemon status`; after work finishes, run `bd daemon restart` and reconnect with the updated client. See [shared chat permissions and upgrade steps](docs/bd.md#manage-the-local-daemon).
+
 ### Standalone terminal
 
-Use `bd --no-daemon` to run tasks in the terminal process. It neither starts nor connects to the daemon. [Standalone sessions](docs/bd.md#standalone-mode) can have a separate history. The table below describes this mode, including standalone-only actions such as retrieving queued messages.
+Use `bd --no-daemon` to run tasks in the terminal process. It neither starts nor connects to the daemon. [Standalone sessions](docs/bd.md#standalone-mode) can have a separate history. To transfer an eligible conversation without sharing the journal, follow the [offline copy procedure](docs/bd.md#copy-a-conversation-between-modes). The table below describes standalone use.
 
 | Task | Action |
 | --- | --- |
