@@ -9,6 +9,7 @@ pub fn main() -> u8 {
             provide { std.tasks.PoolTasks, codemode.host.ScriptEngine } { return coding_agent.serve_daemon(VERSION, watch) }
         }
         if args.get_view(0) is .Some("daemon" | "ls" | "watch" | "recover") { return coding_agent.daemon_cli(args) }
+        if args.get_view(0) == .Some("copy") { return coding_agent.copy_cli(args) }
         if args.get_view(0) == .Some("update") { return update_cli(args) }
         if args.len() == 1 && args[0] == "--version" {
             std.sys.Stdio.write_out("bd $VERSION\n") ?? return 1

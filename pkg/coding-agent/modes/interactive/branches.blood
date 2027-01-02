@@ -109,8 +109,10 @@ priv fn branch_menu(mut app: App, screen: Screen) needs { std.sys.Fs } {
 priv fn fork_by_id(mut app: App, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
     let (dir, path) = journal_home(app)?
     let text = read_journal(dir, path, chat_by_id(app, id)?)?
-    let playback = replay_chat(app.skills.prompt(app.codemode), session_path(embedded_entries(text)?))?
-    let journal = write_branch(dir, path, mut app.session_ids, Journal {}, text)?
+    let entries = embedded_entries(text)?
+    let standalone_writer = standalone_permission(app, entries[0])?
+    let playback = replay_chat(app.skills.prompt(app.codemode), session_path(move entries))?
+    let journal = write_branch(dir, path, mut app.session_ids, Journal { standalone_writer }, text)?
     install_chat(mut app, move playback, move journal)?
     app.chat.startup_notices = true
 }
@@ -121,6 +123,8 @@ priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separ
     if app.chat.journal.failed { fail .StorageUnavailable }
     let (dir, config_path) = journal_home(app)?
     let entries = embedded_entries(read_journal(dir, config_path, source)?)?
+    let target = if separate { Journal {} } else { existing_journal(source) }
+    target.standalone_writer = standalone_permission(app, entries[0])?
     let row = picker.rows[index]
     if row == 0 || row >= entries.len() { fail .StorageUnavailable }
     let draft: Option<PromptDraft> = if entries[row] is .Message { role: .User, .. } {
@@ -133,12 +137,11 @@ priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separ
     let path = session_path(move entries)
     let record = if separate {
         refresh_project_location(mut app)
-        let first = session_entry(app.chat.session, app.chat.journal, app.chat.skill_commands, app.cwd, 0)?
+        let first = session_entry(app.chat.session, target, app.chat.skill_commands, app.cwd, 0)?
         fork_prefix(first, mut path)
     } else { journal_record(marker) }
     let playback = replay_chat(app.skills.prompt(app.codemode), move path)?
     if playback.saved != playback.session.history.len() { fail .StorageUnavailable }
-    let target = if separate { Journal {} } else { existing_journal(source) }
     let journal = write_branch(dir, config_path, mut app.session_ids, move target, record)?
     install_chat(mut app, move playback, move journal)?
     if move draft is .Some(input) {

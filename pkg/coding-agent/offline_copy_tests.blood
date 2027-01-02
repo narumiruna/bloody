@@ -1,0 +1,170 @@
+namespace coding_agent
+
+priv fn copy_fixture(dir: str) -> str needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let tree = new_agent_tree(lineage_id(1), lineage_id(2), true)?
+    tree.sessions[0].has_history = true
+    write_agent_tree(dir, dir, .None, tree)?
+    catalog_fixture(dir, history_journal(2, 1, 1), [
+        .Message { role: .User, content: "first", images: [] }
+        .Call { call_id: "left", name: "read", arguments: r#"{"path":"left.txt"}"# }
+        .Output { call_id: "left", output: "Error: literal", status: .Some(.Ok), duration_ms: .Some(37) }
+        .Message { role: .Assistant, content: "left answer", images: [] }
+        .Branch { parent: 1 }
+        .Selection { choice: ModelChoice { provider: "openai", model: "gpt-5.4" } }
+        .Call { call_id: "right", name: "read", arguments: r#"{"path":"right.txt"}"# }
+        .Output { call_id: "right", output: "other", status: .Some(.Error), truncated: true }
+        .Message { role: .Assistant, content: "right answer", images: [] }
+    ])?
+}
+
+priv fn copy_command(home: str, destination: str, id: str) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.NotFound } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", home)
+        assert copy_cli(["copy", "--to", destination.clone(), id.clone()]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        let command = if destination == "daemon" { "bd -r" } else { "bd --no-daemon -r" }
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        let next = output.strip_prefix("To resume the independent copy:\n$command ")?.strip_suffix("\n")?
+        assert valid_lineage_id(next) && next != id
+        next.clone()
+    }
+}
+
+priv fn copy_turn(mut app: App, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = app.chat.session.submit(text.clone(), false)
+    app.chat.session.reply(ai.Completion { text: "reply to $text", usage: .None })
+    assert app.chat.session.next() is .Idle
+    save_session(mut app)
+    assert !app.chat.journal.failed && !app.chat.journal.deferred
+}
+
+test "offline copy round trips independent IDs and both branches without running tools or mutating the source" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-copy") { home =>
+            let store = temp_store(home)?
+            let dir = store.dir.clone()
+            let original = copy_fixture(dir)?
+            let id = lineage_id(2)
+            let path = "$dir/sessions/$id.jsonl"
+            let before = std.sys.Fs.lstat(path)?
+            let metadata = std.sys.Fs.read_text("$dir/agents/${lineage_id(1)}.json")?
+            let local = copy_command(home, "standalone", id)?
+            let file = "$dir/standalone/sessions/$local.jsonl"
+            let st = std.sys.Fs.lstat(file)?
+            assert st.mode == DAEMON_LOCK_MODE && st.nlink == 1 && st.file_id() != before.file_id()
+            let first = std.sys.Fs.read_text(file)?
+            assert first[first.find("\n")?..] == original[original.find("\n")?..]
+            assert embedded_entries(first)?[0] is .Message { standalone_writer: .Some(true), session_id: .None, .. }
+            assert standalone_only(home, local) && !standalone_only(home, id)
+            assert other_mode_hint(local, false, false).contains("bd --no-daemon -r $local")
+            assert other_mode_hint(id, false, true).contains("bd -r $id")
+            assert other_mode_hint(id, true, true).contains("bd --fork $id")
+            let app = App { dir: dir.clone(), config_path: dir.clone(), settings: key_settings(), cwd: home.clone() }
+            {
+                let pin = use_standalone_storage(mut app)?
+                defer std.sys.Fs.close_quiet(move pin)
+                resume_by_id(mut app, local)?
+                assert app.chat.session.next() is .Idle && app.chat.sent == ["first"]
+                assert app.chat.transcript.contains("right answer") && !app.chat.transcript.contains("left answer")
+                let picker = BranchPicker { source: branch_source(app)?, current: 9, rows: [4] }
+                switch_branch(mut app, picker, 0, false)?
+                assert app.chat.session.next() is .Idle && app.chat.transcript.contains("left answer")
+                assert !app.chat.transcript.contains("right answer") && app.chat.journal.standalone_writer == .Some(true)
+                copy_turn(mut app, "continued")
+                assert (try offline_copy(home, local, true)) is .Err(.StorageBusy)
+                assert (try offline_copy(home, id, false)) is .Err(.StorageBusy)
+            }
+            let saved = std.sys.Fs.read_text(file)?
+            assert saved.starts_with(first) && saved.contains("reply to continued")
+            let shared = copy_command(home, "daemon", local)?
+            let copy = "$dir/sessions/$shared.jsonl"
+            assert shared != id && !standalone_only(home, shared) && std.sys.Fs.lstat(copy)?.file_id() != st.file_id()
+            let registry = AgentRegistry {}
+            let plan = plan_root(mut registry, store, .Open(shared.clone()), "/old", false, true)?
+            assert plan.tree.root_agent_id != lineage_id(1) && plan.tree.sessions[0].legacy
+            let key = WorkKey { agent_id: plan.tree.root_agent_id.clone(), session_id: shared, runtime_id: lineage_id(3) }
+            let runtime = read_session(plan.store, plan.tree, key, "new", ai.Provider.OpenAI.model("gpt-5.4")?, .Auto, true)?
+            assert runtime.writer && runtime.session.next() is .Idle && runtime.session.queued() == 0
+            assert runtime.session.history[6] is .Message(m) && m.content == "reply to continued"
+            assert runtime.journal.outcomes.lookup(3) is .Some(ResultSummary { status: .Ok, duration_ms: 37, .. })
+            let current = std.sys.Fs.read_text(copy)?
+            assert !current.contains("standalone_writer") && current[current.find("\n")?..] == saved[saved.find("\n")?..]
+            let branch = prepare_history(runtime.journal, current, runtime.journal, .Branch(9), "new", "/old")?
+            commit_journal(dir, dir, mut branch.staged)?
+            let resumed = read_session(plan.store, plan.tree, key, "new", runtime.model, .Auto, true)?
+            assert resumed.session.next() is .Idle && resumed.session.history[4] is .Message(m) && m.content == "right answer"
+            assert resumed.journal.outcomes.lookup(3) is .Some(ResultSummary { status: .Error, truncated: true, .. })
+            assert std.sys.Fs.lstat(path)? == before && std.sys.Fs.read_text(path)? == original && std.sys.Fs.read_text(file)? == saved
+            assert std.sys.Fs.read_text("$dir/agents/${lineage_id(1)}.json")? == metadata && std.sys.Fs.list("$dir/agents")?.len() == 1
+            assert std.sys.Fs.list("$dir/sessions")?.len() == 2 && std.sys.Fs.list("$dir/standalone/sessions")?.len() == 1
+            assert !std.sys.Fs.exists("$dir/recovery")? && !std.sys.Fs.exists("$dir/daemon.sock")?
+        }?
+    }
+}
+
+test "offline copy requires a durable standalone writer and preserves it through resume and both kinds of fork" {
+    provide { std.sys.Host, std.os.Libc } {
+        for writer in [true, false] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-copy-role") { home =>
+                let dir = open_dir(home)?
+                let app = App { dir: dir.clone(), config_path: dir.clone(), settings: key_settings(), cwd: home.clone() }
+                let base = "$dir/standalone/sessions"
+                let original = ""
+                let forked = ""
+                {
+                    let pin = use_standalone_storage(mut app)?
+                    defer std.sys.Fs.close_quiet(move pin)
+                    app.chat.writer = writer
+                    copy_turn(mut app, "first")
+                    copy_turn(mut app, "second")
+                    original = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+                    let first = std.sys.Fs.read_text("$base/$original.jsonl")?
+                    let entries = embedded_entries(first)?
+                    assert entries[0] is .Message { standalone_writer: .Some(role), .. } && role == writer
+                    assert entries[1] is .Message { standalone_writer: .None, .. }
+                    app.chat.writer = !writer
+                    assert (try append_chat(mut app)) is .Err(.UnsafePermissions)
+                    assert (try resume_by_id(mut app, original)) is .Err(.UnsafePermissions)
+                    assert (try fork_by_id(mut app, original)) is .Err(.UnsafePermissions)
+                    let picker = BranchPicker { source: branch_source(app)?, current: 4, rows: [3] }
+                    assert (try switch_branch(mut app, picker.clone(), 0, true)) is .Err(.UnsafePermissions)
+                    assert std.sys.Fs.list(base)?.len() == 1
+                    app.chat.writer = writer
+                    resume_by_id(mut app, original)?
+                    switch_branch(mut app, picker, 0, true)?
+                    forked = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+                    let prefix = embedded_entries(std.sys.Fs.read_text("$base/$forked.jsonl")?)?
+                    assert prefix[0] is .Message { standalone_writer: .Some(role), .. } && role == writer
+                    assert !app.chat.sent.contains("second") && app.chat.editor.text == "second"
+                    fork_by_id(mut app, original)?
+                    assert std.sys.Fs.read_text("$base/${app.chat.journal.name}")? == first
+                }
+                if writer {
+                    let shared = offline_copy(home, forked, true)?
+                    assert shared != original && shared != forked && std.sys.Fs.exists("$dir/sessions/$shared.jsonl")?
+                } else {
+                    assert (try offline_copy(home, original, true)) is .Err(.UnsafePermissions)
+                    assert (try offline_copy(home, forked, true)) is .Err(.UnsafePermissions)
+                    assert !std.sys.Fs.exists("$dir/sessions")?
+                }
+            }?
+        }
+    }
+}
+
+test "offline copy CLI rejects unsafe flags and IDs before opening any files" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-copy-cli") { home =>
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("HOME", home)
+                assert copy_cli(["copy", "--help"]) == 0 && std.sys.Stdio.Capture.stdout_text()?.contains(COPY_USAGE)
+                assert copy_cli(["copy", "--to", "other", lineage_id(2)]) == 2
+                assert copy_cli(["copy", "--to", "standalone", "../private"]) == 2
+                assert copy_cli(["copy", "--to", "daemon", lineage_id(2), "-p", "message"]) == 2
+                assert copy_cli(["copy", "--to", "daemon"]) == 2
+                assert !std.sys.Fs.exists("$home/.bd")? && std.sys.Stdio.Capture.stderr_text()?.contains(COPY_USAGE)
+            }
+        }?
+    }
+}

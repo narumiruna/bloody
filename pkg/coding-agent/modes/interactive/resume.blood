@@ -18,6 +18,12 @@ priv fn embedded_entries(text: str) -> Vec<SessionEntry> fails { StorageError } 
     move entries
 }
 
+priv fn standalone_permission(app: App, header: SessionEntry) -> Option<bool> fails { StorageError } {
+    let .Message { standalone_writer, .. } = header else { fail .StorageUnavailable }
+    if standalone_writer is .Some(writer) && (app.standalone.is_none() || app.chat.writer != writer) { fail .UnsafePermissions }
+    standalone_writer
+}
+
 priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
     if !valid_session_id(id) { fail .StorageUnavailable }
     let (dir, path) = journal_home(app)?
@@ -294,8 +300,10 @@ priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
 priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
     let (dir, path) = journal_home(app)?
     let entries = embedded_entries(read_journal(dir, path, chat)?)?
+    let journal = existing_journal(chat)
+    journal.standalone_writer = standalone_permission(app, entries[0])?
     let playback = replay_chat(app.skills.prompt(app.codemode), session_path(move entries))?
-    install_chat(mut app, move playback, existing_journal(chat))?
+    install_chat(mut app, move playback, move journal)?
 }
 
 priv fn install_chat(mut app: App, move playback: Playback, move journal: Journal) needs { std.sys.Fs } fails { StorageError } {

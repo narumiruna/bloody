@@ -114,7 +114,7 @@ priv fn recovery_tree(locks: RecoveryLocks, agents: u64, recovery: u64, guard: R
     move tree
 }
 
-priv fn recovery_history(tree: AgentTree, id: str, text: str) -> str fails { StorageError } {
+priv fn validated_history(tree: Option<view AgentTree>, id: str, text: str) -> Playback fails { StorageError } {
     if !text.ends_with("\n") { fail .StorageUnavailable }
     let entries = decode_journal(text)?
     let .Message { images, skill_command, attachment_at, literal, meter, peer, .. } = entries[0]
@@ -122,7 +122,7 @@ priv fn recovery_history(tree: AgentTree, id: str, text: str) -> str fails { Sto
     if !images.is_empty() || skill_command.is_some() || attachment_at.is_some() || literal.is_some() || meter.is_some() || peer.is_some() {
         fail .StorageUnavailable
     }
-    check_history_header(.Some(tree), id, entries[0])?
+    check_history_header(tree, id, entries[0])?
     let _ = tree_nodes(entries)?
     let lines = text.split_views("\n")
     if lines.len() < entries.len() { fail .StorageUnavailable }
@@ -131,7 +131,7 @@ priv fn recovery_history(tree: AgentTree, id: str, text: str) -> str fails { Sto
     let pending = Set.new<str>()
     for i in 1..entries.len() {
         if entries[i] is .Message { root_agent_id: .Some(_), .. } | .Message { agent_id: .Some(_), .. } |
-            .Checkpoint { version: 0, .. } { fail .StorageUnavailable }
+            .Message { standalone_writer: .Some(_), .. } | .Checkpoint { version: 0, .. } { fail .StorageUnavailable }
         if entries[i] is .Call { call_id, .. } {
             if call_id.trim().is_empty() || !pending.insert(call_id.clone()) { fail .StorageUnavailable }
         }
@@ -145,7 +145,11 @@ priv fn recovery_history(tree: AgentTree, id: str, text: str) -> str fails { Sto
         }
         prefix += lines[i].len() + 1
     }
-    let playback = replay_chat("", session_path(move entries))?
+    replay_chat("", session_path(move entries))?
+}
+
+priv fn recovery_history(tree: AgentTree, id: str, text: str) -> str fails { StorageError } {
+    let playback = validated_history(.Some(tree), id, text)?
     let unsent: u64 = 0
     for input in playback.recovery.inputs { if !input.resolved { unsent += 1 } }
     let unfinished: u64 = 0

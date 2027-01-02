@@ -1,0 +1,220 @@
+namespace coding_agent
+
+priv const COPY_USAGE: str = "Usage: bd copy --to daemon|standalone ID"
+
+priv fn other_mode_hint(id: str, fork_session: bool, shared: bool) -> str {
+    let action = if fork_session { "--fork" } else { "-r" }
+    let command = if shared { "bd" } else { "bd --no-daemon" }
+    let destination = if shared { "standalone" } else { "daemon" }
+    "Use '$command $action $id'. To copy instead, see 'bd copy --help' before running 'bd copy --to $destination $id' offline."
+}
+
+priv fn standalone_only(home: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !std.path.is_abs(home) || !valid_session_id(id) { return false }
+    let dir = std.path.join(std.sys.Fs.resolve(home) ?? return false, ".bd")
+    let config = daemon_directory(dir, false) ?? return false
+    defer close_daemon_directory(move config)
+    let root = "${directory_path(config.pin) ?? return false}/."
+    let local = "$root/standalone"
+    let _ = daemon_entry(local, DAEMON_DIR_MODE) ?? return false
+    let _ = daemon_entry("$local/sessions", DAEMON_DIR_MODE) ?? return false
+    let _ = daemon_entry("$local/sessions/$id.jsonl", DAEMON_LOCK_MODE) ?? return false
+    let _ = saved_chat(local, local, "$id.jsonl") ?? return false
+    if !(recovery_absent("$root/sessions") ?? return false) {
+        let _ = daemon_entry("$root/sessions", DAEMON_DIR_MODE) ?? return false
+        if !(recovery_absent("$root/sessions/$id.jsonl") ?? return false) { return false }
+    }
+    let trees = list_agent_trees(root, dir) ?? return false
+    (lookup_tree(trees, id) ?? return false).is_none()
+}
+
+priv fn copy_folder(mut locks: RecoveryLocks, path: str, mount: u64) -> u64
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let i = recovery_folder(mut locks, path)?
+    let pin: view RecoveryPin = locks.pins[i]
+    if skill_mount(pin.fd) != .Some(mount) { fail .UnsafePermissions }
+    std.sys.Fs.lock(pin.fd, .ExclusiveNonBlocking) ?? fail .StorageBusy
+    verify_recovery_pin(pin)?
+    i
+}
+
+priv fn copy_owner(mut locks: RecoveryLocks, root: str, mount: u64, id: str, next: str, to_daemon: bool) -> Option<AgentTree>
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let folder = "$root/agents"
+    if recovery_absent(folder)? {
+        if !to_daemon { fail .UnsafePermissions }
+        locks.absent.push(folder)
+        return .None
+    }
+    let i = copy_folder(mut locks, folder, mount)?
+    let path = directory_path(locks.pins[i].fd)?
+    let files = std.sys.Fs.list("$path/.") ?? fail .StorageUnavailable
+    let seen = Set.new<str>()
+    let owner: Option<AgentTree> = .None
+    for file in files {
+        let name = file.name.strip_suffix(".json") ?? fail .StorageUnavailable
+        let tree = read_tree_file(locks.pins[i].fd, name)? ?? fail .StorageUnavailable
+        for a in tree.agents {
+            if a.agent_id == id || a.agent_id == next || !seen.insert(a.agent_id.clone()) { fail .UnsafePermissions }
+        }
+        for binding in tree.sessions {
+            if std.text.eq_ignore_ascii_case(binding.session_id, next) || !seen.insert(binding.session_id.clone()) { fail .UnsafePermissions }
+            if binding.session_id != id {
+                if std.text.eq_ignore_ascii_case(binding.session_id, id) { fail .UnsafePermissions }
+                continue
+            }
+            if to_daemon || binding.agent_id != tree.root_agent_id || !binding.has_history || !tree.agents[0].writer {
+                fail .UnsafePermissions
+            }
+            if recovery_file(mut locks, "$path/${file.name}", STORAGE_LIMIT)? != std.json.encode(tree) { fail .ConfigChanged }
+            owner = .Some(tree.clone())
+        }
+    }
+    if !to_daemon && owner.is_none() { fail .UnsafePermissions }
+    move owner
+}
+
+priv fn copy_history(owner: Option<view AgentTree>, id: str, text: str) -> str fails { StorageError } {
+    let end = text.find("\n") ?? fail .StorageUnavailable
+    let header = decode_record(text[..end], false)?
+    let .Message { content, cwd, choice, standalone_writer, session_id, agent_id, .. } = header else { fail .StorageUnavailable }
+    if agent_id.is_some() && session_id.is_none() { fail .StorageUnavailable }
+    if (owner.is_none() && standalone_writer != .Some(true)) || (owner.is_some() && standalone_writer.is_some()) {
+        fail .UnsafePermissions
+    }
+    let playback = validated_history(owner, id, text)?
+    if playback.saved != playback.session.history.len() || (playback.recovery.inputs.any { input => !input.resolved }) {
+        fail .StorageUnavailable
+    }
+    let result = journal_record(.Message {
+        role: .Developer, content: content.clone(), images: [], cwd: cwd.clone(), choice: choice.clone()
+        standalone_writer: if owner.is_some() { .Some(true) } else { .None }
+    })
+    let tail = text[end + 1..]
+    if result.len() + tail.len() > SESSION_LIMIT { fail .StorageUnavailable }
+    result.push(tail)
+    move result
+}
+
+priv fn verify_copy(lease: DaemonLease, locks: RecoveryLocks, local: std.os.Fd, folder: std.os.Fd, target: str)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    check_daemon_lease(lease) ?? fail .ConfigChanged
+    let _ = check_daemon_pin(local, "${directory_path(lease.dir.pin)?}/standalone", DAEMON_DIR_MODE) ?? fail .ConfigChanged
+    let _ = check_daemon_pin(folder, target, DAEMON_DIR_MODE) ?? fail .ConfigChanged
+    for path in locks.absent { if !recovery_absent(path)? { fail .ConfigChanged } }
+    for pin in locks.pins { verify_recovery_pin(pin)? }
+}
+
+priv fn publish_copy(lease: DaemonLease, locks: RecoveryLocks, local: std.os.Fd, folder: std.os.Fd, target: str, next: str, text: str)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let path = "${directory_path(folder)?}/$next.jsonl"
+    let stage = std.sys.AtomicFile.create(path, 0o600) ?? fail .StorageUnavailable
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move stage)
+    defer discard_image_stage(tmp, move fd)
+    journal_owner(fd)?
+    check_private(std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable)?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageBusy
+    std.sys.Fs.write_all(fd, text) ?? fail .StorageUnavailable
+    std.sys.Fs.sync(fd, .Stable) ?? fail .StorageUnavailable
+    let ready = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    let file = ready.file_id() ?? fail .UnsafePermissions
+    check_private(ready)?
+    verify_copy(lease, locks, local, folder, target)?
+    if ready.len != text.len() || (std.sys.Fs.stat_os(tmp) ?? fail .ConfigChanged) != ready { fail .ConfigChanged }
+    std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path)) ?? fail .StorageUnavailable
+    errdefer {
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.file_id() == .Some(file) {
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.sync(folder, .Stable)
+        }
+    }
+    if (std.sys.Fs.stat_os(tmp) ?? fail .ConfigChanged).file_id() != .Some(file) { fail .ConfigChanged }
+    std.sys.Fs.remove_os(tmp) ?? fail .StorageUnavailable
+    std.sys.Fs.sync(folder, .Stable) ?? fail .StorageUnavailable
+    std.sys.Fs.sync(local, .Stable) ?? fail .StorageUnavailable
+    std.sys.Fs.sync(lease.dir.pin, .Stable) ?? fail .StorageUnavailable
+    verify_copy(lease, locks, local, folder, target)?
+    if (check_daemon_pin(fd, path, DAEMON_LOCK_MODE) ?? fail .ConfigChanged) != file ||
+        (std.sys.Fs.stat_fd(fd) ?? fail .ConfigChanged).len != text.len() { fail .ConfigChanged }
+}
+
+priv fn offline_copy(home: str, id: str, to_daemon: bool) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    if !std.path.is_abs(home) || !valid_session_id(id) { fail .StorageUnavailable }
+    let path = std.path.join(std.sys.Fs.resolve(home) ?? fail .StorageUnavailable, ".bd")
+    let _ = daemon_entry(path, DAEMON_DIR_MODE) ?? fail .UnsafePermissions
+    let lease = acquire_daemon_lock(path, true) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .StorageBusy
+        _ => fail .UnsafePermissions
+    }
+    defer release_daemon_lock(move lease)
+    std.sys.Fs.lock(lease.dir.pin, .ExclusiveNonBlocking) ?? fail .StorageBusy
+    if !recovery_absent(lease.dir.socket)? { fail .StorageBusy }
+    let root = "${directory_path(lease.dir.pin)?}/."
+    let mount = skill_mount(lease.dir.pin) ?? fail .UnsafePermissions
+    let locks = RecoveryLocks { mode: .ExclusiveNonBlocking, pins: Vec.new_linear<RecoveryPin>(), absent: [lease.dir.socket.clone()] }
+    defer release_recovery(move locks)
+    let recovery = "$root/recovery"
+    if recovery_absent(recovery)? { locks.absent.push(recovery) }
+    else {
+        let i = copy_folder(mut locks, recovery, mount)?
+        let entries = std.sys.Fs.list("${directory_path(locks.pins[i].fd)?}/.") ?? fail .StorageUnavailable
+        if !entries.is_empty() { fail .StorageBusy }
+    }
+    let next = (std.Uuid.v7() ?? fail .StorageUnavailable).text()
+    if next == id { fail .StorageUnavailable }
+    let owner = copy_owner(mut locks, root, mount, id, next, to_daemon)?
+    if to_daemon && recovery_absent("$root/standalone")? { fail .StorageUnavailable }
+    let local = open_standalone_dir("$root/standalone", mount)?
+    defer std.sys.Fs.close_quiet(move local)
+    journal_owner(local)?
+    std.sys.Fs.lock(local, .ExclusiveNonBlocking) ?? fail .StorageBusy
+    let standalone = "${directory_path(local)?}/sessions"
+    let managed = "$root/sessions"
+    let (source, target) = if to_daemon { (standalone, managed) } else { (managed, standalone) }
+    let i = copy_folder(mut locks, source, mount)?
+    let base = directory_path(locks.pins[i].fd)?
+    let entries = std.sys.Fs.list("$base/.") ?? fail .StorageUnavailable
+    if !(entries.any { entry => entry.name == "$id.jsonl" }) { fail .StorageUnavailable }
+    let text = recovery_file(mut locks, "$base/$id.jsonl", SESSION_LIMIT)?
+    let copy = copy_history(owner.view_of(), id, text)?
+    let folder = open_standalone_dir(target, mount)?
+    defer std.sys.Fs.close_quiet(move folder)
+    journal_owner(folder)?
+    std.sys.Fs.lock(folder, .ExclusiveNonBlocking) ?? fail .StorageBusy
+    locks.absent.push("$base/$next.jsonl")
+    locks.absent.push("${directory_path(folder)?}/$id.jsonl")
+    for pin in locks.pins {
+        if skill_mount(pin.fd) != .Some(mount) { fail .UnsafePermissions }
+    }
+    publish_copy(lease, locks, local, folder, target, next, copy)?
+    move next
+}
+
+pub fn copy_cli(args: [str]) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    if args.len() == 2 && args[0] == "copy" && args[1] is "-h" | "--help" {
+        std.sys.Stdio.write_out("$COPY_USAGE\nCopy all branches from the other mode to a new ID. The source stays unchanged.\nClose all standalone terminals and stop the daemon safely first. Complete any recovery.\nOnly a daemon root writer or a standalone journal with a recorded writer can be copied.\n") ?? return 1
+        return 0
+    }
+    if args.len() != 4 || args[0] != "copy" || args[1] != "--to" || !(args[2] is "daemon" | "standalone") || !valid_session_id(args[3]) {
+        std.sys.Stdio.eprintln(COPY_USAGE)
+        return 2
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { std.sys.Stdio.eprintln("Set HOME to use ~/.bd."); return 1 }
+    let shared = args[2] == "daemon"
+    let next = offline_copy(home, args[3], shared) catch {
+        e => {
+            let reason = match e {
+                .StorageBusy => "Close standalone terminals, stop the daemon safely and complete any recovery. Do not remove locks, sockets or guards."
+                .UnsafePermissions => "Cannot verify private storage or writer permissions. Use a root writer session with recorded ownership."
+                .ConfigChanged => "Storage changed during the copy. Check the session and try again."
+                _ => "Check the source ID, history and private storage. Incomplete sessions cannot be copied."
+            }
+            std.sys.Stdio.eprintln("Copy refused. $reason")
+            return 1
+        }
+    }
+    let command = if shared { "bd -r $next" } else { "bd --no-daemon -r $next" }
+    std.sys.Stdio.write_out("To resume the independent copy:\n$command\n") ?? return 1
+    0
+}

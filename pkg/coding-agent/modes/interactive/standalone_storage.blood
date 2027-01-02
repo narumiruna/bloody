@@ -35,6 +35,7 @@ priv fn use_standalone_storage(mut app: App) -> std.os.Fd needs { std.sys.Fs } f
     let mount = skill_mount(config) ?? fail .StorageUnavailable
     let pin = open_standalone_dir("${directory_path(config)?}/standalone", mount)?
     errdefer std.sys.Fs.close_quiet(move pin)
+    std.sys.Fs.lock(pin, .SharedNonBlocking) ?? fail .StorageBusy
     let dir = "${directory_path(pin)?}/."
     let sessions = open_standalone_dir("$dir/sessions", mount)?
     defer std.sys.Fs.close_quiet(move sessions)

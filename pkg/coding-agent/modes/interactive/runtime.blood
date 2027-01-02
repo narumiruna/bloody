@@ -509,6 +509,7 @@ pub fn run_with_callbacks(args: Vec<str>) -> u8 needs {
        bd ls
        bd watch ID
        bd recover ROOT_AGENT_ID [--confirm REVIEW_ID]
+       bd copy --to daemon|standalone ID
        bd update
 
 Start or connect to the shared local daemon for this home directory.
@@ -532,6 +533,8 @@ Options:
 Use bd ls to list saved sessions and bd watch ID to read a saved conversation.
 Use bd recover ROOT_AGENT_ID to review an unclean shutdown before confirming.
 These commands can also start the daemon. Use bd daemon status to check it.
+Use bd --no-daemon -r ID for standalone history. To copy all branches offline,
+close standalone terminals, stop the daemon safely and run bd copy --help.
 Run bd update to replace this executable with the latest GitHub release.
 
 Examples:
@@ -558,7 +561,13 @@ Examples:
         std.sys.Stdio.eprintln("Set HOME to use ~/.bd.")
         return 1
     }
-    if !opts.no_daemon { return daemon_chat(home, opts) }
+    if !opts.no_daemon {
+        if opts.resume is .Some(id) && standalone_only(home, id) {
+            std.sys.Stdio.eprintln("Standalone session. ${other_mode_hint(id, opts.fork_session, false)}")
+            return 1
+        }
+        return daemon_chat(home, opts)
+    }
     try {
         let config = std.sys.Fs.open(open_dir(home)?, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move config)
@@ -572,7 +581,7 @@ Examples:
         let standalone: Option<std.os.Fd> = if isolated { .Some(use_standalone_storage(mut app)?) } else { .None }
         defer { if move standalone is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
         if isolated && opts.resume is .Some(id) && (try chat_by_id(app, id)).is_err() {
-            std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. Use bd -r ID for shared sessions.")
+            std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. For a shared session: ${other_mode_hint(id, opts.fork_session, true)}")
             return 1
         }
         app.trust_override = opts.trust_override
