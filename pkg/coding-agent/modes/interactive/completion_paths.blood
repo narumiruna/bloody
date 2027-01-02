@@ -118,7 +118,7 @@ priv fn insert_path(mut app: App, label: str) {
     let pos = app.chat.editor.position()
     let .Some(start) = app.paths.start else { return }
     let folder = label.ends_with("/")
-    let special = start == 0 && (label.starts_with("/") || label.starts_with("!") || label.starts_with("@"))
+    let special = label.starts_with("@") || (start == 0 && (label.starts_with("/") || label.starts_with("!")))
     let spaces = for c in label.chars() { if std.text.is_whitespace(c) { break true } } else { false }
     let quoted = special || spaces
     let marker = if folder && app.paths.fuzzy { "@" } else { "" }

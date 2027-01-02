@@ -143,6 +143,17 @@ test "plain paths complete one level at a time and Tab forces a prefix search" {
         assert app.chat.suggestions.labels == ["src/my docs/hello.txt"]
         on_key(mut app, .Tab)
         assert app.chat.editor.text == "read \"src/my docs/hello.txt\"" && app.chat.sent.is_empty()
+        std.sys.Fs.create_dir("$root/@docs")?
+        std.sys.write_text("$root/@docs/file", "")?
+        completion_text(mut app, "see ")
+        on_key(mut app, .Tab)
+        finish_paths(mut app, mut scan)
+        assert app.chat.suggestions.labels[0] == "@docs/"
+        on_key(mut app, .Tab)
+        finish_paths(mut app, mut scan)
+        assert app.chat.suggestions.labels == ["@docs/file"]
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "see \"@docs/file\""
         for prefix in ["./", "~/", "$root/", ""] {
             completion_text(mut app, "read ${prefix}src/mo")
             finish_paths(mut app, mut scan)
