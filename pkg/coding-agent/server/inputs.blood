@@ -22,6 +22,13 @@ priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) 
     needs { std.sys.Fs } fails { protocol.Error } {
     if root.saving.is_some() || root.store.blocked { fail .Busy }
     if submit.text.trim().is_empty() || submit.recipients.len() >= AGENT_LIMIT { fail .InvalidParams }
+    let broadcast = submit.addressed.is_some() && !submit.recipients.is_empty()
+    if submit.addressed.is_some() && (submit.skill.is_some() || skill_credentials(submit.text)) { fail .InvalidParams }
+    if submit.attachment_at is .Some(at) {
+        if !root.owners[owner].runtime.writer { fail .Forbidden }
+        if !submit.recipients.is_empty() || submit.addressed.is_some() || !valid_attachment(submit.text, at) ||
+            submit.text[..at].trim().is_empty() { fail .InvalidParams }
+    }
     let indices: Vec<u64> = [owner]
     for target in submit.recipients {
         let record = tree_record(root.tree, target.agent_id) ?? fail .StaleBinding
@@ -30,10 +37,21 @@ priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) 
         if indices.contains(i) || root.owners[i].runtime.key.agent_id != target.agent_id { fail .InvalidParams }
         indices.push(i)
     }
+    if broadcast {
+        for agent in root.tree.agents {
+            if !agent.closed && !(indices.any { i => root.owners[i].runtime.key.agent_id == agent.agent_id }) { fail .StaleBinding }
+        }
+    }
     for index in indices {
-        let r = root.owners[index].runtime
-        if !owner_idle(root.owners[index]) { fail .Busy }
+        let recipient = root.owners[index]
+        let r = recipient.runtime
         if r.model_required { fail .Forbidden }
+        if !runtime_can_submit(r) { fail .Busy }
+        if !owner_idle(recipient) {
+            if !broadcast || !r.running || !r.session.busy() || recipient.closing || recipient.unsaved.is_some() ||
+                recipient.decision.is_some() || recipient.question.is_some() || recipient.waiting_for.is_some() || r.journal.failed { fail .Busy }
+            check_queue_budget(r, submit.text)?
+        }
         let record = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
         if record.closed || record.current_session_id != r.key.session_id { fail .StaleBinding }
         tree_check_owner(root.tree, r.key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StorageError
@@ -54,8 +72,9 @@ priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) 
     move indices
 }
 
-priv fn stage_submission(mut root: RootRegistry, owner: u64, submit: protocol.Submit, cwd: str)
+priv fn stage_submission(mut root: RootRegistry, owner: u64, submit: protocol.Submit, cwd: str, expanded: Option<str> = .None)
     -> SubmissionJob needs { std.sys.Fs } fails { protocol.Error } {
+    if submit.skill.is_some() != expanded.is_some() || (submit.skill.is_some() && !submit.recipients.is_empty()) { fail .InvalidParams }
     let indices = submit_targets(root, owner, submit)?
     let tree = root.tree.clone()
     let inputs: Vec<RecipientInput> = []
@@ -80,7 +99,13 @@ priv fn stage_submission(mut root: RootRegistry, owner: u64, submit: protocol.Su
         }
     }
     for i in indices {
-        if !runtime_submit(mut root.owners[i].runtime, submit.text.clone(), false) { fail .Internal }
+        let at = root.owners[i].runtime.session.history.len()
+        let command: Option<str> = if submit.skill.is_some() { .Some(submit.text[..submit.attachment_at ?? submit.text.len()].clone()) } else { .None }
+        let content = expanded.clone() ?? submit.text.clone()
+        if !runtime_submit(mut root.owners[i].runtime, move content, submit.addressed ?? false, command, submit.addressed.is_some()) {
+            fail .Internal
+        }
+        if submit.skill.is_none() && submit.attachment_at is .Some(offset) { root.owners[i].runtime.journal.attachments.insert(at, offset) }
         let key = runtime_operation(mut root.owners[i].runtime)
         root.owners[i].runtime.commit = .Some(key.clone())
         let r = root.owners[i].runtime

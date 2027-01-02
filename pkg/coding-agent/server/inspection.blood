@@ -1,7 +1,7 @@
 namespace coding_agent
 
 priv fn inspect_session(root: RootRegistry, ctx: ExecutionContext, client: u64, p: protocol.Inspect)
-    -> protocol.Inspection needs { std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    -> protocol.Inspection needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { protocol.Error } {
     let target = p.subscription
     let i = root.owners.find_index { owner => owner.runtime.key.session_id == target.session_id } ?? fail .RuntimeGone
     let owner = root.owners[i]
@@ -13,6 +13,10 @@ priv fn inspect_session(root: RootRegistry, ctx: ExecutionContext, client: u64, 
         if owner.runtime.commit.is_some() || !owner.runtime.staged.is_empty() { fail .Busy }
     }
     match p.kind {
+        .Skills => .Skills(inspect_skills(root, ctx, client, p.control_epoch)?)
+        .Queue => .Queue(inspect_queue(root, i, client, p)?)
+        .Navigation => .Navigation(inspect_navigation(root, i, ctx, client, p.resumes ?? false, p.control_epoch)?)
+        .Execution => .Execution(inspect_execution(root, i, client, std.sys.Clock.now(), p.control_epoch)?)
         .Usage => .Usage(inspect_usage(owner.runtime))
         .Tools => .Tools(inspect_tools(owner.runtime, ctx)?)
         .Mcp => .Mcp(inspect_mcp(root, i, ctx, client)?)

@@ -27,8 +27,19 @@ pub struct Start { pub project: Project, pub fork: Option<History> = .None }
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct CardRead {
+    pub runtime_id: str
+    pub revision: u64
+    pub control_epoch: u64
+    pub item_id: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Read {
     pub session_id: str
+    @std.Json(omit_empty)
+    pub cards: Option<CardRead> = .None
     pub cursor: Option<PageCursor> = .None
     pub preview: bool = false
 }

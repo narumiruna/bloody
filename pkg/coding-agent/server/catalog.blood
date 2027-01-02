@@ -31,7 +31,7 @@ priv fn catalog_history_rows(history: [ai.Item], received: Set<u64>, attachments
                 item_id = pending.pop_front() ?? fail .StorageUnavailable
                 let .Call(call) = history[item_id] else { fail .StorageUnavailable }
                 if call.call_id != call_id { fail .StorageUnavailable }
-                let name = if valid_agent_name(call.name) { call.name.clone() } else { "tool" }
+                let name = if valid_agent_name(call.name) && card_visible(call.name) { call.name.clone() } else { "tool" }
                 let result = if results.lookup(i) is .Some(info) {
                     match info.status {
                         .Ok => "ok"
@@ -118,6 +118,7 @@ priv fn catalog_reply(dir: str, config_path: str, guards: [RecoveryGuard], id: u
     needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
     if method is .SessionLoadedList { return .Sessions(protocol.Sessions { sessions: [] }) }
     if method is .SessionRead(read) {
+        if read.cards.is_some() { fail .RuntimeGone }
         if !valid_session_id(read.session_id) { fail .InvalidParams }
         if read.preview { fail .StaleCursor }
     } else if !(method is .SessionList | .AgentList) { fail .UnknownMethod }

@@ -8,7 +8,14 @@ priv fn show_help(mut app: App) {
             lines.push(help_row("/detach", "Leave work running · bd -r ID to rejoin"))
             lines.push(help_row("/control [claim|release]", "Manage control of this agent tree"))
             lines.push(help_row("/session", command_description(app, "/session")))
-            lines.push(help_row("Ctrl+S", "Save the list in /scoped-models"))
+            if !app.parity {
+                lines.push("Tool summaries only · restart the daemon when safe to upgrade")
+                lines.push(help_row("Ctrl+S", "Save the list in /scoped-models"))
+            } else {
+                lines.push("Controller: load masked tool details on demand · observers see summaries")
+                lines.push("Ctrl+S saves defaults for an idle controller with write access · Enter selects for this tab")
+                lines.push("Offline: bd copy --to standalone|daemon ID · stop all sessions first")
+            }
         }
     }
     for (key, action) in [
@@ -45,8 +52,9 @@ priv fn show_help(mut app: App) {
         ("Ctrl+S", "Save picker default")
         ("Ctrl+X", "Copy the sign-in URL in browser login")
     ] {
-        if app.shared && (key is "@name / @all" | "! / !!" | "/skill:name" | "Ctrl+S" ||
-            key == key_label(app, .TakeQueue) || key == key_label(app, .Shortcut("codex_voice"))) { continue }
+        if app.shared && (!app.parity || !app.remote_controller) && (key is "@name / @all" | "! / !!" | "/skill:name" | "Ctrl+S" ||
+            key == "Click" || key == key_label(app, .ToggleTools) || key == key_label(app, .TakeQueue) ||
+            key == key_label(app, .Shortcut("codex_voice"))) { continue }
         if !key.is_empty() { lines.push(help_row(key, action)) }
     }
     if app.shared {

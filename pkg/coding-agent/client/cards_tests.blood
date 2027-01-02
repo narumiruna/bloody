@@ -1,0 +1,214 @@
+namespace coding_agent
+
+priv fn shown_card(move name: str, move arguments: str, move output: str, status: Option<ToolStatus> = .Some(.Ok),
+    truncated: bool = false) -> str {
+    let t = tui.Transcript.new()
+    let card = ToolCard { call_id: "call", name, literal: "", status, truncated, duration_ms: 725 }
+    let body = ToolBody { call_id: "call", arguments, output }
+    render_body(mut t, card, body, .Yolo)
+    t.toggle_tools()
+    t.render(110, 100)
+}
+
+test "negotiated cards reuse highlighted fragments, source, duration, statistics and escaped literal results" {
+    let read = shown_card("read", r#"{"path":"main.py","offset":3,"limit":2}"#, "Lines 3–4 of 9\ndef run():\n    return 37")
+    assert read.contains("725ms") && read.contains("main.py:3-4") && read.contains("${tui.ADDITION}37")
+    assert plain_screen(read).contains("Lines 3–4 of 9")
+    let write = shown_card("write", r#"{"path":"new.blood","content":"let x = 42"}"#, "Wrote 10 bytes.")
+    assert plain_screen(write).contains("new.blood") && write.contains("${tui.ADDITION}42")
+    let edit = shown_card("edit", r#"{"path":"f","edits":[{"old_text":"old","new_text":"new"}]}"#, "Edited.")
+    assert edit.contains("${tui.DELETION}  - old") && edit.contains("${tui.ADDITION}  + new")
+    let bash = shown_card("bash", r#"{"command":"printf test"}"#, "Exit status: 1\nfailed\x1b[2J", .Some(.Error))
+    assert !bash.contains("\x1b[2J") && bash.contains("failed␛[2J")
+    assert plain_screen(bash).contains("Exit status: 1") && plain_screen(bash).contains("$ printf test")
+    let reply = mcp_output(mcp_client.CallResult {
+        content: r#"[{"type":"text","text":"indexed"}]"#, is_error: false, structured_content: .Some(r#"{"data":"ok"}"#)
+    }, false)
+    let mcp = plain_screen(shown_card("mcp__docs__index", r#"{"query":"sample"}"#, move reply.output))
+    for part in ["docs · index · Result", "Arguments", "sample", "indexed", "Structured content"] { assert mcp.contains(part) }
+    let empty = plain_screen(shown_card("read", r#"{"path":"empty"}"#, ""))
+    assert empty.contains("(no output)")
+    let unknown = plain_screen(shown_card("other", "{}", "Skipped: literal", .None))
+    assert unknown.contains("status unknown") && unknown.contains("Skipped: literal")
+}
+
+test "card script source and mixed blocks stay ordered without embedding raw image data" {
+    let root = card_test_root([
+        .Message { role: .User, content: "check", images: [] }
+        mixed_call()
+        mixed_entry(.Ok, true)?
+    ])?
+    let page = card_page(root, 10, card_test_read(root), 1)?
+    let header = card_test_header(page.rows[1])?
+    let data = card_test_body(root, 2)?
+    let t = tui.Transcript.new()
+    render_body(mut t, header, data, .Yolo)
+    t.toggle_tools()
+    let text = plain_screen(t.render(110, 100))
+    assert text.contains("return 1") && !text.contains("base64") && !text.contains("iVBOR")
+    assert text.find("literal 字")? < text.find("image/png")? && text.find("image/png")? < text.find("after")?
+    assert text.find("after")? < text.find("image/gif")? && text.contains("truncated")
+}
+
+test "only recorded skill commands allow expansion on recall, even during a simultaneous page and prompt refresh" {
+    provide { std.sys.Host } {
+        let (app, state, _) = client_picker_fixture()?
+        state.sessions[0].private_history = true
+        state.sessions[0].generation += 1
+        state.sessions[0].history = [protocol.SerializedRow { item_id: 1, data: "user: /skill:check" }]
+        client_present(mut app, mut state.sessions[0], true)
+        state.sessions[0].history.push(protocol.SerializedRow { item_id: 2, data: "skill: /skill:check" })
+        app.chat.remote_cards.dirty = true
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.sent == ["/skill:check", "/skill:check"]
+        assert app.chat.literal_sent.contains(0) && !app.chat.literal_sent.contains(1)
+        app.chat.remote_cards.dirty = true
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.sent.len() == 2
+    }
+}
+
+test "partial tool pages cannot switch revision, item, size, offsets or call identity" {
+    let body = ToolBody { call_id: "a", arguments: "{}", output: std.text.repeat("漢字", 400) }
+    let rows = [protocol.SerializedRow { item_id: 7, data: std.json.encode(body) }]
+    let first = protocol.page(rows, 12, .None, 3, 600)?
+    let tail = protocol.page(rows, 12, first.next, 4, 65536)?
+    assert first.next.is_some() && tail.next.is_none()
+    for fault in 0..6 {
+        let pending = CardLoad { item: 7, revision: 12, call: if fault == 4 { "b" } else { "a" } }
+        assert append_card_page(mut pending, first)?.is_none()
+        let page = tail.clone()
+        if fault == 0 { page.revision += 1 }
+        if fault == 1 { page.rows[0].item_id += 1 }
+        if fault == 2 { page.rows[0].total_bytes += 1 }
+        if fault == 3 { page.rows[0].offset += 1 }
+        if fault == 5 { assert append_card_page(mut pending, page)? is .Some(got) && got.output == body.output }
+        else { assert (try append_card_page(mut pending, page)).is_err() }
+    }
+}
+
+priv fn client_read_card(item: u64) -> protocol.SerializedRow {
+    let card = ToolCard { call_id: "call$item", name: "read", target: "f$item", literal: "Read   f$item", action: "Read", status: .Some(.Ok), truncated: false, duration_ms: 0 }
+    protocol.SerializedRow { item_id: item, data: "card: ${std.json.encode(card)}" }
+}
+
+test "same-name tools load only on expansion and losing the grant purges all cached results before a late reply" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = client_picker_fixture()?
+        state.parity = true
+        app.parity = true
+        app.detailed_ui = false
+        state.sessions[0].private_history = true
+        state.sessions[0].history = [client_read_card(2), client_read_card(3)]
+        state.sessions[0].generation += 1
+        client_present(mut app, mut state.sessions[0], true)
+        let folded = plain_screen(app.chat.transcript.render(110, 24))
+        assert folded.contains("f2") && folded.contains("f3") && !folded.contains("Loading")
+        assert next_card(app.chat).is_none()
+        let head = app.chat.remote_cards.items[1].head
+        app.chat.transcript.toggle_result(head)
+        assert plain_screen(app.chat.transcript.render(110, 24)).split("Loading details").len() == 2
+        assert next_card(app.chat) is .Some(load) && load.call == "call3" && load.item == 3
+        app.chat.remote_cards.bodies.insert(3, ToolBody { call_id: "call3", arguments: r#"{"path":"f3"}"#, output: "private value" })
+        app.chat.remote_cards.dirty = true
+        client_present(mut app, mut state.sessions[0], true)
+        let clicked = plain_screen(app.chat.transcript.render(110, 24))
+        assert clicked.split("private value").len() == 2 && !clicked.contains("Loading") && next_card(app.chat).is_none()
+        app.chat.transcript.toggle_tools()
+        let _ = app.chat.transcript.render(110, 24)
+        assert next_card(app.chat) is .Some(load) && load.call == "call2"
+        state.sessions[0].history_done = false
+        let before = view_read(state, target.session_id, false) ?? fail protocol.Error.InvalidParams
+        assert before.read.cards.is_some()
+        let changed = state.sessions[0].snapshot.control.clone()
+        changed.controller = .Some(2)
+        changed.control_epoch += 1
+        view_control(mut state, changed)?
+        purge_private_tabs(mut app, mut state)
+        assert app.chat.remote_cards.bodies.is_empty() && app.chat.transcript.is_empty()
+        assert state.sessions[0].history.is_empty() && !state.sessions[0].private_history
+        assert view_read(state, target.session_id, false) is .Some(read) && read.read.cards.is_none()
+        let delayed = protocol.page([client_read_card(2)], before.revision, .None, 7, 4096)?
+        assert (try view_page(mut state, before, delayed)) is .Err(.StaleCursor)
+    }
+}
+
+test "slow pagination yields to edits, ignores hidden results and rejects a final page after handoff" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let (app, state, target) = client_picker_fixture()?
+        app.parity = true
+        state.parity = true
+        state.sessions[0].private_history = true
+        state.sessions[0].generation += 1
+        for i in 1..101 { state.sessions[0].history.push(client_read_card(i)) }
+        client_present(mut app, mut state.sessions[0], true)
+        if !app.chat.transcript.details() { app.chat.transcript.toggle_tools() }
+        let _ = app.chat.transcript.render(45, 7)
+        let load = next_card(app.chat) ?? fail protocol.Error.InvalidResponse
+        assert load.item > 90
+        let body = ToolBody { arguments: "{}", call_id: load.call.clone(), output: std.text.repeat("private", 110) }
+        let rows = [protocol.SerializedRow { item_id: load.item, data: std.json.encode(body) }]
+        let first = protocol.page(rows, 4, .None, 1, 444)?
+        let last = protocol.page(rows, 4, first.next, 2, 4096)?
+        assert first.next.is_some() && last.next.is_none()
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Page(first))?}\n")?
+        assert client_card_page(mut app, mut client, mut state, target)?
+        assert client.next_id == 2 && app.chat.remote_cards.loading.is_some() && app.chat.remote_cards.bodies.is_empty()
+        client_key(mut app, .Text("keep this draft"))
+        let change = protocol.ControlChange {
+            event: client_event(8, target.session_id)
+            control: protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+        }
+        let event = protocol.encode_notification(.ControlChanged(move change))?
+        std.sys.Net.send(peer, "$event\n${protocol.encode_response(2, .Page(last))?}\n")?
+        assert client_card_page(mut app, mut client, mut state, target)?
+        purge_private_tabs(mut app, mut state)
+        assert app.chat.remote_cards.bodies.is_empty() && app.chat.remote_cards.loading.is_none()
+        assert app.chat.transcript.is_empty() && app.chat.editor.text == "keep this draft"
+        assert !client_card_page(mut app, mut client, mut state, target)? && client.next_id == 3
+    }
+}
+
+test "branch return and reconnect restore individual detail, anchor, parked draft and one marked local report" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, _) = client_picker_fixture()?
+        app.parity = true
+        state.parity = true
+        state.sessions[0].private_history = true
+        state.sessions[0].history = [client_read_card(1)]
+        for i in 2..50 { state.sessions[0].history.push(protocol.SerializedRow { item_id: i, data: "assistant: text$i" }) }
+        state.sessions[0].generation += 1
+        client_present(mut app, mut state.sessions[0], true)
+        let _ = app.chat.transcript.render(70, 7)
+        let head = app.chat.remote_cards.items[0].head
+        app.chat.transcript.toggle_result(head)
+        let open = app.chat.transcript.entry_expanded(head)
+        line(mut app, "  bd  ", "Local report")
+        client_key(mut app, .Text("draft"))
+        let _ = app.chat.transcript.render(70, 7)
+        app.chat.transcript.scroll(true, 13)
+        let pinned = app.chat.transcript.render(70, 7)
+        assert app.chat.transcript.scrolled()
+        let old = state.sessions[0].history.clone()
+        state.sessions[0].history = [client_read_card(1), client_read_card(77)]
+        state.sessions[0].snapshot.revision += 1
+        client_present(mut app, mut state.sessions[0], true)
+        assert !app.chat.transcript.contains("Local report") && !app.chat.transcript.scrolled()
+        state.sessions[0].history = move old
+        for _ in 0..2 {
+            state.sessions[0].snapshot.revision += 1
+            state.sessions[0].generation += 1
+            client_present(mut app, mut state.sessions[0], true)
+            assert app.chat.editor.text == "draft" && app.chat.transcript.scrolled()
+            assert app.chat.transcript.render(70, 7) == pinned
+            assert app.chat.transcript.entry_expanded(app.chat.remote_cards.items[0].head) == open
+        }
+        app.chat.transcript.follow()
+        let end = plain_screen(app.chat.transcript.render(70, 20))
+        assert end.split("Local report").len() == 2 && end.contains("Earlier report")
+    }
+}

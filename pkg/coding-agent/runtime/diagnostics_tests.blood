@@ -1,0 +1,100 @@
+namespace coding_agent
+
+test "model and storage diagnostics use closed categories and clear on the next run" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        let project = std.sys.Fs.open("/project", .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let cases: Vec<(Reply, protocol.ExecutionFailure)> = [
+            (request_error(.Timeout), .Network)
+            (request_error(.TransportFailed), .Network)
+            (.Error(ai.StreamDiagnostic { error: .Incomplete, issue: .Some(.UnexpectedEnd) }), .Network)
+            (request_error(.Http { status: 429 }), .RateLimit)
+            (request_error(.Http { status: 401 }), .Authentication)
+            (request_error(.UnknownModel), .Model)
+            (request_error(.RequestTooLarge), .Context)
+            (.Storage(.StorageUnavailable), .Storage)
+            (.Storage(.ConfigChanged), .Configuration)
+            (.Storage(.LoginRequired), .Authentication)
+        ]
+        for (reply, expected) in move cases {
+            let r = offline_session()?
+            assert runtime_submit(mut r, "synthetic prompt", false)
+            let job = next_batch(mut r, project)?
+            r.retries = MAX_RETRIES
+            return_item(mut r, job, move reply)
+            join_group(mut r, project, move job)
+            confirm_next(mut r, project, std.sys.Clock.now())
+            assert !r.running && r.diagnostic == .Some(expected) && r.retry.is_none()
+            assert r.events.any { e => e.kind is .RunCompleted(.Failed) }
+            assert runtime_submit(mut r, "next", false)
+            assert r.diagnostic.is_none()
+        }
+    }
+}
+
+test "a rejected handoff is a compaction failure and a cancelled manual run does not retain that reason" {
+    let r = offline_session()?
+    let _ = r.session.submit("short", false)
+    assert manual_summary(mut r, [], .None)?
+    let .Some(summary) = r.compact.queued.take() else { fail NotFound {} }
+    runtime_finish_summary(mut r, compact_answer(summary.ticket, "longer than the original"), 0)
+    assert !r.running && r.diagnostic == .Some(.Compaction) && r.session.generation() == 0
+    let next = offline_session()?
+    let _ = next.session.submit("short", false)
+    next.diagnostic = r.diagnostic
+    assert manual_summary(mut next, [], .None)?
+    assert next.diagnostic.is_none()
+    runtime_end_manual(mut next, .Interrupted)
+    assert !next.running && !next.manual_run && next.diagnostic == .Some(.Cancelled)
+}
+
+test "fresh context uses measured replies then the committed handoff for manual and automatic compaction" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        let project = std.sys.Fs.open("/project", .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        for manual in [true, false] {
+            let r = offline_session()?
+            r.threshold = 50
+            assert runtime_submit(mut r, std.text.repeat("prompt ", 500), false)
+            let model = next_batch(mut r, project)?
+            let usage = ai.Usage { input_tokens: r.model.context_window / 2, output_tokens: 1, total_tokens: .None }
+            answer(mut r, project, move model, ai.Completion { text: "answer", usage: .Some(usage) })
+            confirm_next(mut r, project)
+            assert runtime_advance(mut r, project, 0) is .Wait && !r.running
+            assert execution_context(r) == .Some(protocol.ExecutionContext { percent: 50, threshold: 50, phase: .Idle })
+            if manual {
+                r.diagnostic = .Some(.Network)
+                let tools = runtime_tools(mut r)
+                assert manual_summary(mut r, tools, .None)?
+                assert r.diagnostic.is_none()
+                assert execution_context(r) is .Some(context) && context.phase == .Manual
+            } else {
+                assert runtime_submit(mut r, "continue", false)
+                confirm_next(mut r, project)
+                r.compact.measured_at = r.session.history.len()
+                r.compact.measured = r.model.context_window / 2 - 1
+                assert runtime_plan_model(mut r, 0, false).is_some() && r.compact.active.is_none()
+                assert execution_context(r) is .Some(context) && context.percent == 49 && context.phase == .Idle
+                r.compact.measured += 1
+                assert runtime_plan_model(mut r, 0, false).is_some()
+                assert execution_context(r) is .Some(context) && context.percent == 50 && context.phase == .Automatic
+                assert compact_gate(mut r.compact, r.session, false, r.threshold) is .Wait
+                assert execution_context(r) is .Some(context) && context.phase == .Waiting
+            }
+            let .Some(snapshot) = r.compact.queued.take() else { fail NotFound {} }
+            runtime_finish_summary(mut r, compact_answer(snapshot.ticket), std.sys.Clock.now())
+            assert r.session.generation() == 1
+            if !manual { assert compact_gate(mut r.compact, r.session, true, r.threshold) is .Send }
+            let tools = runtime_tools(mut r)
+            let expected = (r.session.estimate_context() + ai.tool_tokens(tools)) * 100 / r.model.context_window
+            assert expected < 50 && execution_context(r) == .Some(protocol.ExecutionContext { percent: expected, threshold: 50, phase: .Idle })
+            r.model_required = true
+            assert execution_context(r).is_none()
+            r.model_required = false
+            r.model.context_window = 0
+            assert execution_context(r).is_none()
+        }
+    }
+}

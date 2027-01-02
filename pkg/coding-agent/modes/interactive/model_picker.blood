@@ -16,6 +16,7 @@ priv struct ModelPicker {
     visible: Vec<str> = []
     query: tui.Editor = tui.Editor.new()
     saved: str = ""
+    observed: Option<PickerDefault> = .None
     target: str = ""
     cleared: bool = false
     levels: Vec<Option<ai.Effort>> = []
@@ -50,6 +51,7 @@ priv fn prepare_picker(mut app: App, screen: Screen) -> bool needs { std.sys.Fs 
     let models = available_models(app, bindings)
     let picker = ModelPicker { rows: model_rows(move models), saved: settings_id(saved), bindings }
     if screen is .Models {
+        picker.observed = picker_default(app, screen, saved)
         picker.order = scoped_ids(picker.rows, app.chat.scope)
     } else if screen is .ModelDefaults {
         for id in saved.model_thinking.keys_view() { picker.order.push(id.clone()) }

@@ -16,10 +16,13 @@ priv enum Lifecycle {
 
 priv struct App {
     shared: bool = false
+    parity: bool = false
+    remote_skills: RemoteSkills = RemoteSkills {}
     extended: bool = false
     remote_controller: bool = false
     remote_command: str = ""
     remote_submit: Option<bool> = .None
+    pending_resume: Option<protocol.Session> = .None
     remote_hint: str = ""
     remote_interrupt: bool = false
     catalog_keys: std.VecDeque<Vec<tui.Key>> = std.VecDeque.new()
@@ -98,12 +101,17 @@ priv struct App {
 // The UI owns all conversations. Workers only get immutable jobs, never a Chat.
 priv struct Chat {
     remote_id: str = ""
+    remote_cards: RemoteCards = RemoteCards {}
+    remote_context: Option<protocol.ExecutionContext> = .None
+    remote_preview: bool = false
+    shell_access: Option<AccountAccess> = .None
     remote_runtime: str = ""
     remote_revision: u64 = 0
     remote_generation: u64 = 0
     remote_rows: u64 = 0
     remote_tip: u64 = 0
     remote_event: u64 = 0
+    remote_epoch: u64 = 0
     remote_active: bool = false
     remote_queue: Vec<protocol.QueueItem> = []
     script_serial: u64 = 0
@@ -181,6 +189,9 @@ priv fn startup_notice(mut app: App, message: str) {
 }
 
 priv fn line(mut app: App, label: str, text: str) {
+    if app.shared && label == "  bd  " {
+        remember_report(mut app.chat, .Message { label: label.clone(), text: text.clone(), guide: .None })
+    }
     if app.chat.active.is_none() && !app.chat.streaming.is_empty() {
         app.chat.transcript.insert_notice(label, text, rendering(app.settings), agent_label(app.chat.name), app.chat.streaming)
         return

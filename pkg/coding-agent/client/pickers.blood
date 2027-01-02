@@ -5,16 +5,25 @@ priv struct PickerTarget {
     revision: u64
     generation: u64
     screen: Screen
+    grant: Option<protocol.Control> = .None
+    titles: Map<str, str> = Map.new()
 }
 
 priv fn picker_current(app: App, source: PickerTarget) -> bool {
     app.chat.remote_id == source.binding.session_id && app.chat.remote_runtime == source.binding.runtime_id &&
-        app.chat.remote_revision == source.revision && app.chat.remote_generation == source.generation
+        app.chat.remote_revision == source.revision && app.chat.remote_generation == source.generation &&
+        (source.grant.is_none() || app.remote_controller)
 }
 
-priv fn client_resume_label(session: protocol.Session) -> str {
-    if session.agent_id.is_empty() { return session.session_id.clone() }
-    tui.label("${session.session_id}  ·  ${session.agent_id}", 100)
+priv fn client_resume_label(session: protocol.Session, source: Option<PickerTarget>) -> str {
+    let label = ""
+    if source is .Some(target) && target.titles.get_view(session.session_id) is .Some(title) {
+        label.push("${tui.label(title, 64)}  ·  ")
+    }
+    label.push(session.session_id)
+    if session.forked_from_session_id is .Some(parent) { label.push("  ·  fork of $parent") }
+    if !session.agent_id.is_empty() { label.push("  ·  ${session.agent_id}") }
+    tui.label(label, 200)
 }
 
 priv fn client_resumes(mut app: App, move source: PickerTarget, move list: protocol.Sessions) fails { protocol.Error } {
@@ -38,11 +47,16 @@ priv fn client_branches(mut app: App, move source: PickerTarget, history: [proto
         let marker = if screen is .Fork { "" } else if row.item_id == current { "● " } else { "  " }
         picker.items.push((row.item_id, "$marker#${row.item_id} ${row.data}"))
     }
+    show_remote_branches(mut app, screen, move picker)
+}
+
+priv fn show_remote_branches(mut app: App, screen: Screen, move picker: BranchPicker) {
     if picker.items.is_empty() {
         app.chat.notice = if screen is .Fork { "No prompts to fork from." } else { "No messages in this session." }
         return
     }
-    show_branches(mut app, screen, move picker, if screen is .Fork { 0 } else { current })
+    let preferred = if screen is .Fork { 0 } else { picker.current }
+    show_branches(mut app, screen, move picker, preferred)
 }
 
 priv fn client_picker(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, text: str)
@@ -62,10 +76,30 @@ priv fn client_picker(mut app: App, mut client: DaemonClient, mut state: Convers
         binding: target.clone(), revision: state.sessions[slot].snapshot.revision, generation: state.sessions[slot].generation, screen
     }
     if !picker_current(app, source) { fail .StaleRevision }
+    let session: view SessionView = state.sessions[slot]
+    if state.parity && session.status == .Live && session.snapshot.control.controller == .Some(state.client_id) &&
+        (!(screen is .Resumes) || session.snapshot.storage == .Healthy) {
+        source.grant = .Some(session.snapshot.control.clone())
+    }
     if screen is .Resumes {
         let .Sessions(list) = conversation_rpc(mut client, mut state, .SessionList)? else { fail .InvalidResponse }
-        if state.sessions[slot].snapshot.revision != source.revision { fail .StaleRevision }
+        if !navigation_matches(source, state.sessions[slot]) { fail .StaleRevision }
+        let agent = state.sessions[slot].snapshot.agent.agent_id.clone()
+        if source.grant.is_some() && (list.sessions.any { saved =>
+            saved.agent_id == agent && saved.storage == .Healthy && saved.residency == .Unloaded && saved.session_id != target.session_id
+        }) {
+            let report = client_navigation(mut client, mut state, source)?
+            for saved in list.sessions {
+                if saved.agent_id != agent || saved.storage != .Healthy || saved.residency != .Unloaded { continue }
+                let .Some(title) = report.titles.get_view(saved.session_id) else { continue }
+                if title.revision != saved.revision { fail .StaleRevision }
+                source.titles.insert(saved.session_id.clone(), title.label.clone())
+            }
+        }
         client_resumes(mut app, move source, move list)?
+    } else if state.parity {
+        let report = client_navigation(mut client, mut state, source)?
+        navigation_branches(mut app, move source, move report)?
     } else {
         let _ = view_target(state, target.session_id)?
         if !state.sessions[slot].history_done { fail .StaleCursor }
@@ -74,7 +108,7 @@ priv fn client_picker(mut app: App, mut client: DaemonClient, mut state: Convers
     true
 }
 
-priv fn picker_command(app: App) -> Option<str> {
+priv fn picker_command(mut app: App) -> Option<str> {
     let index = app.menu.index
     let .Some(label) = app.menu.labels.get_view(index) else { return .None }
     if app.chat.screen is .Resumes {
@@ -83,7 +117,8 @@ priv fn picker_command(app: App) -> Option<str> {
         if !picker_current(app, source) || source.screen != app.chat.screen { return .None }
         let row = picker.rows.get_cloned(index) ?? return .None
         let .Some(session) = picker.sessions.get_view(row) else { return .None }
-        if label != client_resume_label(session) || session.session_id == app.chat.remote_id { return .None }
+        if label != client_resume_label(session, picker.target) || session.session_id == app.chat.remote_id { return .None }
+        if app.parity { app.pending_resume = .Some(session.to_owned()) }
         return .Some("/resume ${session.session_id}")
     }
     let .Some(picker) = app.branches else { return .None }
@@ -96,9 +131,16 @@ priv fn picker_command(app: App) -> Option<str> {
 }
 
 priv fn client_picker_key(mut app: App, key: tui.Key) -> bool {
-    if !app.shared || !(key is .Enter) || !(app.chat.screen is .Resumes | .Tree | .Fork) { return false }
+    if !app.shared || !(app.chat.screen is .Resumes | .Tree | .Fork) { return false }
+    if key is .Interrupt || key is .Escape && !(app.branches is .Some(picker) && !picker.query.text.is_empty()) {
+        app.menu.labels.clear()
+    }
+    if !(key is .Enter) { return false }
     if app.menu.labels.is_empty() { return true }
-    app.remote_command = picker_command(app) ?? ""
+    app.pending_resume = .None
+    let command = picker_command(mut app) ?? ""
+    app.remote_command = move command
+    app.menu.labels.clear()
     if app.remote_command.is_empty() { app.chat.notice = "Session changed. Reopen the picker." }
     app.resumes = .None
     app.branches = .None

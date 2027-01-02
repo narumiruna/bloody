@@ -1,0 +1,191 @@
+namespace coding_agent
+
+priv fn navigation_paths() -> Vec<SessionEntry> {
+    [
+        .Message { role: .User, content: "Left", images: [] }
+        .Call { call_id: "left", name: "read", arguments: r#"{"path":"left.txt","offset":2,"limit":3}"# }
+        .Output { call_id: "left", output: "first private output", status: .Some(.Ok) }
+        .Message { role: .Assistant, content: "Done", images: [] }
+        .Message { role: .User, content: "Continue left", images: [] }
+        .Message { role: .Assistant, content: "End", images: [] }
+        .Branch { parent: 2 }
+        .Message { role: .User, content: "Right", images: [] }
+        .Call { call_id: "right", name: "read", arguments: r#"{"path":"right.txt"}"# }
+        .Output { call_id: "right", output: "second private output", status: .Some(.Ok) }
+        .Message { role: .Assistant, content: "user: not a prompt", images: [] }
+        .Message { role: .User, content: "Continue right", images: [] }
+        .Message { role: .Assistant, content: "End", images: [] }
+    ]
+}
+
+priv fn navigation_request(root: RootRegistry, i: u64, resumes: bool = false) -> protocol.Inspect {
+    let r = root.owners[i].runtime
+    protocol.Inspect {
+        subscription: subscription_key(r.key), revision: r.revision, kind: .Navigation
+        resumes: if resumes { .Some(true) } else { .None }, control_epoch: .Some(root.control_epoch)
+    }
+}
+
+test "daemon navigation switches between same-name tool branches and forks an inactive prompt without replaying tools" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, "Shared")?
+            let journal = root.owners[0].runtime.journal.clone()
+            let tail = ""
+            for entry in navigation_paths() { tail.push(journal_record(entry)) }
+            let staged = stage_journal_tail(journal, move tail)?
+            evict_idle(mut root, 0)?
+            commit_journal(ctx.dir, ctx.config_path, mut staged)?
+            let id = root.tree.sessions[0].session_id.clone()
+            let key = load_current(mut root, mut ids, ctx, id, true)?
+            attach_owner(mut root, key, 10)?
+            assert claim_controller(mut root, 10)
+            project_runtime(mut root.owners[0])
+            let path = "${ctx.dir}/sessions/$id.jsonl"
+            let before = std.sys.Fs.read_text(path)?
+            let earlier = saved_revision(root.owners[0].runtime.journal, root.tree.sessions[0])?
+            let request = navigation_request(root, 0)
+            let .Navigation(report) = inspect_session(root, ctx, 10, request)? else { fail protocol.Error.InvalidResponse }
+            assert report.current == 15 && report.titles.is_empty()
+            assert [row.item_id for row in report.nodes] == [1, 2, 3, 5, 6, 7, 8, 10, 12, 13, 14, 15]
+            assert report.nodes[2].parent_id == 2 && report.nodes[7].parent_id == 2
+            assert report.nodes[3].label.contains("left.txt:2-4") && report.nodes[8].label.contains("right.txt")
+            assert !report.nodes[9].prompt && report.nodes[10].prompt && !std.json.encode(report).contains("private output")
+            let frames: Vec<DeliveryFrame> = []
+            let branch = protocol.Method.SessionBranch(protocol.Position { command: test_command(root, 1), item_id: 5 })
+            let stale = protocol.Method.SessionFork(protocol.Position { command: test_command(root, 2), item_id: 14 })
+            let selected = live_command(mut root, mut ids, ctx, 10, branch, mut frames)?
+            assert selected.outcome is .Switched { session_id, draft: .None, .. } && session_id == id
+            assert owner_idle(root.owners[0]) && root.owners[0].runtime.session.next() is .Idle
+            assert root.owners[0].runtime.session.history[5] is .Output { call_id: "left", output: "first private output", .. }
+            let original = "$before${journal_record(.Branch { parent: 5 })}"
+            assert std.sys.Fs.read_text(path)? == original
+            assert live_command(mut root, mut ids, ctx, 10, branch, mut frames)? == selected
+            assert live_command(mut root, mut ids, ctx, 10, stale, mut frames)?.outcome is .Rejected { error: .StaleRevision }
+            project_runtime(mut root.owners[0])
+            assert (try inspect_session(root, ctx, 10, request)) is .Err(.StaleRevision)
+            let .Navigation(current) = inspect_session(root, ctx, 10, navigation_request(root, 0))? else { fail protocol.Error.InvalidResponse }
+            assert current.current == 5 && current.nodes == report.nodes
+            let invalid = protocol.Method.SessionFork(protocol.Position { command: test_command(root, 3), item_id: 13 })
+            assert live_command(mut root, mut ids, ctx, 10, invalid, mut frames)?.outcome is .Rejected { error: .StorageError }
+            assert std.sys.Fs.read_text(path)? == original && root.tree.sessions.len() == 1
+            let fork = protocol.Method.SessionFork(protocol.Position { command: test_command(root, 4), item_id: 14 })
+            let receipt = live_command(mut root, mut ids, ctx, 10, fork, mut frames)?
+            let .Switched { session_id, draft, .. } = receipt.outcome else { fail protocol.Error.InvalidResponse }
+            assert session_id != id && draft == .Some("Continue right") && root.tree.sessions.len() == 2
+            assert owner_idle(root.owners[0]) && root.owners[0].runtime.session.next() is .Idle
+            assert root.owners[0].runtime.session.history[5] is .Output { call_id: "right", output: "second private output", .. }
+            assert std.sys.Fs.read_text(path)? == original
+            let copy = std.sys.Fs.read_text("${ctx.dir}/sessions/$session_id.jsonl")?
+            assert copy.contains("right.txt") && !copy.contains("left.txt") && !copy.contains("Continue right")
+            project_runtime(mut root.owners[0])
+            let .Navigation(saved) = inspect_session(root, ctx, 10, navigation_request(root, 0, true))? else { fail protocol.Error.InvalidResponse }
+            let title = saved.titles.get(id)?
+            assert saved.nodes.is_empty() && saved.titles.len() == 1 && title.label == "Shared"
+            let .Sessions(list) = catalog_reply(ctx.dir, ctx.config_path, [], 1, .SessionList)? else { fail protocol.Error.InvalidResponse }
+            assert earlier != title.revision && (list.sessions.any { item => item.session_id == id && item.revision == title.revision })
+            let old = protocol.Resume { session_id: id.clone(), project: .None, switch: .Some(test_command(root, 1)), revision: .Some(earlier) }
+            let denied = live_command(mut root, mut ids, ctx, 10, .SessionResume(old), mut frames)?
+            assert denied.outcome is .Rejected { error: .StaleRevision } && owner_idle(root.owners[0]) && root.saving.is_none()
+            assert root.tree.agents[0].current_session_id == session_id && read_agent_tree(ctx.dir, ctx.config_path, root.tree.root_agent_id)? == root.tree
+            let resume = protocol.Resume { session_id: id.clone(), project: .None, switch: .Some(test_command(root, 2)), revision: .Some(title.revision) }
+            let resumed = live_command(mut root, mut ids, ctx, 10, .SessionResume(resume), mut frames)?
+            assert resumed.outcome is .Switched { session_id: back, draft: .None, .. } && back == id
+            assert std.sys.Fs.read_text(path)? == original && std.sys.Fs.read_text("${ctx.dir}/sessions/$session_id.jsonl")? == copy
+            assert owner_idle(root.owners[0]) && root.owners[0].runtime.session.next() is .Idle
+        }?
+    }
+}
+
+test "navigation validates the current grant, subscription, journal and agent before exposing histories" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            attach_owner(mut root, key, 10)?
+            attach_owner(mut root, key, 11)?
+            assert claim_controller(mut root, 10)
+            saved_exchange(mut root, ctx.project, ctx.cwd, "Bearer synthetic-hidden")?
+            project_runtime(mut root.owners[0])
+            for resumes in [false, true] {
+                let request = navigation_request(root, 0, resumes)
+                assert (try inspect_session(root, ctx, 12, request)) is .Err(.Forbidden)
+                assert (try inspect_session(root, ctx, 11, request)) is .Err(.NotController)
+                let wrong = protocol.Inspect { control_epoch: .Some(root.control_epoch + 1), ..request.clone() }
+                assert (try inspect_session(root, ctx, 10, wrong)) is .Err(.StaleEpoch)
+                root.review_required = true
+                assert (try inspect_session(root, ctx, 10, request)) is .Err(.RecoveryRequired)
+                root.review_required = false
+                root.store.blocked = true
+                assert (try inspect_session(root, ctx, 10, request)) is .Err(.StorageError)
+                root.store.blocked = false
+            }
+            let request = navigation_request(root, 0)
+            let .Navigation(branches) = inspect_session(root, ctx, 10, request)? else { fail protocol.Error.InvalidResponse }
+            assert branches.nodes.len() == 2 && branches.nodes[0].label == "[redacted]" && !std.json.encode(branches).contains("synthetic-hidden")
+            let prefix = root.owners[0].runtime.journal.prefix
+            root.owners[0].runtime.journal.prefix = .Some(std.hash.blake3("another journal"))
+            assert (try inspect_session(root, ctx, 10, request)) is .Err(.StaleRevision)
+            root.owners[0].runtime.journal.prefix = prefix
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, false, "review")?
+            let other = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            attach_owner(mut root, other, 10)?
+            project_runtime(mut root.owners[1])
+            let frames: Vec<DeliveryFrame> = []
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+            project_runtime(mut root.owners[0])
+            let .Navigation(saved) = inspect_session(root, ctx, 10, navigation_request(root, 0, true))? else { fail protocol.Error.InvalidResponse }
+            assert saved.titles.get(key.session_id)?.label == "[redacted]" && !std.json.encode(saved).contains("synthetic-hidden")
+            let .Navigation(hidden) = inspect_session(root, ctx, 10, navigation_request(root, 1, true))? else { fail protocol.Error.InvalidResponse }
+            assert hidden.titles.is_empty() && hidden.nodes.is_empty()
+        }?
+    }
+}
+
+test "a pinned resume can load an unchanged current session in a resident tree but never a newer journal" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, "before")?
+            let earlier = saved_revision(root.owners[0].runtime.journal, root.tree.sessions[0])?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "after")?
+            let key = root.owners[0].runtime.key.clone()
+            let current = saved_revision(root.owners[0].runtime.journal, root.tree.sessions[0])?
+            assert earlier != current
+            let child = child_session(mut root, mut ids, key, false, "resident")?
+            let peer = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            attach_owner(mut root, peer, 10)?
+            assert claim_controller(mut root, 10)
+            evict_idle(mut root, 0)?
+            let frames: Vec<DeliveryFrame> = []
+            let project = protocol.Project { cwd: ctx.cwd.clone(), dev: ctx.id.dev, inode: ctx.id.low, env: [], no_mcp: true }
+            let request = protocol.Resume { session_id: key.session_id.clone(), project: .Some(project), revision: .Some(earlier) }
+            assert (try resume_live(mut root, mut ids, ctx, 11, request, 1, mut frames)) is .Err(.StaleRevision)
+            assert root.loads.is_empty() && root.owners.len() == 1 && root.owners[0].runtime.key == peer && frames.is_empty()
+            request.revision = .Some(current)
+            let selected = try resume_live(mut root, mut ids, ctx, 11, request, 2, mut frames)
+            assert selected.is_ok()
+            let .Ok(snapshot) = selected else { fail protocol.Error.InvalidResponse }
+            assert snapshot.session_id == key.session_id && snapshot.runtime_id != key.runtime_id
+            assert snapshot.control.controller == .Some(10) && root.owners.len() == 2 && root.owners[1].subscribers.contains(11)
+            assert root.owners[1].runtime.session.history.len() == 5
+        }?
+    }
+}
+
+test "navigation bounds and masks labels without including attachments, skill expansions or tool results" {
+    let (_, text) = history_fixture(history_journal(4), [
+        .Message { role: .User, content: "expanded skill", skill_command: .Some("/skill:check"), images: [] }
+        .Call { call_id: "a", name: "read", arguments: r#"{"path":"token=hidden"}"# }
+        .Call { call_id: "b", name: "bash", arguments: r#"{"command":"printf sample"}"# }
+        .Output { call_id: "a", output: "private output" }
+        .Output { call_id: "b", output: "private output" }
+        .Message { role: .User, content: "ask\n\n$SHELL_DATA\nprivate output", attachment_at: .Some(3), images: [] }
+        .Message { role: .Assistant, content: std.text.repeat("🌏", 1000), images: [] }
+    ])?
+    let report = navigation_nodes(decode_journal(text)?)?
+    let wire = protocol.encode_response(1, .Inspection(.Navigation(report.clone())))?
+    for hidden in ["token=", "hidden", "private output", "expanded skill", "SHELL_DATA"] { assert !wire.contains(hidden) }
+    assert report.nodes.len() == 4 && report.nodes[0].label == "user: /skill:check"
+    assert report.nodes[1].item_id == 5 && report.nodes[1].label.contains("[redacted]") && report.nodes[1].label.contains("printf")
+    assert report.nodes[2].label == "user: ask" && report.nodes[3].label.len() < 512 && report.nodes[3].label.ends_with("…")
+}

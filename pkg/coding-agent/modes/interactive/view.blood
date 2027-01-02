@@ -134,6 +134,7 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
 }
 
 priv fn tool_toggle_hint(app: App) -> str {
+    if app.shared && (!app.parity || !app.remote_controller) { return "Tools: summaries only" }
     let key = key_label(app, .ToggleTools)
     if app.chat.transcript.details() { "$key collapse" } else { "$key expand" }
 }
@@ -177,7 +178,8 @@ priv fn chat_footer(app: App, cells: u64, progress_visible: bool, info: str, que
     if app.chat.editing_follow.is_some() || literal_input(app) { return bar("${key_label(app, .Enter)} send", cancel, cells) }
     if local && blocked_command(app, app.chat.editor.text) { return bar(BUSY_COMMAND, "", cells) }
     if shell_input(app.chat.editor.text) {
-        if app.shared { return bar("Local shell requires bd --no-daemon", cancel, cells) }
+        if app.shared && !app.parity { return bar("Local shell requires an updated daemon", cancel, cells) }
+        if app.shared && !app.remote_controller { return bar("Only the controller can run Bash", cancel, cells) }
         if !app.chat.writer { return bar(READ_ONLY_SHELL, cancel, cells) }
         return bar("${key_label(app, .Enter)} confirm shell", cancel, cells)
     }
@@ -332,6 +334,7 @@ priv fn command_description(app: App, command: str) -> str {
     }
     if command.starts_with(SKILL_PREFIX) {
         let name: view str = command[SKILL_PREFIX.len()..]
+        if app.shared { return app.remote_skills.names.lookup(name) ?? "" }
         for skill in app.skills.items {
             if skill.name == name { return skill.description.clone() }
         }
@@ -339,6 +342,7 @@ priv fn command_description(app: App, command: str) -> str {
     match command {
         "/help" => "Show commands and shortcuts"
         "/exit" => "Exit bd"
+        "@all" => "Message all agents, including this tab"
         "/model" => "Choose model"
         "/thinking" => "Choose thinking level, even while busy"
         "/settings" => "View settings"
@@ -457,7 +461,8 @@ priv fn input_rows(app: App, cells: u64, room: u64) -> (Vec<str>, bool) {
         let detach = !chat_running(app.chat) && input_focus(app) is .Chat && app.chat.editing_follow.is_none()
         lines.push(if detach { "Sharing shell output · ${key_label(app, .Escape)} detach" } else { "Sharing shell output" })
     }
-    let retrievable = !app.chat.drafts.is_empty() || app.chat.session.has_queued_user()
+    let retrievable = !app.chat.drafts.is_empty() || app.chat.session.has_queued_user() ||
+        (app.shared && app.parity && app.remote_controller && !app.chat.remote_queue.is_empty())
     let retrieve = if retrievable && app.chat.editing_follow.is_none() { "${key_label(app, .TakeQueue)} retrieve" } else { "" }
     if lines.len() < room && !app.chat.drafts.is_empty() && app.chat.editing_follow.is_none() {
         let count = if app.chat.drafts.len() == 1 { "1 draft" } else { "${app.chat.drafts.len()} drafts" }

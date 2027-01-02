@@ -174,7 +174,7 @@ priv fn configure_session(mut runtime: SessionRuntime, ctx: ExecutionContext, id
 }
 
 priv fn load_current(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, id: str,
-    allow_write: bool) -> WorkKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    allow_write: bool, expected: Option<u64> = .None) -> WorkKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
     validate_context(ctx)?
     if ctx.dir != root.store.dir || ctx.config_path != root.store.config_path { fail .ConfigChanged }
     let key = match reserve_load(mut root, mut ids, id, ctx.id)? {
@@ -189,6 +189,9 @@ priv fn load_current(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Ex
         (previous.model.clone(), can_write && previous.writer)
     } else { (settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings, can_write) }
     let runtime = read_session(root.store, root.tree, key, context_prompt(ctx, writer), model, ctx.settings.approval, writer)?
+    if expected is .Some(revision) && saved_revision(runtime.journal, tree_binding(root.tree, id)?)? != revision {
+        fail .HistoryChanged
+    }
     configure_session(mut runtime, ctx, idle)?
     activate_session(mut root, move runtime)?
     move key

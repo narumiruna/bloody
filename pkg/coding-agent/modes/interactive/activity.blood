@@ -168,10 +168,12 @@ priv fn preview_tools(mut app: App) {
 }
 
 priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, status: ToolStatus = .Ok,
-    truncated: bool = false, blocks: Vec<ai.ToolBlock> = [], picture: Option<view ai.Image> = .None, legacy: bool = false) -> Outcome {
+    truncated: bool = false, blocks: Vec<ai.ToolBlock> = [], picture: Option<view ai.Image> = .None, legacy: bool = false,
+    move prefix: Vec<tui.ToolPart> = [], unknown: bool = false) -> Outcome {
     let row = activity_row(a, false)
     let result: Outcome = .Ok
-    if status == .Interrupted { row.status = .Interrupted; result = .Cancelled }
+    if unknown { row.status = .Warning; row.note = "status unknown" }
+    else if status == .Interrupted { row.status = .Interrupted; result = .Cancelled }
     else if status == .Skipped { row.status = .Skipped; result = .Skipped }
     else if status == .Error { row.status = .Failed; result = .ToolError }
     else if truncated {
@@ -187,7 +189,11 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, stat
     let parts = if a.tool == "MCP" { mcp_parts(a.mcp, output, status, truncated, legacy) }
         else if legacy { [] }
         else { tool_parts(a, output, status, truncated, blocks, picture, transcript.images()) }
-    transcript.push_activity(move row, a.literal, output, move parts)
+    if !prefix.is_empty() {
+        if parts.is_empty() && !output.is_empty() { prefix.push(.Text(output.clone())) }
+        else { prefix.append_move(move parts) }
+        transcript.push_activity(move row, a.literal, output, move prefix)
+    } else { transcript.push_activity(move row, a.literal, output, move parts) }
     result
 }
 

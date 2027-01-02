@@ -109,12 +109,12 @@ priv fn picker_hints(app: App, cells: u64, page: u64) -> str {
     }
     let action = if screen is .Fork { "Enter fork" } else if screen is .Tree { "Enter switch" }
         else if screen is .ScopedModels { "Enter toggle · Ctrl+S save" }
-        else if !app.shared && screen is .Thinking { "Enter select · Ctrl+S default" }
+        else if screen is .Thinking && default_available(app) { "Enter select · Ctrl+S default" }
         else if screen is .Logout { "Enter sign out" } else { "Enter select" }
     let keys = if screen is .Tree && !clear { "←→ or PgUp/PgDn" } else { "PgUp/PgDn" }
     let paging = "↑↓ move   $keys page   $action   $esc"
     if app.menu.labels.len() > page && std.text.str_width(paging) <= cells { return paging }
-    let short = if !app.shared && screen is .Thinking { "Enter select · Ctrl+S default · Esc" } else { "↑↓ Enter $esc" }
+    let short = if screen is .Thinking && default_available(app) { "Enter select · Ctrl+S default · Esc" } else { "↑↓ Enter $esc" }
     for hint in ["↑↓ move   $action   $esc", "$action · $esc", short, "↑↓ Enter Esc"] {
         if std.text.str_width(hint) <= cells { return hint.clone() }
     }

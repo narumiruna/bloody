@@ -129,8 +129,9 @@ priv fn daemon_chat(home: str, opts: Options) -> u8 needs {
         let resolved = std.sys.Fs.resolve(home)?
         let .Some(client) = daemon_client(resolved, true)? else { fail protocol.Error.Closing }
         defer close_daemon_client(move client)
-        let hello = initialize_daemon_client(mut client, protocol.required_capabilities(), [protocol.INTERACTIVE])?
-        let state = ConversationView { client_id: hello.client_id, extended: hello.capabilities.contains(protocol.INTERACTIVE) }
+        let hello = initialize_daemon_client(mut client, protocol.required_capabilities(), [protocol.INTERACTIVE, protocol.PARITY])?
+        let extended = hello.capabilities.contains(protocol.INTERACTIVE)
+        let state = ConversationView { client_id: hello.client_id, extended, parity: extended && hello.capabilities.contains(protocol.PARITY) }
         {
             errdefer { std.sys.Stdio.write_out(detach_text(state, opts)) ?? () }
             client_chat(mut client, mut state, resolved, opts)?

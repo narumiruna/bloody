@@ -38,7 +38,12 @@ priv fn runtime_plan_model(mut r: SessionRuntime, now: u64, steer: bool) -> Opti
     }
     match compact_gate(mut r.compact, r.session, capacity.safe, r.threshold) {
         .Wait => return .None
-        .Blocked(_) => { r.stopping = .Some(.Failed); return .None }
+        .Blocked(_) => {
+            r.diagnostic = if fit is .Err(error) { .Some(model_failure(error)) }
+                else if r.compact.failures > 0 { .Some(.Compaction) } else { .Some(.Context) }
+            r.stopping = .Some(.Failed)
+            return .None
+        }
         .Send => {}
     }
     let job = Job.Model {
@@ -81,17 +86,32 @@ priv fn runtime_finish_summary(mut r: SessionRuntime, move result: Summary, now:
     if applied.committed || applied.response_model.is_some() {
         runtime_stage(mut r, .History { end: r.session.history.len() })
     }
-    if r.manual_run { runtime_end_manual(mut r, if applied.committed { .Success } else { .Failed }) }
+    if r.manual_run {
+        if !applied.committed && applied.response_model.is_none() {
+            r.diagnostic = match applied.outcome {
+                .Provider(error) => .Some(model_failure(error))
+                .StorageError => .Some(.Storage)
+                _ => .Some(.Compaction)
+            }
+        }
+        runtime_end_manual(mut r, if applied.committed { .Success } else { .Failed })
+    }
 }
 
 priv fn runtime_finish_model(mut r: SessionRuntime, move batch: Batch, move reply: Reply, now: u64) {
     r.streaming = ""
     if r.stopping.is_some() { return }
+    r.diagnostic = match reply {
+        .Error(failure) => if failure.issue == .Some(.UnexpectedEnd) { .Some(.Network) } else { .Some(model_failure(failure.error)) }
+        .Storage(error) => .Some(storage_failure(error))
+        .Model(_) => .None
+        _ => .Some(.Unknown)
+    }
     if reply is .Error(failure) {
         let delay = retry_delay(failure, r.retries)
         if delay > 0 {
             r.retries += 1
-            r.retry_at = now + delay * 1_000_000_000
+            r.retry_at = now.saturating_add(delay * 1_000_000_000)
             r.retry = .Some(move batch)
             runtime_emit(mut r, .Retrying { at: r.retry_at })
             return
@@ -106,13 +126,13 @@ priv fn runtime_finish_model(mut r: SessionRuntime, move batch: Batch, move repl
 }
 
 priv fn runtime_record_tool(mut r: SessionRuntime, move result: ToolResult, loaded: Vec<str>, move state: Option<ScriptDelta>,
-    last: bool) -> bool {
+    last: bool, duration_ms: u64 = 0) -> bool {
     let .Some(call) = r.session.pending_call(0) else { return false }
     if !prepare_result(r.session, mut result, loaded, state, r.model.images) { return false }
     if result.status == .Error && call.name != "read" { r.action_failed = true }
     runtime_stage(mut r, .ToolCompleted { id: call.call_id.clone(), status: result.status })
     if !loaded.is_empty() { r.compact.measured = 0 }
-    accept_tool(mut r.session, mut r.journal, move result, loaded, move state)
+    accept_tool(mut r.session, mut r.journal, move result, loaded, move state, duration_ms)
     if last {
         runtime_stage(mut r, .History { end: r.session.history.len() })
         if r.session.pending_call(0).is_none() { runtime_end_turn(mut r) }
@@ -130,10 +150,10 @@ priv fn runtime_image_current(r: SessionRuntime, pending: PendingImage) -> bool 
         r.offers.image is .Some(offer) && offer.binding == access.binding && offer.config == access.config
 }
 
-priv fn runtime_image_result(mut r: SessionRuntime, move result: ToolResult) {
+priv fn runtime_image_result(mut r: SessionRuntime, move result: ToolResult, duration_ms: u64 = 0) {
     r.image = .None
     if !(r.session.pending_call(0) is .Some(call) && call.name == "codex_imagegen") ||
-        !runtime_record_tool(mut r, move result, [], .None, true) { r.stopping = .Some(.Failed) }
+        !runtime_record_tool(mut r, move result, [], .None, true, duration_ms) { r.stopping = .Some(.Failed) }
 }
 
 priv fn runtime_finish_image(mut r: SessionRuntime, move batch: Batch, move done: Map<u64, Finished>) {
@@ -153,7 +173,7 @@ priv fn runtime_finish_image(mut r: SessionRuntime, move batch: Batch, move done
         }
         .Tool(result) => {
             if batch.jobs[0] is .CheckImage { .. } && result.status == .Ok { r.stopping = .Some(.Failed); return }
-            runtime_image_result(mut r, move result)
+            runtime_image_result(mut r, move result, item.duration_ms)
         }
         _ => r.stopping = .Some(.Failed)
     }
@@ -176,7 +196,9 @@ priv fn runtime_finish_group(mut r: SessionRuntime, move batch: Batch, move done
         let result = ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
         let state: Option<ScriptDelta> = .None
         let loaded: Vec<str> = []
+        let duration_ms = 0u64
         if done.remove(i) is .Some(item) {
+            duration_ms = item.duration_ms
             let check = validate_script_reply(r.session, r.journal, item, batch.script, r.stopping.is_some(), 0,
                 batch.key.operation_id, r.key.runtime_id)
             let .Tool(tool) = move item.reply else { r.stopping = .Some(.Failed); return }
@@ -197,7 +219,7 @@ priv fn runtime_finish_group(mut r: SessionRuntime, move batch: Batch, move done
                 } else { r.stopping = .Some(.Failed); return }
             }
         }
-        if !runtime_record_tool(mut r, move result, loaded, move state, i + 1 == batch.jobs.len()) {
+        if !runtime_record_tool(mut r, move result, loaded, move state, i + 1 == batch.jobs.len(), duration_ms) {
             r.stopping = .Some(.Failed)
             return
         }

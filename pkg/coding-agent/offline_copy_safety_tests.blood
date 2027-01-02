@@ -1,0 +1,192 @@
+namespace coding_agent
+
+test "offline copy refuses live ownership, locked files, sockets and pending recovery without changing markers" {
+    provide { std.sys.Host, std.os.Libc } {
+        for recovery in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-copy-locks") { home =>
+                let store = temp_store(home)?
+                let dir = store.dir.clone()
+                let original = copy_fixture(dir)?
+                let id = lineage_id(2)
+                let source = "$dir/sessions/$id.jsonl"
+                let metadata = "$dir/agents/${lineage_id(1)}.json"
+                let tree = read_agent_tree(dir, dir, lineage_id(1))?
+                for name in ["daemon.lock", "execution.lock"] {
+                    let lock = lock_home_file("$dir/$name", .SharedNonBlocking)?
+                    defer std.sys.Fs.close_quiet(move lock)
+                    assert (try offline_copy(home, id, false)) is .Err(.StorageBusy)
+                    assert (try check_daemon_pin(lock, "$dir/$name", DAEMON_LOCK_MODE)).is_ok()
+                }
+                for file in [source.clone(), metadata.clone(), "$dir/sessions", "$dir/agents"] {
+                    let lock = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+                    defer std.sys.Fs.close_quiet(move lock)
+                    std.sys.Fs.lock(lock, .SharedNonBlocking)?
+                    assert (try offline_copy(home, id, false)) is .Err(.StorageBusy)
+                }
+                let marker = if recovery {
+                    let guard = tree_guard(store, tree)
+                    publish_guard(mut store, move guard)?
+                    "$dir/recovery/${tree.root_agent_id}.json"
+                } else {
+                    write_private("$dir/daemon.sock", "do not unlink")?
+                    "$dir/daemon.sock"
+                }
+                let stat = std.sys.Fs.lstat(marker)?
+                let contents = std.sys.Fs.read_text(marker)?
+                provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                    std.sys.Env.Test.set("HOME", home)
+                    assert copy_cli(["copy", "--to", "standalone", id.clone()]) == 1
+                    assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.contains("recovery")
+                }
+                assert std.sys.Fs.lstat(marker)? == stat && std.sys.Fs.read_text(marker)? == contents
+                assert std.sys.Fs.read_text(source)? == original && std.sys.Fs.read_text(metadata)? == std.json.encode(tree)
+                assert !std.sys.Fs.exists("$dir/standalone/sessions")? && std.sys.Fs.list("$dir/sessions")?.len() == 1
+            }?
+        }
+    }
+}
+
+test "offline copy rejects missing, conflicting, read-only, child and mismatched ownership" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-copy-owners") { home =>
+            let dir = open_dir(home)?
+            let id = lineage_id(2)
+            let records: Vec<SessionEntry> = [
+                .Message { role: .User, content: "request", images: [] }
+                .Message { role: .Assistant, content: "answer", images: [] }
+            ]
+            let original = catalog_fixture(dir, history_journal(2, 1, 1), records)?
+            assert (try offline_copy(home, id, false)) is .Err(.UnsafePermissions)
+            let tree = new_agent_tree(lineage_id(1), id, false)?
+            tree.sessions[0].has_history = true
+            write_agent_tree(dir, dir, .None, tree)?
+            assert (try offline_copy(home, id, false)) is .Err(.UnsafePermissions)
+            let full = nested_lineage()?
+            for binding in mut full.sessions { binding.has_history = true }
+            write_private("$dir/agents/${lineage_id(1)}.json", std.json.encode(full))?
+            for (child, session) in [(3u64, 4u64), (5u64, 6u64)] {
+                let _ = catalog_fixture(dir, history_journal(session, 1, child), records)?
+                assert (try offline_copy(home, lineage_id(session), false)) is .Err(.UnsafePermissions)
+            }
+            let path = "$dir/sessions/$id.jsonl"
+            write_private(path, original.replace(lineage_id(1), lineage_id(3)))?
+            assert (try offline_copy(home, id, false)) is .Err(.StorageUnavailable)
+            write_private(path, original)?
+            write_agent_tree(dir, dir, .None, new_agent_tree(lineage_id(7), id, true)?)?
+            assert (try offline_copy(home, id, false)) is .Err(.UnsafePermissions)
+            assert std.sys.Fs.read_text(path)? == original && !std.sys.Fs.exists("$dir/standalone/sessions")?
+        }?
+    }
+}
+
+test "offline copy rejects unknown standalone permissions, truncated records, unresolved work and broken inactive branches" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-copy-invalid") { home =>
+            let dir = open_dir(home)?
+            let local = "$dir/standalone"
+            std.sys.Fs.create_dir_mode(local, 0o700)?
+            let id = lineage_id(2)
+            let path = "$local/sessions/$id.jsonl"
+            let records: Vec<SessionEntry> = [
+                .Message { role: .User, content: "request", images: [] }
+                .Call { call_id: "old", name: "read", arguments: "{}" }
+                .Output { call_id: "old", output: "result" }
+                .Branch { parent: 1 }
+                .Message { role: .Assistant, content: "current", images: [] }
+            ]
+            let unknown = catalog_fixture(local, Journal { name: "$id.jsonl" }, records)?
+            assert (try offline_copy(home, id, true)) is .Err(.UnsafePermissions) && std.sys.Fs.read_text(path)? == unknown
+            let (_, valid) = history_fixture(Journal { name: "$id.jsonl", standalone_writer: .Some(true) }, records)?
+            let orphan = valid.replace(journal_record(records[2]), journal_record(.Output { call_id: "other", output: "result" }))
+            assert orphan != valid
+            for bad in [valid[..valid.len() - 1].clone(), orphan,
+                "$valid${journal_record(.Call { name: "read", arguments: "{}", call_id: "pending" })}",
+                "$valid${journal_record(.Queued { content: "not sent", follow: true })}",
+                "$valid${journal_record(.Message { role: .User, content: "other", standalone_writer: .Some(true), images: [] })}"] {
+                write_private(path, bad)?
+                assert (try offline_copy(home, id, true)) is .Err(.StorageUnavailable)
+                assert std.sys.Fs.read_text(path)? == bad && !std.sys.Fs.exists("$dir/sessions")?
+            }
+            assert !std.sys.Fs.exists("$dir/agents")? && !std.sys.Fs.exists("$dir/recovery")?
+        }?
+    }
+}
+
+test "offline copy rejects links, oversized files and unsafe source or destination permissions" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fault in ["symlink", "hardlink", "mode", "size", "target", "directory"] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-copy-unsafe") { home =>
+                let dir = open_dir(home)?
+                let original = copy_fixture(dir)?
+                let id = lineage_id(2)
+                let path = "$dir/sessions/$id.jsonl"
+                let outside = "$home/outside"
+                if fault == "symlink" || fault == "mode" {
+                    std.sys.Fs.rename(path, outside)?
+                    if fault == "symlink" { std.sys.Fs.symlink(outside, path)? }
+                    else {
+                        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o400)?
+                        defer std.sys.Fs.close_quiet(move fd)
+                        std.sys.Fs.write_all(fd, original)?
+                    }
+                } else if fault == "hardlink" { std.os.link(path, outside)? }
+                else if fault == "size" {
+                    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.truncate(fd, SESSION_LIMIT + 1)?
+                } else {
+                    std.sys.Fs.create_dir_mode("$dir/standalone", 0o700)?
+                    if fault == "directory" { std.sys.Fs.create_dir_mode("$dir/standalone/sessions", 0o500)? }
+                    else { std.sys.Fs.symlink(home, "$dir/standalone/sessions")? }
+                }
+                let before = std.sys.Fs.lstat(path)?
+                assert (try offline_copy(home, id, false)).is_err() && std.sys.Fs.lstat(path)? == before
+                assert std.sys.Fs.list("$dir/sessions")?.len() == 1
+                if fault == "target" || fault == "directory" {
+                    assert std.sys.Fs.read_text(path)? == original && std.sys.Fs.list(home)?.len() == 1
+                } else { assert !std.sys.Fs.exists("$dir/standalone/sessions")? }
+            }?
+        }
+    }
+}
+
+priv layer CopyCollision: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(to, .ReadWriteCreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "already here")?
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+
+priv layer CopyGuardRace(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(from, to)?
+        std.sys.Fs.create_dir_mode("$dir/recovery", 0o700)?
+        std.sys.write_text("$dir/recovery/marker", "preserve")?
+    }
+    ..
+}
+
+test "offline copy stages privately, never clobbers and detects changes before and after publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-copy-publish") { home =>
+            let dir = open_dir(home)?
+            let original = copy_fixture(dir)?
+            let id = lineage_id(2)
+            let target = "$dir/standalone/sessions"
+            provide { JournalWriteFailure } { assert (try offline_copy(home, id, false)) is .Err(.StorageUnavailable) }
+            provide { JournalSyncFailure } { assert (try offline_copy(home, id, false)) is .Err(.StorageUnavailable) }
+            assert std.sys.Fs.list(target)?.is_empty()
+            provide { ReplaceJournalDirectory(target) } { assert (try offline_copy(home, id, false)) is .Err(.ConfigChanged) }
+            assert std.sys.Fs.list(target)?.is_empty() && std.sys.Fs.list("$target-old")?.is_empty()
+            provide { CopyCollision } { assert (try offline_copy(home, id, false)) is .Err(.StorageUnavailable) }
+            let files = std.sys.Fs.list(target)?
+            assert files.len() == 1 && std.sys.Fs.read_text("$target/${files[0].name}")? == "already here"
+            provide { CopyGuardRace(dir) } { assert (try offline_copy(home, id, false)) is .Err(.ConfigChanged) }
+            assert std.sys.Fs.list(target)?.len() == 1 && std.sys.Fs.read_text("$target/${files[0].name}")? == "already here"
+            assert std.sys.Fs.read_text("$dir/recovery/marker")? == "preserve" && std.sys.Fs.read_text("$dir/sessions/$id.jsonl")? == original
+        }?
+    }
+}

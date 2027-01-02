@@ -82,13 +82,17 @@ priv fn session_tools(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn show_session_tools(mut app: App, calls: Map<str, u64>, sources: [protocol.ToolSource]) {
+    render_session_tools(mut app.chat.transcript, calls, sources)
+    restore_preview(mut app)
+}
+
+priv fn render_session_tools(mut transcript: tui.Transcript, calls: Map<str, u64>, sources: [protocol.ToolSource]) {
     let groups: Vec<tui.ToolSource> = []
     for source in sources {
         let label = if source.server is .Some(name) { "MCP · $name" } else { "Built-in" }
         groups.push(tui.ToolSource { label, names: source.names.clone() })
     }
-    app.chat.transcript.push_session_tools(calls, groups)
-    restore_preview(mut app)
+    transcript.push_session_tools(calls, groups)
 }
 
 priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<protocol.ToolSource> {

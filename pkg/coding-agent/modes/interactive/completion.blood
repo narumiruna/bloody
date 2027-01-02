@@ -116,6 +116,12 @@ priv fn complete_agent_names(mut app: App) {
     app.chat.suggestions.labels = move names
 }
 
+priv fn rank_skill(mut groups: Vec<Vec<str>>, skill: str, query: str) {
+    let name = "$SKILL_PREFIX$skill"
+    let rank = std.num.min(match_rank(skill, query), match_rank(name[1..], query))
+    if rank < groups.len() { groups[rank].push(move name) }
+}
+
 priv fn complete(mut app: App, force: bool = false) {
     // A removed skill must not be replaced by the next prefix match on Enter,
     // even after an argument edit or Undo.
@@ -131,8 +137,18 @@ priv fn complete(mut app: App, force: bool = false) {
         if input.starts_with("/") && std.text.lower(input[..command_end(input)]) is "/model" | "/thinking" | "/agent" {
             return dismiss_completion(mut app)
         }
-        if app.chat.editor.folded_at(start) || (fuzzy && start == 0 && !app.peers.is_empty() &&
-            (std.text.lower(query) == "all" || named_agent(app, query).is_some())) { return dismiss_completion(mut app) }
+        if app.chat.editor.folded_at(start) { return dismiss_completion(mut app) }
+        if fuzzy && start == 0 && !app.peers.is_empty() && app.chat.editor.text.starts_with("@$query") {
+            let lower = std.text.lower(query)
+            if named_agent(app, query).is_some() { return dismiss_completion(mut app) }
+            if (!app.shared || (app.parity && app.remote_controller)) && pos == app.chat.editor.text.len() &&
+                !lower.is_empty() && "all".starts_with(lower) {
+                dismiss_completion(mut app)
+                app.chat.suggestions.labels.push("@all")
+                return
+            }
+            if lower == "all" { return dismiss_completion(mut app) }
+        }
         return complete_paths(mut app, start, query, fuzzy)
     }
     dismiss_completion(mut app)
@@ -147,10 +163,12 @@ priv fn complete(mut app: App, force: bool = false) {
     // Within a rank retain the stable order of the trusted skill index.
     let query: view str = command[1..]
     let groups: Vec<Vec<str>> = [[], [], []]
-    for skill in app.skills.items {
-        let name = "$SKILL_PREFIX${skill.name}"
-        let rank = std.num.min(match_rank(skill.name, query), match_rank(name[1..], query))
-        if rank < groups.len() { groups[rank].push(move name) }
+    if app.shared {
+        if app.parity && app.remote_controller {
+            for name in app.remote_skills.names.keys_view() { rank_skill(mut groups, name, query) }
+        }
+    } else {
+        for skill in app.skills.items { rank_skill(mut groups, skill.name, query) }
     }
     for group in move groups {
         for label in move group { app.chat.suggestions.labels.push(move label) }
@@ -161,6 +179,13 @@ priv fn accept_completion(mut app: App, tab: bool) {
     if !suggesting(app) { return }
     let label = app.chat.suggestions.labels[app.chat.suggestions.index].clone()
     if app.file_menu { return insert_path(mut app, label) }
+    if label == "@all" {
+        if !app.peers.is_empty() && (!app.shared || (app.parity && app.remote_controller)) {
+            let end = app.chat.editor.text.len()
+            app.chat.editor.replace_range(0, end, "@all ")
+        }
+        return dismiss_completion(mut app)
+    }
     if login_argument(app.chat.editor) {
         if tab || !login_suggestion_exact(app) {
             let start = login_argument_start(app.chat.editor)

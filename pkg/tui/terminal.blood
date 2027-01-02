@@ -81,10 +81,14 @@ pub fn Terminal.size(t: Terminal) -> (u64, u64) needs { std.sys.Tty } {
 
 pub fn Terminal.read(mut t: Terminal, busy: bool) -> Vec<Key>
     needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
-    // Wake idle sessions to check the window size without waiting for a key.
-    let timeout: Option<u64> = if busy || t.keyboard.pending_escape() { .Some(40_000_000) } else { .Some(150_000_000) }
-    if std.sys.Poll.wait(mut t.poll, mut t.events, timeout)? == 0 {
-        if t.keyboard.pending_escape() { return t.keyboard.feed([]) }
+    let timeout = if busy || t.keyboard.pending_escape() { 40_000_000 } else { 150_000_000 }
+    t.read_timeout(timeout)?
+}
+
+pub fn Terminal.read_timeout(mut t: Terminal, timeout: u64) -> Vec<Key>
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    if std.sys.Poll.wait(mut t.poll, mut t.events, .Some(timeout))? == 0 {
+        if timeout != 0 && t.keyboard.pending_escape() { return t.keyboard.feed([]) }
         return []
     }
     let buf = std.bytes.Bytes.new()

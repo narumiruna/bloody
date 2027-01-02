@@ -34,10 +34,16 @@ priv fn journal_choice(app: App) -> ModelChoice {
 }
 
 priv fn append_chat(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    if app.chat.journal.standalone_writer is .Some(writer) && (app.standalone.is_none() || writer != app.chat.writer) {
+        fail .UnsafePermissions
+    }
     let (dir, path) = journal_home(app)?
     let fd = journal_writer(dir, path, mut app.session_ids, mut app.chat.journal)?
     defer std.sys.Fs.close_quiet(move fd)
-    if app.chat.journal.saved == 0 { refresh_project_location(mut app) }
+    if app.chat.journal.saved == 0 {
+        refresh_project_location(mut app)
+        if app.standalone.is_some() { app.chat.journal.standalone_writer = .Some(app.chat.writer) }
+    }
     let choice: Option<ModelChoice> = .None
     if app.chat.journal.saved == 0 || (app.binding.is_some() &&
         (app.chat.journal.legacy || app.chat.journal.choice != .Some(current_choice(app)))) {

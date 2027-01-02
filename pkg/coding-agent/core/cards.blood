@@ -1,0 +1,29 @@
+namespace coding_agent
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ToolCard {
+    call_id: str
+    name: str
+    status: Option<ToolStatus>
+    truncated: bool
+    duration_ms: u64
+    literal: str
+    summary: str = ""
+    action: str = ""
+    target: str = ""
+    flags: str = ""
+    stats: str = ""
+    image: str = ""
+    restricted: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ToolBody {
+    call_id: str
+    arguments: str
+    output: str
+    blocks: Vec<JournalBlock> = []
+    image: str = ""
+}

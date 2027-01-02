@@ -5,15 +5,70 @@ priv fn route_matches(agent: protocol.Agent, root: str, name: str) -> bool {
         else { std.text.lower(agent.name) == std.text.lower(name) })
 }
 
+priv fn routed_message(state: ConversationView, target: protocol.Subscription, project: protocol.Project, body: str, follow: bool,
+    move recipients: Vec<protocol.Recipient> = []) -> protocol.Method needs { std.sys.Fs } fails { protocol.Error } {
+    let command = next_command(state, target)?
+    let snap = view_target(state, target.session_id)?
+    if !client_project_matches(project, snap, false, ".") { fail .ProjectMismatch }
+    let addressed: Option<bool> = if state.parity { .Some(follow) } else { .None }
+    if snap.run_id is .Some(run_id) {
+        if snap.storage != .Healthy || !snap.decisions.is_empty() || snap.activity == .Cancelling { fail .Busy }
+        if !recipients.is_empty() { return .RunStart(protocol.Submit { command, text: body.clone(), addressed, recipients }) }
+        let input = protocol.Input { command, run_id, text: body.clone(), addressed }
+        return if follow { .RunEnqueue(move input) } else { .RunSteer(move input) }
+    }
+    let .RunStart(submit) = view_start(state, target, true, command.command_id.counter, body)? else { fail .InvalidParams }
+    submit.recipients = move recipients
+    submit.addressed = addressed
+    .RunStart(move submit)
+}
+
+priv fn broadcast_recipients(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
+    selected: protocol.Subscription, control: protocol.Control, agents: [protocol.Agent]) -> Vec<protocol.Recipient>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let sender = view_target(state, selected.session_id)?.agent.agent_id.clone()
+    let seen = Set.new<str>()
+    let sessions = Set.new<str>()
+    let recipients: Vec<protocol.Recipient> = []
+    for agent in agents {
+        if agent.closed || agent.root_agent_id != control.root_agent_id { continue }
+        let id = agent.current_session_id
+        if !seen.insert(agent.agent_id.clone()) || !sessions.insert(id.clone()) || seen.len() > AGENT_LIMIT { fail .InvalidResponse }
+        if agent.agent_id == sender {
+            if id != selected.session_id { fail .StaleBinding }
+            continue
+        }
+        if !(state.sessions.any { s => s.status == .Live && s.snapshot.session_id == id }) {
+            let resume = protocol.Resume { session_id: id.clone(), project: .Some(project.clone()) }
+            let .Snapshot(snapshot) = conversation_rpc(mut client, mut state, .SessionResume(move resume))? else { fail .InvalidResponse }
+            if snapshot.session_id != id { fail .StaleBinding }
+        }
+        let slot = view_slot(state, id)?
+        let snap = state.sessions[slot].snapshot
+        if state.sessions[slot].status != .Live || snap.agent.closed || snap.agent.agent_id != agent.agent_id ||
+            snap.agent.root_agent_id != control.root_agent_id || snap.agent.current_session_id != id { fail .StaleBinding }
+        if snap.control != control { fail .StaleEpoch }
+        if snap.cwd != project.cwd { fail .ProjectMismatch }
+        recipients.push(protocol.Recipient { agent_id: agent.agent_id.clone(), session_id: id.clone() })
+    }
+    if !seen.contains(sender) { fail .StaleBinding }
+    let current = view_target(state, selected.session_id)?
+    if current.control != control { fail .StaleEpoch }
+    if current.runtime_id != selected.runtime_id || current.agent.agent_id != sender { fail .StaleBinding }
+    move recipients
+}
+
 priv fn terminal_route(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
-    selected: protocol.Subscription, text: str) -> protocol.Subscription
+    selected: protocol.Subscription, text: str, follow: bool = false) -> protocol.Subscription
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     let stop = text.starts_with("/agent stop ")
     let use_tab = text.starts_with("/agent use ")
     let end = command_end(text)
     let name = if stop { text[12..].trim() } else if use_tab { text[11..].trim() } else { text[1..end].clone() }
     let body = text[end..].trim()
-    if !use_tab && !stop && (body.is_empty() || skill_credentials(body)) { fail .InvalidParams }
+    let all = !use_tab && !stop && std.text.lower(name) == "all"
+    if !use_tab && !stop && ((!all && body.is_empty()) || skill_credentials(body)) { fail .InvalidParams }
+    if all && !state.parity { fail .CapabilityRequired }
     let source = view_target(state, selected.session_id) catch {
         protocol.Error.RuntimeGone if use_tab => {
             let slot = view_slot(state, selected.session_id)?
@@ -40,6 +95,16 @@ priv fn terminal_route(mut client: DaemonClient, mut state: ConversationView, pr
         }
     }
     let .Agents(list) = conversation_rpc(mut client, mut state, .AgentList)? else { fail .InvalidResponse }
+    if all {
+        let recipients = broadcast_recipients(mut client, mut state, project, selected, control, list.agents)?
+        let message = if recipients.is_empty() { text.trim() } else { body.clone() }
+        if message.is_empty() { fail .InvalidParams }
+        let method = routed_message(state, selected, project, message, follow, move recipients)?
+        let result = issue_command(mut client, mut state, method)?
+        if result.outcome is .Rejected { error } { fail error }
+        if !(result.outcome is .Accepted { run_id: .Some(_) }) { fail .OutcomeUnknown }
+        return selected.clone()
+    }
     let index = list.agents.find_index { a => route_matches(a, root, name) } ?? fail .NotFound
     let agent = list.agents[index]
     let id = agent.current_session_id.clone()
@@ -50,17 +115,14 @@ priv fn terminal_route(mut client: DaemonClient, mut state: ConversationView, pr
     if snapshot.agent.agent_id != agent.agent_id || snapshot.agent.root_agent_id != root { fail .StaleBinding }
     if use_tab { return move target }
     if snapshot.control != control { fail .StaleEpoch }
-    let command = next_command(state, target)?
     let receipt = if stop {
         interrupt_selected(mut client, mut state, target, snapshot.run_id ?? fail .StaleRun)?
-    } else if snapshot.run_id is .Some(run_id) {
-        let input = protocol.Input { command, run_id, text: body }
-        issue_command(mut client, mut state, .RunSteer(move input))?
     } else {
-        let start = client_project_start(state, target, project, false, command.command_id.counter, body)?
-        issue_command(mut client, mut state, start)?
+        let method = routed_message(state, target, project, body, follow)?
+        issue_command(mut client, mut state, method)?
     }
     if receipt.outcome is .Rejected { error } { fail error }
+    if receipt.outcome is .Pending { fail .OutcomeUnknown }
     state.selected = move previous
     selected.clone()
 }

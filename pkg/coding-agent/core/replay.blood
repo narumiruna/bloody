@@ -34,6 +34,7 @@ priv struct ReviewInput {
     content: str
     follow: bool
     skill: bool
+    queue_id: u64 = 0
     resolved: bool = false
 }
 
@@ -59,7 +60,7 @@ priv fn decode_record(line: str, optional_checkpoint: bool) -> SessionEntry fail
     let block_fields = true
     while (fields.next_field() ?? fail .StorageUnavailable) is .Some(field) {
         match field.key_str() ?? fail .StorageUnavailable {
-            "type" | "call_id" | "output" | "status" | "truncated" => {}
+            "type" | "call_id" | "output" | "status" | "truncated" | "duration_ms" => {}
             "state" => {
                 let raw = std.text.from_utf8_slice(field.value.raw() ?? fail .StorageUnavailable) ?? fail .StorageUnavailable
                 if state || script_delta(raw).is_none() { fail .StorageUnavailable }
@@ -175,6 +176,18 @@ priv fn restore_call(session: agent.Session, mut pending: std.VecDeque<u64>, id:
     call
 }
 
+priv fn resolve_withdrawn(mut order: std.VecDeque<u64>, mut inputs: Vec<ReviewInput>, ids: Vec<u64>) -> u64 {
+    let found = 0u64
+    for _ in 0..order.len() {
+        let index = order.pop_front() ?? break
+        if ids.contains(inputs[index].queue_id) {
+            inputs[index].resolved = true
+            found += 1
+        } else { order.push_back(index) }
+    }
+    found
+}
+
 priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<u64>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
     if entry is .Branch { .. } && !pending.is_empty() { fail .StorageUnavailable }
     if entry is .Output { call_id, state: .Some(_), .. } | .BlockOutput { call_id, state: .Some(_), .. } {
@@ -190,7 +203,8 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<u64>
                 else if usage.is_some() { add_usage(mut recovery.usage, Meter { usage }, true) }
             }
         }
-        .Queued { content, follow, skill } => {
+        .Queued { content, follow, skill, queue_id } => {
+            if queue_id is .Some(id) && !session.restore_queue_id(id) { fail .StorageUnavailable }
             let manual = skill ?? false
             if manual {
                 let name = content.strip_prefix(SKILL_PREFIX) ?? fail .StorageUnavailable
@@ -199,7 +213,13 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<u64>
             let index = recovery.inputs.len()
             if follow { recovery.followups.push_back(index) }
             else { recovery.steers.push_back(index) }
-            recovery.inputs.push(ReviewInput { content, follow, skill: manual })
+            recovery.inputs.push(ReviewInput { content, follow, skill: manual, queue_id: queue_id ?? 0 })
+        }
+        .Withdrawn { queue_ids } => {
+            if !protocol.valid_queue_ids(queue_ids) { fail .StorageUnavailable }
+            let steers = resolve_withdrawn(mut recovery.steers, mut recovery.inputs, queue_ids)
+            let followups = resolve_withdrawn(mut recovery.followups, mut recovery.inputs, queue_ids)
+            if steers + followups != queue_ids.len() { fail .StorageUnavailable }
         }
         .Branch { .. } | .Discard {} => {
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
@@ -261,7 +281,7 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<u64>
             pending.push_back(session.history.len())
             session.history.push(.Call(ai.Call { call_id, name, arguments }))
         }
-        .Output { call_id, output, status, truncated, loaded, state } => {
+        .Output { call_id, output, status, truncated, loaded, state, duration_ms } => {
             let call = restore_call(session, mut pending, call_id)?
             if state is .Some(delta) && (status != .Some(.Ok) || !loaded.is_empty() ||
                 !script_apply(mut recovery.state, delta)) { fail .StorageUnavailable }
@@ -269,23 +289,23 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<u64>
                 mcp_remember(mut recovery.loaded, loaded)
             }
             if status is .Some(kind) {
-                recovery.results.push_back(ResultInfo { at: session.history.len(), status: kind, truncated })
+                recovery.results.push_back(ResultInfo { at: session.history.len(), status: kind, truncated, duration_ms: duration_ms ?? 0 })
             }
             let is_error = mcp_action(call.name) && status != .Some(.Ok)
             session.history.push(.Output { call_id, output, is_error })
         }
-        .BlockOutput { version, call_id, output, status, truncated, blocks, state } => {
+        .BlockOutput { version, call_id, output, status, truncated, blocks, state, duration_ms } => {
             let call = restore_call(session, mut pending, call_id)?
             if version != 1 || state.is_none() && !block_output_call(call) { fail .StorageUnavailable }
             let items = restore_blocks(move blocks, output)?
             if state is .Some(delta) && (status != .Ok || !script_apply(mut recovery.state, delta)) { fail .StorageUnavailable }
-            recovery.results.push_back(ResultInfo { at: session.history.len(), status, truncated })
+            recovery.results.push_back(ResultInfo { at: session.history.len(), status, truncated, duration_ms: duration_ms ?? 0 })
             session.history.push(.Output { call_id, output, is_error: status != .Ok, blocks: items })
         }
-        .ImageOutput { call_id, output, image } => {
+        .ImageOutput { call_id, output, image, duration_ms } => {
             let _ = restore_call(session, mut pending, call_id)?
             // Only successful reads carry images. Their filenames are not status markers.
-            recovery.results.push_back(ResultInfo { at: session.history.len(), status: .Ok, truncated: false })
+            recovery.results.push_back(ResultInfo { at: session.history.len(), status: .Ok, truncated: false, duration_ms: duration_ms ?? 0 })
             session.history.push(.ImageOutput { call_id, output, image: decode_image(image)? })
         }
     }

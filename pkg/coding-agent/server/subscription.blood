@@ -221,12 +221,16 @@ priv fn publish_delta(mut v: PublishedView, key: WorkKey, move text: str) {
     }
 }
 
+priv fn published_call_id(id: str) -> str {
+    if id.len() <= 256 && card_visible(id) { id.clone() } else { "[redacted]" }
+}
+
 priv fn published_tool_name(session: agent.Session, id: str) -> str {
     let i = session.history.len()
     while i > 0 {
         i -= 1
         if session.history[i] is .Call(call) && call.call_id == id {
-            if valid_agent_name(call.name) && catalog_visible(call.name) { return call.name.clone() }
+            if valid_agent_name(call.name) && card_visible(call.name) { return call.name.clone() }
             break
         }
     }
@@ -254,13 +258,13 @@ priv fn publish_runtime_event(mut v: PublishedView, r: SessionRuntime, move chan
             let event = next_event(mut v, key)
             v.pending.push(.ToolStarted(protocol.ToolStart {
                 event, run_id: key.run_id, turn_id: key.turn_id, operation_id: key.operation_id
-                call_id: published_text(id), name: published_tool_name(r.session, id)
+                call_id: published_call_id(id), name: published_tool_name(r.session, id)
             }))
         }
         .ToolCompleted { id, status } => {
             let event = next_event(mut v, key)
             v.pending.push(.ToolCompleted(protocol.ToolEnd {
-                event, run_id: key.run_id, turn_id: key.turn_id, call_id: published_text(id), failed: status != .Ok
+                event, run_id: key.run_id, turn_id: key.turn_id, call_id: published_call_id(id), failed: status != .Ok
                 operation_id: if v.tool_operation > 0 { v.tool_operation } else { key.operation_id }
             }))
         }

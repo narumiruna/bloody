@@ -803,17 +803,48 @@ def streaming_reports(tty, router, journal):
     header(tty, 'controller', journal.stem, size='110x48', details=('Total · 1 request · 72 input · 9 output',))
 
 
+def call_tool(tty, router, call_id, name, args):
+    call = {'index': 0, 'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}
+    event = {'choices': [{'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]}
+    router_reply(router, '/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n', tty)
+
+
+def edit_parity(shared):
+    with command_home(shared) as (home, router, flags, sessions):
+        sample = home / 'sample.txt'
+        sample.write_text('first\nbefore\nlast\n')
+        with terminal(home, *flags, '-p', 'edit sample') as tty:
+            termios.tcsetwinsize(tty.slave, (44, 100))
+            read = {'path': sample.name, 'offset': 2, 'limit': 1}
+            edit = {'path': sample.name, 'edits': [{'old_text': 'before', 'new_text': 'after'}]}
+            call_tool(tty, router, 'left', 'read', read)
+            call_tool(tty, router, 'change', 'edit', edit)
+            call_tool(tty, router, 'right', 'read', read)
+            request = chat_reply(tty, router, 'Changes complete.')
+            assert [m['content'] for m in request['messages'] if m['role'] == 'tool'] == [
+                'Lines 2–2 of 3\nbefore\n', 'Edited one match.', 'Lines 2–2 of 3\nafter\n']
+            tty.chat_frame('Changes complete.', 'Ctrl+O expand')
+            tty.send(b'\x0f')
+            frame = tty.chat_frame('Ctrl+O collapse', '▎   before', '- before', '+ after', '▎   after')
+            assert frame.count('sample.txt:2-2') == frame.count('Lines 2–2 of 3') == 2, frame
+            assert frame.index('▎   before') < frame.index('- before') < frame.index('+ after') < frame.index('▎   after')
+            assert tty.screen.styled('- before', '38;2;255;159;161')
+            assert tty.screen.styled('+ after', '38;2;153;222;187')
+            leave(tty, b'/exit\r')
+        assert sample.read_text() == 'first\nafter\nlast\n'
+
+
 def tool_parity(shared):
     with command_home(shared) as (home, router, flags, sessions):
         (home / 'sample.txt').write_text('Error: literal text')
         with terminal(home, *flags, '-p', 'inspect sample') as tty:
             for name, args in [('read', {'path': 'sample.txt'}), ('bash', {'command': 'printf sample'})]:
-                call = {'index': 0, 'id': name + '_sample', 'type': 'function',
-                        'function': {'name': name, 'arguments': json.dumps(args)}}
-                event = {'choices': [{'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]}
-                router_reply(router, '/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n', tty)
+                call_tool(tty, router, name + '_sample', name, args)
             request = chat_reply(tty, router, 'Inspection finished.')
-            check_tool_frames(tty, shared)
+            check_tool_frames(tty)
+            if shared:
+                journal, = sessions.glob('*.jsonl')
+                check_summary_clients(home, tty, journal.stem)
             assert [m['content'] for m in request['messages'] if m['role'] == 'tool'] == [
                 'File contents:\nError: literal text', 'Exit status: 0\nsample']
             leave(tty, b'/exit\r')
@@ -822,33 +853,161 @@ def tool_parity(shared):
         if shared:
             daemon['command'](home, 'stop')
         with terminal(home, *flags, '-r', journal.stem) as tty:
-            check_tool_frames(tty, shared)
+            check_tool_frames(tty)
             leave(tty, b'/exit\r')
         assert journal.read_bytes() == before
 
 
-def check_tool_frames(tty, shared):
+def check_summary_clients(home, owner, session):
+    path = home / '.bd/daemon.sock'
+    with daemon['connect'](path) as stream, stream.makefile('rb') as reader:
+        daemon['initialize'](stream, reader, ['history'])
+        read = {'session_id': session}
+        page = daemon['rpc'](stream, reader, 2, 'session/read', read)['result']
+        assert [row['data'] for row in page['rows']] == [
+            'user: inspect sample', 'read: ok', 'bash: ok', 'assistant: Inspection finished.']
+        assert 'sample.txt' not in json.dumps(page) and 'literal text' not in json.dumps(page)
+        read['cards'] = {'runtime_id': 'unavailable', 'control_epoch': 1, 'revision': page['revision']}
+        denied = daemon['rpc'](stream, reader, 3, 'session/read', read)
+        assert 'capability_required' in json.dumps(denied['error']), denied
+    with terminal(home, '-r', session) as observer:
+        for tty in (observer, owner):
+            if tty is owner:
+                tty.send('/control release\r')
+            tty.send(b'\x0f')
+            frame = tty.chat_frame('Tool · read: ok', 'Tool · bash: ok', 'summary only', timeout=TIMEOUT)
+            for private in ('sample.txt', 'literal text', 'printf', 'Exit status:', 'Ctrl+O expand', 'Ctrl+O collapse'):
+                assert private not in frame, frame
+        observer.send('/control claim\r')
+        observer.chat_frame('sample.txt', 'printf', timeout=TIMEOUT)
+        leave(observer, b'/exit\r')
+
+
+def check_tool_frames(tty):
     folded = tty.chat_frame('Inspection finished.', 'Ask bd to work', 'Ctrl+O expand', timeout=TIMEOUT)
     assert 'literal text' not in folded and 'Exit status:' not in folded
-    if not shared:
-        assert 'sample.txt' in folded and 'printf' in folded, folded
-    label = 'Tool · read' if shared else 'Tool · Read'
+    assert 'sample.txt' in folded and 'printf' in folded, folded
+    label = 'Tool · Read'
     row = next(i for i, line in enumerate(tty.screen.display, 1) if label in line)
     tty.send(f'\x1b[<0;6;{row}M\x1b[<0;6;{row}m')
-    detail = '▎   ok' if shared else 'Error: literal text'
+    detail = 'Error: literal text'
     clicked = tty.chat_frame(detail, 'Ctrl+O expand')
     assert 'Exit status:' not in clicked and clicked.count(detail) == 1, clicked
     tty.send(b'\x0f')
-    expanded = tty.chat_frame(detail, 'Ctrl+O collapse')
+    expanded = tty.chat_frame(detail, '$ printf sample', 'Exit status: 0', 'Ctrl+O collapse')
     termios.tcsetwinsize(tty.slave, (24, 45))
     narrow = tty.chat_frame('Inspection finished.', detail)
     for frame in (expanded, narrow):
-        if shared:
-            assert frame.count(detail) == 2 and 'sample.txt' not in frame and 'Exit status:' not in frame, frame
-        else:
-            assert all(s in frame for s in ('sample.txt', '$ printf sample', 'Exit status: 0')), frame
+        assert all(frame.count(s) == 1 for s in ('sample.txt', '$ printf sample', 'Exit status: 0', detail)), frame
     termios.tcsetwinsize(tty.slave, (24, 110))
     tty.chat_frame('Ctrl+O collapse')
+
+
+def shared_inputs(shared):
+    with command_chat(shared, writes=True) as (tty, router, journal):
+        local_only = 'private-shell-probe-41'
+        for prefix, marker in [('!!', local_only), ('!', 'attached')]:
+            tty.send(f"{prefix}printf 'local-%s' {marker}\r")
+            mode = 'Terminal only' if prefix == '!!' else 'Share with next message'
+            tty.chat_frame('Run Bash?', '→ Cancel', mode)
+            tty.send(b'\x1b[B\r')
+            tty.chat_frame('local-' + marker, 'Ask bd to work')
+        assert not select.select([router], [], [], 0)[0]
+        tty.send('explain\r')
+        request = chat_reply(tty, router, 'explained.')
+        payload = request['messages'][-1]['content']
+        assert payload.startswith('explain\n\nUser-provided Bash data') and payload.count('local-attached') == 1
+        assert local_only not in payload and local_only not in json.dumps(request)
+        tty.chat_frame('explained.')
+        tty.send('work\r')
+        tty.chat_frame('Esc stop')
+        tty.send(b'follow\x1b\r')
+        tty.chat_frame('Follow-up  follow', '1 queued', 'retrieve')
+        tty.send(b'draft\x1b[D\x1b[1;3A')
+        tty.chat_frame('Retrieved drafts', '→ Follow-up  follow')
+        tty.send('\r')
+        tty.chat_frame('Editing Follow-up', 'Enter queue', 'Esc back')
+        tty.send(' more\r')
+        tty.chat_frame('Follow-up  follow more', '1 queued', 'draft')
+        work = chat_reply(tty, router, 'first done')
+        assert work['messages'][-1]['content'] == 'work' and local_only not in json.dumps(work)
+        final = chat_reply(tty, router, 'next done')
+        assert final['messages'][-1]['content'] == 'follow more'
+        assert json.dumps(final).count('local-attached') == 1 and local_only not in json.dumps(final)
+        tty.chat_frame('next done', 'draft')
+        tty.send('!')
+        tty.chat_frame('draf!t')
+        tty.send(b'\x03')
+        text = journal.read_text()
+        records = [json.loads(line) for line in text.splitlines()]
+        assert text.count('local-attached') == 1 and local_only not in text
+        assert [r['content'] for r in records if r.get('role') == 'user'] == [PROMPT, payload, 'work', 'follow more']
+        if shared:
+            assert [r['queue_id'] for r in records if r['type'] == 'queued'] == [1, 2]
+            assert [r['queue_ids'] for r in records if r['type'] == 'withdrawn'] == [[1]]
+    with command_home(shared) as (home, router, flags, sessions):
+        skill = home / '.agents/skills/check'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('---\ndescription: Check sample\n---\nTEST_BODY\n')
+        with terminal(home, *flags, '-p', 'hi') as tty:
+            chat_reply(tty, router, 'ready.')
+            tty.chat_frame('ready.', 'Ask bd to work')
+            tty.send('/skill:che')
+            tty.chat_frame('/skill:check', 'Check sample', 'Tab complete')
+            tty.send('\tsample\r')
+            payload = chat_reply(tty, router, 'skill done')['messages'][-1]['content']
+            assert payload.count('TEST_BODY') == 1 and payload.endswith('</skill>\n\nsample'), payload
+            frame = tty.chat_frame('skill done', '/skill:check sample')
+            assert 'TEST_BODY' not in frame and '<skill name=' not in frame
+            tty.send('@all greet\r')
+            assert chat_reply(tty, router, 'greeted')['messages'][-1]['content'] == '@all greet'
+            tty.chat_frame('greeted')
+            leave(tty, b'/exit\r')
+        journal, = sessions.glob('*.jsonl')
+        users = [row for row in map(json.loads, journal.read_bytes().splitlines()) if row.get('role') == 'user']
+        assert [row['content'] for row in users] == ['hi', payload, '@all greet']
+        assert users[1]['skill_command'] == '/skill:check sample'
+
+
+def offline_transfer():
+    with command_home(False) as (home, router, flags, sessions):
+        def transfer(destination, source, expected):
+            result = subprocess.run([BD, 'copy', '--to', destination, source.stem], **options(home),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+            assert result.returncode == expected, result
+            if expected:
+                return
+            instruction = result.stdout.splitlines()[-1].split()
+            args = ['--no-daemon'] if destination == 'standalone' else []
+            assert instruction[:-1] == ['bd', *args, '-r'] and UUID(instruction[-1]).version == 7
+            assert not (home / '.bd/daemon.sock').exists()
+            return instruction[-1]
+
+        with terminal(home, *flags, '-p', 'portable prompt') as tty:
+            chat_reply(tty, router, 'portable reply')
+            tty.chat_frame('portable reply', 'Ask bd to work')
+            source, = sessions.glob('*.jsonl')
+            before = source.read_bytes()
+            transfer('daemon', source, 1)
+            leave(tty, b'/exit\r')
+        copied = transfer('daemon', source, 0)
+        assert copied != source.stem and source.read_bytes() == before
+        managed = home / '.bd/sessions' / (copied + '.jsonl')
+        with terminal(home, '-r', copied) as tty:
+            tty.chat_frame('portable prompt', 'portable reply', 'Ask bd to work')
+            transfer('standalone', managed, 1)
+            tty.send('extend\r')
+            assert chat_reply(tty, router, 'extended')['messages'][-1]['content'] == 'extend'
+            tty.chat_frame('extended', 'Ask bd to work')
+            leave(tty, b'/exit\r')
+        daemon['command'](home, 'stop')
+        second = managed.read_bytes()
+        restored = transfer('standalone', managed, 0)
+        assert restored not in (source.stem, copied)
+        with terminal(home, *flags, '-r', restored) as tty:
+            tty.chat_frame('portable prompt', 'portable reply', 'extend', 'extended', 'Ask bd to work')
+            leave(tty, b'/exit\r')
+        assert source.read_bytes() == before and managed.read_bytes() == second
 
 
 def command_matrix(shared):
@@ -1345,7 +1504,8 @@ def undo_literal_recall(fixture):
         tty.send(b'\x1b2')
         tty.chat_frame('/detachx', 'Text only')
         tty.send(b'\x1f')
-        tty.chat_frame('❯ /detach', 'Text only', 'Run failed.', cursor=(12, 22), timeout=TIMEOUT)
+        tty.chat_frame('❯ /detach', 'Text only', 'Run failed.', 'Configuration changed.', '/reload',
+                       cursor=(12, 22), timeout=TIMEOUT)
         tty.send('\r')
         fixture.turns(b'turn 1\n')
         tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
@@ -1612,10 +1772,13 @@ if __name__ == '__main__':
         upgrade_sessions(Path(tmp).resolve())
     for shared in (False, True):
         tool_parity(shared)
+        edit_parity(shared)
+        shared_inputs(shared)
         command_matrix(shared)
         writer_home_alias(shared)
         for approval in ('auto', 'yolo'):
             writer_paths(shared, approval)
+    offline_transfer()
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
         with HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
             production_run(Path(tmp).resolve(), router)

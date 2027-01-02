@@ -1,6 +1,6 @@
 namespace coding_agent
 
-priv fn client_inspect(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, kind: protocol.InspectKind)
+priv fn client_inspect(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, kind: protocol.InspectKind, resumes: bool = false)
     -> protocol.Inspection needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     if !state.extended { fail .CapabilityRequired }
     let before = view_target(state, target.session_id)?
@@ -9,7 +9,10 @@ priv fn client_inspect(mut client: DaemonClient, mut state: ConversationView, ta
     let control = before.control.clone()
     let slot = view_slot(state, target.session_id)?
     let generation = state.sessions[slot].generation
-    let request = protocol.Inspect { subscription: target.clone(), revision, kind }
+    let request = protocol.Inspect {
+        subscription: target.clone(), revision, kind, resumes: if resumes { .Some(true) } else { .None }
+        control_epoch: if kind is .Queue | .Navigation | .Execution | .Skills { .Some(control.control_epoch) } else { .None }
+    }
     let .Inspection(report) = conversation_rpc(mut client, mut state, .SessionInspect(move request))? else { fail .InvalidResponse }
     let current = view_target(state, target.session_id)?
     if current.runtime_id != target.runtime_id || generation != state.sessions[slot].generation { fail .StaleBinding }

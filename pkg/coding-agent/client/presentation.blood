@@ -1,15 +1,19 @@
 namespace coding_agent
 
-priv fn client_row(mut chat: Chat, data: str, options: tui.MarkdownOptions) {
+priv fn client_prompt(mut chat: Chat, move text: str, options: tui.MarkdownOptions, recall: bool, skill: bool) {
+    chat.transcript.push_prompt(text, "", options)
+    if !recall { return }
+    if chat.history_offset > 0 { chat.history_offset += 1 }
+    let input = std.text.trim_start_view(text)
+    if !skill && (input.starts_with("/") || input.starts_with("@") || bang_prefix(input)) {
+        let _ = chat.literal_sent.insert(chat.sent.len())
+    }
+    chat.sent.push(move text)
+}
+
+priv fn client_row(mut chat: Chat, data: str, options: tui.MarkdownOptions, recall: bool = true) {
     if data.starts_with("user: ") {
-        let text = data[6..].clone()
-        chat.transcript.push_prompt(text, "", options)
-        if chat.history_offset > 0 { chat.history_offset += 1 }
-        let input = std.text.trim_start_view(text)
-        if input.starts_with("/") || input.starts_with("@") || input.starts_with("!") {
-            let _ = chat.literal_sent.insert(chat.sent.len())
-        }
-        chat.sent.push(move text)
+        client_prompt(mut chat, data[6..].clone(), options, recall, false)
     } else if data.starts_with("assistant: ") {
         chat.transcript.push_markdown(agent_label(chat.name), data[11..], options)
     } else if data.starts_with("peer ") && (try data.find(": ")) is .Ok(at) && at > 5 {
@@ -17,13 +21,10 @@ priv fn client_row(mut chat: Chat, data: str, options: tui.MarkdownOptions) {
     } else if (try data.find(": ")) is .Ok(at) {
         let result = data[at + 2..]
         if result == "unknown" || result == "completed" {
-            chat.transcript.push("  · ", "${data[..at]}: status unknown")
+            chat.transcript.push("  · ", "${data[..at]}: status unknown · summary only")
             return
         }
-        let status: ToolStatus = if result == agent.INTERRUPTED { .Interrupted }
-            else if result == "error" { .Error } else if result == "skipped" { .Skipped } else { .Ok }
-        let a = Activity { tool: data[..at].clone(), literal: data[..at].clone() }
-        let _ = completed(mut chat.transcript, a, result, status, false, [], .None, true)
+        chat.transcript.push("  · ", "Tool · ${data[..at]}: $result · summary only")
     } else { chat.transcript.push("  · ", data) }
 }
 
@@ -45,27 +46,14 @@ priv fn client_transcript(mut app: App, mut s: SessionView) {
     let reset = app.chat.remote_runtime != s.snapshot.runtime_id || app.chat.remote_generation != s.generation ||
         app.chat.remote_rows > s.history.len() ||
         (app.chat.remote_rows > 0 && s.history[app.chat.remote_rows - 1].item_id != app.chat.remote_tip)
-    if reset {
-        let details = if app.chat.remote_generation == 0 { app.detailed_ui } else { app.chat.transcript.details() }
-        app.chat.transcript = tui.Transcript.new()
-        if details { app.chat.transcript.toggle_tools() }
-        app.chat.remote_rows = 0
-        if app.chat.history_offset > 0 {
-            client_finish_recall(mut app.chat, mut s)
-            dismiss_completion(mut app)
-        }
-        app.chat.sent.clear()
-        app.chat.literal_sent.clear()
-        app.chat.streaming.clear()
-        reset_recall(mut app)
+    if reset && app.chat.history_offset > 0 {
+        client_finish_recall(mut app.chat, mut s)
+        dismiss_completion(mut app)
     }
-    if app.chat.remote_rows < s.history.len() {
+    rebuild_history(mut app, s, reset)
+    if app.chat.remote_preview && !s.snapshot.partial.is_empty() {
         app.chat.transcript.dismiss_preview()
-        app.chat.streaming.clear()
-        let options = rendering(app.settings)
-        for i in app.chat.remote_rows..s.history.len() { client_row(mut app.chat, s.history[i].data, options) }
-        app.chat.remote_rows = s.history.len()
-        app.chat.remote_tip = s.history[app.chat.remote_rows - 1].item_id
+        app.chat.remote_preview = false
     }
     let partial: view str = s.snapshot.partial
     if !partial.starts_with(app.chat.streaming) {
@@ -97,17 +85,19 @@ priv fn client_model(mut app: App, model: Option<protocol.ActiveModel>) needs { 
 priv fn client_present(mut app: App, mut s: SessionView, controller: bool) needs { std.sys.Fs, std.sys.Clock } {
     let changed = app.chat.remote_generation != s.generation || app.chat.remote_revision != s.snapshot.revision ||
         app.chat.remote_event != s.snapshot.event_seq || app.chat.remote_runtime != s.snapshot.runtime_id
-    let refresh = changed || app.chat.remote_rows != s.history.len()
+    let refresh = changed || app.chat.remote_rows != s.history.len() || app.chat.remote_cards.dirty
+    client_model(mut app, s.snapshot.model)
     if refresh && s.history_done { client_transcript(mut app, mut s) }
     let snap = s.snapshot
     app.cwd = snap.cwd.clone()
-    client_model(mut app, snap.model)
     if refresh {
         app.chat.remote_event = snap.event_seq
         if app.chat.remote_queue != snap.queue { app.chat.remote_queue = snap.queue.clone() }
     }
     app.chat.remote_active = snap.activity != .Idle || snap.run_id.is_some()
     app.remote_controller = controller && s.status == .Live
+    app.chat.remote_epoch = snap.control.control_epoch
+    invalidate_navigation(mut app, s)
     app.remote_interrupt = app.remote_controller && snap.run_id.is_some()
     app.chat.working = match snap.activity {
         .Idle => ""
@@ -131,8 +121,9 @@ priv fn client_present(mut app: App, mut s: SessionView, controller: bool) needs
         else if !controller && snap.control.controller.is_none() { "No controller · /control claim · /detach to leave" }
         else if !controller { "Read only · /control for status · /detach to leave" }
         else if snap.model.is_none() { "Saved model unavailable. Use /model before sending." }
-        else if app.chat.foreground is .Error { "Run failed. Check your login and model before retrying." }
+        else if app.chat.foreground is .Error { "Run failed. Check /session and retry." }
         else { "" }
+    present_execution(mut app, s, controller)
 }
 
 priv fn client_info(mut app: App, s: protocol.Snapshot, controller: bool, project: protocol.Project, usage: Vec<str>) {

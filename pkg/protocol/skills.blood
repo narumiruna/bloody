@@ -1,0 +1,5 @@
+namespace protocol
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SkillReport { pub names: Map<str, str> }

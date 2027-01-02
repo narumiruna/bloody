@@ -1,0 +1,240 @@
+namespace coding_agent
+
+priv layer RouteCwd(cwd: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "." { return std.sys.Fs.open(cwd, how)? }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer RouteModel: ModelWork {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply {
+        let .Model { input, .. } = job else { return .Storage(.InvalidSettings) }
+        let .Message(m) = input[input.len() - 1] else { return .Storage(.InvalidSettings) }
+        let answer = if m.content == "/skill:check plain" { "literal" }
+            else if m.content.contains("SYNTHETIC_BODY") && m.content.ends_with("</skill>\n\nsample  \n") { "expanded" }
+            else { "unexpected" }
+        .Model(ai.Completion { text: answer, usage: .None })
+    }
+}
+
+test "daemon remapped completion and submission deliver a skill and then a literal broadcast once per attached or unloaded agent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-routing")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = live_project(fixture_project(home)?)
+        fixture("$home/.agents/skills/check", "description: Check work", "SYNTHETIC_BODY")?
+        let app = picker_app(home)?
+        app.shared = true
+        app.parity = true
+        app.keys = parse_keys(r#"{"complete":"Alt+T","submit":"Ctrl+R"}"#, false)?
+        let dir = app.dir.clone()
+        let ready = std.sync.WaitFlag.new()
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, RouteModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer server.cancel()
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                let (client, state) = live_client(dir)?
+                defer close_daemon_client(move client)
+                state.parity = true
+                let target = open_conversation(mut client, mut state, Options {}, project)?
+                let command = next_command(state, target)?
+                let spawn = protocol.Method.AgentSpawn(protocol.Named { command, name: "review" })
+                let created = issue_command(mut client, mut state, spawn)?
+                let .Spawned { session_id, .. } = created.outcome else { fail protocol.Error.InvalidResponse }
+                client_tabs(mut app, mut client, mut state, target)?
+                client_skills(mut app, mut client, mut state, target)?
+                client_present(mut app, mut state.sessions[0], true)
+                assert app.peers.len() == 1 && app.peers[0].remote_id == session_id && state.sessions.len() == 1
+                app.peers[0].editor.apply(.Text("draft"))
+                for (prefix, tail) in [("/skill:ch", "sample  \n"), ("@al", "/skill:check plain")] {
+                    client_key(mut app, .Text(prefix.clone()))
+                    client_key(mut app, bound_key(app, .Shortcut("Alt+T")))
+                    assert app.chat.editor.text == (if prefix == "@al" { "@all " } else { "/skill:check " })
+                    client_key(mut app, .Text(tail.clone()))
+                    client_key(mut app, bound_key(app, .Shortcut("Ctrl+R")))
+                    assert app.remote_submit == .Some(false)
+                    provide { RouteCwd(home) } {
+                        assert client_send(mut app, mut client, mut state, project, target, false, false)? == target
+                    }
+                    assert app.chat.editor.text.is_empty() && app.peers[0].editor.text == "draft"
+                    wait_loaded(mut monitor, target.session_id, 1, .Idle)?
+                    let _ = conversation_rpc(mut client, mut state, .SessionReconnect(target.clone()))?
+                    refresh_session(mut client, mut state, target)?
+                    client_present(mut app, mut state.sessions[0], true)
+                }
+                wait_loaded(mut monitor, session_id, 1, .Idle)?
+                assert state.selected == .Some(target.session_id.clone()) && state.sessions.len() == 2
+                let peer = view_reconnect(state, session_id)?
+                let _ = conversation_rpc(mut client, mut state, .SessionReconnect(peer.clone()))?
+                refresh_session(mut client, mut state, peer)?
+                let mine = state.sessions[0].history
+                let theirs = state.sessions[1].history
+                assert app.chat.sent == ["/skill:check sample  \n", "/skill:check plain"]
+                assert !app.chat.literal_sent.contains(0) && app.chat.literal_sent.contains(1)
+                assert mine.len() == 4 && mine[0].data == "skill: /skill:check sample  \n" && mine[1].data == "assistant: expanded"
+                assert mine[2].data == "user: /skill:check plain" && mine[3].data == "assistant: literal"
+                assert theirs.len() == 2 && theirs[0].data == mine[2].data && theirs[1].data == mine[3].data
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                assert server.join_ok()
+            }
+        }
+    }
+}
+
+test "daemon @all routes one literal group to this tree, includes the sender once, and remains ordinary text when alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cwd, pin) = client_project_pin(".")?
+        let project = protocol.Project { cwd, dev: pin.dev, inode: pin.low, env: [] }
+        for alone in [false, true] {
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let state = ConversationView { client_id: 1, parity: true }
+            let root = view_fixture()
+            root.cwd = project.cwd.clone()
+            let other = view_fixture("other", "foreign").agent
+            other.root_agent_id = "foreign"
+            let closed = view_fixture("closed", "archived").agent
+            closed.closed = true
+            let list: Vec<protocol.Agent> = [root.agent.clone(), other, closed]
+            view_snapshot(mut state, root.clone())?
+            let recipients: Vec<protocol.Recipient> = []
+            if !alone {
+                let child = view_fixture("c", "review", "rt2")
+                child.cwd = project.cwd.clone()
+                list.push(child.agent.clone())
+                view_snapshot(mut state, move child)?
+                view_draft(mut state, "c", "unfinished")?
+                recipients.push(protocol.Recipient { agent_id: "review", session_id: "c" })
+            }
+            view_select(mut state, "s")?
+            let target = view_reconnect(state, "s")?
+            let command = next_command(state, target)?
+            let receipt = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Accepted { run_id: .Some(1) } }
+            let editor = tui.Editor.new()
+            editor.text = "@ALL /skill:review do not expand"
+            let body = if alone { editor.text.clone() } else { "/skill:review do not expand" }
+            let method = protocol.Method.RunStart(protocol.Submit { command, text: body, recipients, addressed: .Some(true) })
+            let expected = "${protocol.encode_request(1, .AgentList)?}\n${protocol.encode_request(2, method)?}\n"
+            let reply = "${protocol.encode_response(2, .Receipt(move receipt))?}\n"
+            tab_list_reply(peer, 1, move list)?
+            scope {
+                let responder = fork {
+                    let once = expect_daemon_bytes(peer, expected)
+                    let sent = try std.sys.Net.send(peer, reply)
+                    once && sent.is_ok()
+                }
+                errdefer responder.cancel()
+                let notice = ""
+                assert terminal_submit(mut client, mut state, project, target, editor, true, false, mut notice)? == target
+                assert responder.join_ok()
+            }
+            assert state.selected == .Some("s") && state.uncertain.is_none() && client.next_id == 3
+            if !alone { assert state.sessions[1].draft == "unfinished" && state.sessions[1].counter == 0 }
+        }
+    }
+}
+
+test "daemon addresses and skills reject stale, legacy or denied routing without submitting and keep follow-up distinct from steering" {
+    provide { std.sys.Host } {
+        let (cwd, pin) = client_project_pin(".")?
+        let project = protocol.Project { cwd, dev: pin.dev, inode: pin.low, env: [] }
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1 }
+        let root = streaming_fixture()
+        root.cwd = project.cwd.clone()
+        view_snapshot(mut state, root.clone())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        let command = next_command(state, target)?
+        let text = "/skill:review  line\n  "
+        assert (try client_skill_method(state, target, project, command, text, false)) is .Err(.CapabilityRequired)
+        let old: Option<protocol.Subscription> = try terminal_route(mut client, mut state, project, target, "@all work")
+        assert old.is_none() && client.next_id == 1
+        state.parity = true
+        for follow in [false, true] {
+            let method = client_skill_method(state, target, project, command, text, follow)?
+            let input = protocol.Input { command: command.clone(), run_id: 5, text: text.clone(), skill: .Some(true) }
+            if follow { assert method == .RunEnqueue(input) } else { assert method == .RunSteer(input) }
+            let directed = routed_message(state, target, project, text, follow)?
+            let literal = protocol.Input { command: command.clone(), run_id: 5, text: text.clone(), addressed: .Some(follow) }
+            if follow { assert directed == .RunEnqueue(literal) } else { assert directed == .RunSteer(literal) }
+        }
+        for invalid in ["/skill:", "/skill:../other", "/skill:name sk-FAKE"] {
+            assert (try client_skill_method(state, target, project, command, invalid, false)) is .Err(.InvalidParams)
+        }
+        let stale = project.clone()
+        stale.inode += 1
+        assert (try client_skill_method(state, target, stale, command, text, false)) is .Err(.ProjectMismatch)
+        let duplicate = [root.agent.clone(), root.agent.clone()]
+        let invalid: Option<Vec<protocol.Recipient>> = try broadcast_recipients(mut client, mut state, project, target, root.control, duplicate)
+        assert invalid.is_none()
+        view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 })?
+        let editor = tui.Editor.new()
+        let notice = ""
+        for body in ["@all work", "/skill:review private"] {
+            editor.text = body.clone()
+            let failed: Option<protocol.Subscription> = try terminal_submit(mut client, mut state, project, target, editor, false, false, mut notice)
+            assert failed.is_none() && client.next_id == 1 && state.selected == .Some("s")
+        }
+    }
+}
+
+test "daemon broadcast preflights the full roster and dispatches one literal message to idle and busy agents" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, true, "review")?
+            let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let recipient = protocol.Recipient { agent_id: key.agent_id.clone(), session_id: key.session_id.clone() }
+            let submit = protocol.Submit {
+                command: test_command(root, 1), text: "/skill:review literal body", recipients: [recipient.clone()], addressed: .Some(true)
+            }
+            let rejected = protocol.Method.RunStart(submit.clone())
+            assert (try live_command(mut root, mut ids, ctx, 11, rejected, mut frames)) is .Err(.NotController)
+            root.owners[1].runtime.model_required = true
+            assert live_command(mut root, mut ids, ctx, 10, rejected, mut frames)?.outcome is .Rejected { error: .Forbidden }
+            root.owners[1].runtime.model_required = false
+            assert owner_idle(root.owners[0]) && owner_idle(root.owners[1])
+            submit.command = test_command(root, 2)
+            submit.recipients.push(recipient.clone())
+            assert (try submit_targets(root, 0, submit)) is .Err(.InvalidParams)
+            submit.recipients = [recipient]
+            assert runtime_submit(mut root.owners[1].runtime, "working", false)
+            let running = peer_dispatch(mut root, ctx, 1)?
+            let group = protocol.Method.RunStart(submit.clone())
+            let result = live_command(mut root, mut ids, ctx, 10, group, mut frames)?
+            assert result.outcome is .Accepted { run_id: .Some(1) }
+            assert live_command(mut root, mut ids, ctx, 10, group, mut frames)? == result
+            assert root.owners[0].runtime.session.history.len() == 2 && root.owners[0].runtime.session.literal_inputs.contains(1)
+            assert root.owners[0].runtime.session.history[1] is .Message(m) && m.content == submit.text
+            assert root.owners[1].runtime.session.queued() == 1 && root.owners[1].runtime.session.queued_input(0) is .Some(q) &&
+                q.follow && q.literal && q.text == submit.text
+            submit.command = test_command(root, 3)
+            submit.addressed = .Some(false)
+            submit.text = "!literal steer"
+            let steer = protocol.Method.RunStart(submit.clone())
+            assert live_command(mut root, mut ids, ctx, 10, steer, mut frames)?.outcome is .Accepted { run_id: .Some(1) }
+            assert root.owners[0].runtime.session.queued() == 1 && root.owners[1].runtime.session.queued() == 2
+            for i in 0..2 {
+                assert root.owners[i].runtime.session.queued_input(i) is .Some(q) && q.literal && !q.follow && q.text == submit.text
+            }
+            answer(mut root.owners[1].runtime, ctx.project, move running, ai.Completion { text: "done", usage: .None })
+            let batch = peer_dispatch(mut root, ctx, 1)?
+            assert batch.jobs[0] is .Model { input, .. } && input[input.len() - 1] is .Message(m) && m.content == "!literal steer"
+            assert root.owners[1].runtime.session.queued() == 1
+        }?
+    }
+}

@@ -1,0 +1,122 @@
+namespace coding_agent
+
+priv struct ViewPosition {
+    expanded: bool = false
+    overrides: Set<u64> = Set.new()
+    anchor: Option<u64> = .None
+    offset: u64 = 0
+    updates: u64 = 0
+}
+
+priv enum LocalReport {
+    Message { label: str, text: str, guide: Option<tui.Disclosure> }
+    Tools(protocol.ToolReport)
+}
+
+priv struct SavedReport {
+    revision: u64
+    after: u64
+    report: LocalReport
+}
+
+priv struct SavedView {
+    branches: Map<u64, ViewPosition> = Map.new()
+    reports: Vec<SavedReport> = []
+}
+
+priv fn remember_report(mut chat: Chat, move report: LocalReport) {
+    chat.remote_cards.saved.reports.push(SavedReport { revision: chat.remote_revision, after: chat.remote_tip, report })
+}
+
+priv fn restore_reports(mut app: App, item: u64) {
+    for entry in app.chat.remote_cards.saved.reports {
+        if entry.after != item { continue }
+        if entry.revision != app.chat.remote_revision {
+            app.chat.transcript.push("  · ", "Earlier report · session changed")
+        }
+        match entry.report {
+            .Message { label, text, guide } => app.chat.transcript.push(label, text, guide.clone())
+            .Tools(report) => render_tool_report(mut app.chat.transcript, report)
+        }
+    }
+}
+
+priv fn save_position(mut chat: Chat) {
+    if chat.remote_generation == 0 { return }
+    let t = chat.transcript
+    let pos = ViewPosition { expanded: t.details(), updates: t.pending() }
+    for entry in chat.remote_cards.items {
+        if t.entry_expanded(entry.head) != pos.expanded { let _ = pos.overrides.insert(entry.item) }
+    }
+    if t.bookmark() is .Some(anchor) {
+        chat.remote_cards.heads.for_each { item, head =>
+            if head <= anchor && (pos.anchor.is_none() || anchor - head < pos.offset) { pos.anchor = .Some(item); pos.offset = anchor - head }
+        }
+    }
+    chat.remote_cards.saved.branches.insert(chat.remote_tip, move pos)
+}
+
+priv fn restore_position(mut chat: Chat, pos: ViewPosition) {
+    let id = pos.anchor ?? return
+    let head = chat.remote_cards.heads.lookup(id) ?? return
+    let offset = pos.offset
+    chat.remote_cards.heads.for_each { _, next =>
+        if next > head { offset = std.num.min(offset, next - head - 1) }
+    }
+    chat.transcript.restore_bookmark(head, offset, pos.updates)
+}
+
+priv fn rebuild_history(mut app: App, s: SessionView, reset: bool) {
+    let tip = if s.history.is_empty() { 0 } else { s.history[s.history.len() - 1].item_id }
+    let pos = ViewPosition { expanded: if app.chat.remote_generation == 0 { app.detailed_ui } else { app.chat.transcript.details() } }
+    let previous_rows = app.chat.remote_rows
+    let rebuilding = reset || app.chat.remote_cards.dirty
+    if rebuilding {
+        save_position(mut app.chat)
+        let cards = std.mem.replace(mut app.chat.remote_cards, RemoteCards {})
+        if cards.saved.branches.get_view(tip) is .Some(previous) { pos = previous.to_owned() }
+        else if !reset && cards.saved.branches.get_view(app.chat.remote_tip) is .Some(previous) { pos = previous.to_owned() }
+        app.chat.remote_cards.saved = move cards.saved
+        if !reset {
+            app.chat.remote_cards.bodies = move cards.bodies
+            app.chat.remote_cards.failed = move cards.failed
+        }
+        app.chat.transcript = tui.Transcript.new()
+        if pos.expanded { app.chat.transcript.toggle_tools() }
+        app.chat.remote_rows = 0
+        app.chat.streaming.clear()
+        app.chat.remote_preview = false
+        app.chat.remote_revision = s.snapshot.revision
+        if reset {
+            app.chat.sent.clear()
+            app.chat.literal_sent.clear()
+            reset_recall(mut app)
+        }
+        restore_reports(mut app, 0)
+    }
+    if s.private_history { app.chat.remote_cards.epoch = s.snapshot.control.control_epoch }
+    if app.chat.remote_rows >= s.history.len() { app.chat.remote_tip = tip; return }
+    app.chat.transcript.dismiss_preview()
+    app.chat.remote_preview = false
+    app.chat.streaming.clear()
+    let options = rendering(app.settings)
+    for i in app.chat.remote_rows..s.history.len() {
+        let row = s.history[i]
+        let item = row.item_id
+        if s.private_history && row.data.starts_with("card: ") {
+            if (try std.json.decode<ToolCard>(row.data[6..])) is .Ok(card) {
+                client_card(mut app.chat, item, card, app.settings.approval)
+                if rebuilding { app.chat.transcript.restore_entry(pos.expanded != pos.overrides.contains(item)) }
+            } else { app.chat.transcript.push("  ! ", "Invalid tool summary") }
+        } else if s.private_history && row.data.starts_with("skill: /skill:") {
+            client_prompt(mut app.chat, row.data[7..].clone(), options, reset || i >= previous_rows, true)
+        } else {
+            client_row(mut app.chat, row.data, options, reset || i >= previous_rows)
+        }
+        app.chat.remote_cards.heads.insert(item, app.chat.transcript.latest_entry())
+        if rebuilding { restore_reports(mut app, item) }
+    }
+    app.chat.remote_rows = s.history.len()
+    app.chat.remote_tip = tip
+    if rebuilding { restore_position(mut app.chat, pos) }
+}

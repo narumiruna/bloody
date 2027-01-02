@@ -7,6 +7,9 @@ priv enum ViewStatus { Live, OutOfSync, Disconnected, Retired }
 priv enum ViewUpdate { Applied, Ignored, Resnapshot, Retired }
 
 priv struct SessionView {
+    execution: ClientExecution = ClientExecution {}
+    saved_view: SavedView = SavedView {}
+    private_history: bool = false
     snapshot: protocol.Snapshot
     status: ViewStatus = .Live
     observed: u64
@@ -27,6 +30,7 @@ priv struct SessionView {
 }
 
 priv struct ConversationView {
+    parity: bool = false
     client_id: u64
     extended: bool = false
     selected: Option<str> = .None
@@ -55,10 +59,22 @@ priv fn view_reconnect(state: ConversationView, id: str) -> protocol.Subscriptio
     protocol.Subscription { session_id: id.clone(), runtime_id: state.sessions[i].snapshot.runtime_id.clone() }
 }
 
+priv fn view_forget(mut s: SessionView, refresh: bool) {
+    s.execution = ClientExecution {}
+    if !refresh { s.saved_view.reports.clear() }
+    if !refresh && !s.private_history { return }
+    s.private_history = false
+    s.history.clear()
+    s.history_pages = HistoryPages {}
+    s.history_done = false
+    s.snapshot.cursor = .None
+}
+
 priv fn view_disconnect(mut state: ConversationView) {
     state.client_id = 0
     for s in mut state.sessions {
         if s.status != .Retired { s.status = .Disconnected }
+        view_forget(mut s, false)
         s.snapshot.control.controller = .None
     }
 }
@@ -73,6 +89,8 @@ priv fn view_control(mut state: ConversationView, control: protocol.Control) fai
         }
         if control.control_epoch > s.snapshot.control.control_epoch {
             s.counter = 0
+            if state.parity { s.generation += 1; s.saved_view.reports.clear() }
+            view_forget(mut s, state.parity)
             s.snapshot.control = control.clone()
         }
     }
@@ -115,6 +133,7 @@ priv fn view_snapshot(mut state: ConversationView, move snapshot: protocol.Snaps
     for s in mut state.sessions {
         if s.snapshot.agent.agent_id == snapshot.agent.agent_id && s.snapshot.session_id != snapshot.session_id {
             s.status = .Retired
+            view_forget(mut s, false)
         }
     }
     let next = SessionView {
@@ -128,6 +147,7 @@ priv fn view_snapshot(mut state: ConversationView, move snapshot: protocol.Snaps
         next.draft = std.mem.take(mut state.sessions[i].draft)
         next.draft_literal = state.sessions[i].draft_literal
         next.recovered = std.mem.take(mut state.sessions[i].recovered)
+        next.saved_view = std.mem.replace(mut state.sessions[i].saved_view, SavedView {})
         state.sessions[i] = move next
     } else { state.sessions.push(move next) }
 }
@@ -155,10 +175,7 @@ priv fn view_project(mut s: SessionView, n: protocol.Notification) -> bool {
             if p.revision < s.snapshot.revision || (p.preview_cursor is .Some(c) &&
                 (c.revision != p.event.event_seq || c.item_id != 0 || c.offset != 0)) { return false }
             if p.revision != s.snapshot.revision {
-                s.history.clear()
-                s.history_pages = HistoryPages {}
-                s.history_done = false
-                s.snapshot.cursor = .None
+                view_forget(mut s, true)
                 s.snapshot.revision = p.revision
             }
             s.snapshot.model = p.model.clone()
@@ -224,6 +241,10 @@ priv fn view_project(mut s: SessionView, n: protocol.Notification) -> bool {
             s.completion = .Some(p.clone())
         }
         .StorageChanged(p) => {
+            if p.storage != s.snapshot.storage && (s.private_history || p.storage == .Healthy) {
+                s.generation += 1
+                view_forget(mut s, true)
+            }
             s.snapshot.storage = p.storage
             if p.storage == .ReviewRequired { s.status = .Retired }
         }
@@ -244,10 +265,11 @@ priv fn view_notify(mut state: ConversationView, n: protocol.Notification) -> Vi
     }
     if !valid || !view_project(mut state.sessions[i], n) {
         state.sessions[i].status = .OutOfSync
+        view_forget(mut state.sessions[i], false)
         return .Resnapshot
     }
     state.sessions[i].snapshot.event_seq = e.event_seq
-    if state.sessions[i].status == .Retired { .Retired } else { .Applied }
+    if state.sessions[i].status == .Retired { view_forget(mut state.sessions[i], false); .Retired } else { .Applied }
 }
 
 @derive(Eq)
@@ -264,9 +286,10 @@ priv fn view_read(state: ConversationView, id: str, preview: bool) -> Option<Vie
     if s.status != .Live || (!preview && s.history_done) { return .None }
     let cursor = if preview { s.snapshot.preview_cursor } else { s.snapshot.cursor }
     let revision = if preview { (cursor ?? return .None).revision } else { s.snapshot.revision }
+    let cards: Option<protocol.CardRead> = if !preview { card_grant(state, s) } else { .None }
     .Some(ViewRead {
         runtime_id: s.snapshot.runtime_id.clone(), generation: s.generation, revision
-        read: protocol.Read { session_id: id.clone(), cursor, preview }
+        read: protocol.Read { session_id: id.clone(), cursor, preview, cards }
     })
 }
 
@@ -283,6 +306,7 @@ priv fn view_page(mut state: ConversationView, pending: ViewRead, page: protocol
         if row.offset > row.total_bytes || row.data.len() > row.total_bytes - row.offset { fail .InvalidResponse }
     }
     let i = view_slot(state, read.session_id)?
+    if !read.preview { state.sessions[i].private_history = read.cards.is_some() }
     view_append_page(mut state.sessions[i], read.preview, page)?
 }
 

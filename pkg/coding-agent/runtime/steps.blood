@@ -72,15 +72,18 @@ priv fn prepare_result(session: agent.Session, mut result: ToolResult, loaded: [
 }
 
 priv fn accept_tool(mut session: agent.Session, mut journal: Journal, move result: ToolResult, loaded: Vec<str>,
-    move state: Option<ScriptDelta>) {
+    move state: Option<ScriptDelta>, duration_ms: u64 = 0) {
     if move result.image is .Some(image) {
+        if !journal.failed && duration_ms > 0 {
+            journal.results.push_back(ResultInfo { at: session.history.len(), status: .Ok, truncated: false, duration_ms })
+        }
         session.image_result(move result.output, move image)
         return
     }
     if result.status != .Ok { state = .None }
     if !journal.failed {
         journal.results.push_back(ResultInfo {
-            status: result.status, truncated: result.truncated, at: session.history.len(), loaded: loaded.clone(), state
+            status: result.status, truncated: result.truncated, duration_ms, at: session.history.len(), loaded: loaded.clone(), state
         })
     }
     let is_error = result.status != .Ok && (!result.blocks.is_empty() ||

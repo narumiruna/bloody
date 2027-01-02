@@ -1,0 +1,30 @@
+namespace protocol
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct QueueDraft {
+    pub queue_id: u64
+    pub text: str
+    pub follow_up: bool
+    pub literal: bool
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct QueueReport {
+    pub run_id: u64
+    pub drafts: Vec<QueueDraft>
+    pub withheld: u64 = 0
+}
+
+pub fn valid_queue_ids(ids: [u64]) -> bool {
+    if ids.is_empty() || ids.len() > 64 { return false }
+    let seen = Set.new<u64>()
+    for id in ids { if id == 0 || !seen.insert(id) { return false } }
+    true
+}
+
+priv fn valid_withdrawal(ids: Option<Vec<u64>>) -> bool {
+    if ids is .Some(selected) { return valid_queue_ids(selected) }
+    true
+}

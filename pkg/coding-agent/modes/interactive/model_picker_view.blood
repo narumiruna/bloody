@@ -73,8 +73,8 @@ priv fn model_item(row: ModelRow, selected: bool, active: bool, saved: bool, cel
     "$ACCENT$arrow${tui.SUCCESS}$check$color$model$DIM [$source]$suffix$RESET"
 }
 
-priv fn model_hints(cells: u64, shared: bool) -> str {
-    if shared {
+priv fn model_hints(cells: u64, can_save: bool) -> str {
+    if !can_save {
         for text in ["  Enter select · Esc/Ctrl+C cancel", "Enter select · Esc", "Enter · Esc", "Esc cancel"] {
             if std.text.str_width(text) <= cells { return styled_keys(text) }
         }
@@ -145,7 +145,7 @@ priv fn model_picker_view(app: App, layout: ModelLayout, top: u64, size: FrameSi
     if layout.height >= 3 {
         let hints = if layout.needs_space && total > 0 {
             tui.label(if cells >= 22 { "Resize or filter · Esc" } else if cells >= 10 { "Resize Esc" } else { "Esc" }, cells)
-        } else { model_hints(cells, app.shared) }
+        } else { model_hints(cells, default_available(app)) }
         out.push("\x1b[$row;1H$DIM$hints$RESET")
         row += 1
     }

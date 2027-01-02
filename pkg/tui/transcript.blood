@@ -830,3 +830,22 @@ pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal
 }
 
 pub fn Transcript.details(t: Transcript) -> bool { t.expanded }
+pub fn Transcript.latest_entry(t: Transcript) -> u64 { t.latest }
+pub fn Transcript.entry_expanded(t: Transcript, head: u64) -> bool { t.expanded_at(head) }
+pub fn Transcript.entry_visible(t: Transcript, head: u64) -> bool {
+    !t.visible.is_empty() && head <= t.visible[t.visible.len() - 1] && (t.tools.lookup(head) ?? 0) > t.visible[0]
+}
+
+pub fn Transcript.restore_entry(mut t: Transcript, expanded: bool) {
+    if t.expanded != expanded && t.tools.contains(t.latest) { let _ = t.overrides.insert(t.latest) }
+}
+
+pub fn Transcript.bookmark(t: Transcript) -> Option<u64> { t.anchor }
+
+pub fn Transcript.restore_bookmark(mut t: Transcript, head: u64, offset: u64, updates: u64) {
+    if head >= t.text.len() { return }
+    t.top = .Some(0)
+    t.anchor = .Some(head + std.num.min(offset, t.text.len() - head - 1))
+    t.updates = updates
+    if !t.starts.is_empty() { locate(mut t) }
+}

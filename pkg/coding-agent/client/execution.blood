@@ -1,0 +1,130 @@
+namespace coding_agent
+
+priv struct ClientExecution {
+    report: Option<protocol.ExecutionReport> = .None
+    sampled_at: u64 = 0
+}
+
+priv fn execution_current(report: protocol.ExecutionReport, snap: protocol.Snapshot) -> bool {
+    report.subscription.session_id == snap.session_id && report.subscription.runtime_id == snap.runtime_id &&
+        report.control_epoch == snap.control.control_epoch && report.revision == snap.revision &&
+        report.event_seq == snap.event_seq && report.run_id == snap.run_id && report.turn_id == snap.turn_id
+}
+
+priv fn execution_due(s: SessionView, now: u64) -> bool {
+    let .Some(report) = s.execution.report.view_of() else { return true }
+    if !execution_current(report, s.snapshot) { return true }
+    let changing = !report.tools.is_empty() || (report.context is .Some(context) && context.phase == .Automatic)
+    changing && now.saturating_sub(s.execution.sampled_at) >= 250_000_000
+}
+
+priv fn client_execution(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, protocol.Error } {
+    let i = view_slot(state, target.session_id)?
+    let s: view SessionView = state.sessions[i]
+    if !state.parity || !state.extended || state.client_id == 0 || s.status != .Live ||
+        s.snapshot.control.controller != .Some(state.client_id) || s.snapshot.runtime_id != target.runtime_id ||
+        state.selected != .Some(target.session_id.clone()) {
+        state.sessions[i].execution = ClientExecution {}
+        return
+    }
+    let sampled_at = std.sys.Clock.now()
+    if !execution_due(s, sampled_at) { return }
+    state.sessions[i].execution = ClientExecution {}
+    let reply = client_inspect(mut client, mut state, target, .Execution) catch {
+        protocol.Error.StaleEpoch | protocol.Error.StaleBinding | protocol.Error.StaleRevision | protocol.Error.RuntimeGone |
+        protocol.Error.NotController | protocol.Error.Forbidden | protocol.Error.RecoveryRequired | protocol.Error.Busy => return
+        error => fail error
+    }
+    let .Execution(report) = move reply else { fail .InvalidResponse }
+    let current: view SessionView = state.sessions[i]
+    if !state.parity || current.status != .Live || current.snapshot.control.controller != .Some(state.client_id) ||
+        report.subscription != target || !execution_current(report, current.snapshot) { return }
+    if report.tools.len() > GROUP_LIMIT || (!report.tools.is_empty() && (report.turn_id.is_none() ||
+        current.snapshot.activity != .Running || !current.snapshot.partial.is_empty())) { fail .InvalidResponse }
+    let ids = Set.new<str>()
+    for tool in report.tools {
+        if tool.operation_id == 0 || tool.call_id.is_empty() || !ids.insert(tool.call_id.clone()) { fail .InvalidResponse }
+    }
+    state.sessions[i].execution = ClientExecution { report: .Some(move report), sampled_at }
+}
+
+priv fn execution_hint(failure: protocol.ExecutionFailure) -> str {
+    match failure {
+        .Network => "Network error. Check your connection and retry."
+        .RateLimit => "Rate limited. Wait before retrying."
+        .Authentication => "Authentication failed. Check /login and your model access."
+        .Configuration => "Run failed. Configuration changed. Check settings and /reload."
+        .Model => "Model error. Check /model and completed actions before retrying."
+        .Context => "Context too large. Use /compact or /new."
+        .Compaction => "Compaction failed. Try /compact or /new."
+        .Storage => "Storage error. Check /recover before retrying."
+        .Cancelled => "Cancelled. Check completed actions before retrying."
+        .Unknown => "Run failed. Check /session and completed actions before retrying."
+    }
+}
+
+priv fn execution_retry(report: protocol.ExecutionReport, remaining: u64) -> str {
+    let label = if remaining == 0 { "Retrying" } else { "Retry in ${(remaining - 1) / 1_000_000_000 + 1}s" }
+    match report.failure {
+        .Some(.Network) => "$label · Network error"
+        .Some(.RateLimit) => "$label · Rate limited"
+        .Some(.Model) => "$label · Model error"
+        _ => move label
+    }
+}
+
+priv fn preview_execution(mut chat: Chat, tools: [protocol.RunningTool]) {
+    let name = if tools.len() == 1 { tui.single_line(tools[0].label) } else { "${tools.len()} tools" }
+    chat.working = "Running $name"
+    let row = tui.ToolRow { tool: name.clone(), bash: name == "Bash" }
+    let text = ""
+    if tools.len() == 1 {
+        row.label = tui.single_line(tools[0].literal)
+        text = row.label.clone()
+    } else {
+        row.label = "$name   "
+        text = "$name   "
+        for i in 0..tools.len() {
+            if i > 0 { row.label.push(", "); text.push("\n  … ") }
+            row.label.push(tui.label(tools[i].literal, 24))
+            text.push(tui.single_line(tools[i].literal))
+        }
+    }
+    chat.transcript.preview_activity(move row, text)
+    chat.remote_preview = true
+}
+
+priv fn present_execution(mut app: App, s: SessionView, controller: bool) needs { std.sys.Clock } {
+    app.chat.remote_context = .None
+    if app.chat.remote_preview {
+        if app.chat.streaming.is_empty() { app.chat.transcript.dismiss_preview() }
+        app.chat.remote_preview = false
+    }
+    if !app.parity || !controller || s.status != .Live { return }
+    let snap = s.snapshot
+    if snap.activity == .Cancelling { app.chat.working = "Stopping" }
+    else if !snap.decisions.is_empty() { app.chat.working = "Waiting for approval" }
+    let .Some(report) = s.execution.report.view_of() else { return }
+    if !execution_current(report, snap) { return }
+    app.chat.remote_context = report.context
+    if snap.activity == .Cancelling || !snap.decisions.is_empty() || snap.storage != .Healthy { return }
+    if snap.activity == .Idle {
+        if report.failure is .Some(failure) {
+            app.chat.foreground = if failure == .Cancelled { .Idle } else { .Error }
+            app.remote_hint = execution_hint(failure)
+        }
+        return
+    }
+    if snap.activity == .Waiting && report.retry_after_ns is .Some(delay) {
+        let elapsed = std.sys.Clock.now().saturating_sub(s.execution.sampled_at)
+        app.chat.working = execution_retry(report, delay.saturating_sub(elapsed))
+    } else if report.context is .Some(context) && context.phase == .Waiting {
+        app.chat.working = "Waiting for compaction"
+    } else if report.context is .Some(context) && context.phase == .Manual {
+        app.chat.working = "Compacting"
+    } else if snap.activity == .Running && snap.partial.is_empty() && app.chat.streaming.is_empty() {
+        if !report.tools.is_empty() { preview_execution(mut app.chat, report.tools) }
+        else if !s.tools.is_empty() { app.chat.working = "Working…" }
+    }
+}

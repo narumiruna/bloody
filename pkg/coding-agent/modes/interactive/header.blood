@@ -87,19 +87,26 @@ priv fn header_state(app: App, cells: u64) -> HeaderRow {
 
 priv fn context_meter(app: App, room: u64) -> HeaderRow {
     let row = HeaderRow {}
-    if app.shared || app.binding.is_none() { return row }
     let percent = app.chat.compact.percent
-    let suffix = if app.chat.compact.active.is_some() { " · Compacting" } else { "" }
+    let threshold = app.settings.compaction_threshold
+    let compacting = app.chat.compact.active.is_some()
+    if app.shared {
+        if !app.parity || !app.remote_controller { return row }
+        let .Some(context) = app.chat.remote_context else { return row }
+        percent = context.percent
+        threshold = context.threshold
+        compacting = context.phase != .Idle
+    } else if app.binding.is_none() { return row }
+    let suffix = if compacting { " · Compacting" } else { "" }
     let value = "$percent%$suffix"
     let size = std.text.str_width(value)
     // Reserve the stamp, a few path cells and the gap before the meter.
     if room < size + 22 { return row }
-    let threshold = app.settings.compaction_threshold
     let warning = if percent >= 90 { tui.ERROR }
-        else if threshold > 0 && percent >= threshold * 9 / 10 { CAUTION } else { "" }
+        else if threshold > 0 && threshold <= 100 && percent >= threshold * 9 / 10 { CAUTION } else { "" }
     let label = if warning.is_empty() { DIM } else { warning }
     if room >= size + 50 && !app.compact_ui {
-        let fill = std.num.min(10, (percent + 5) / 10)
+        let fill = (std.num.min(percent, 100) + 5) / 10
         row.add(if warning.is_empty() { app.accent } else { warning }, std.text.repeat("━", fill))
         row.add(label, "${std.text.repeat("─", 10 - fill)}  ")
     }

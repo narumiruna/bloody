@@ -63,6 +63,9 @@ pub fn Method.check_target(m: Method, current: Target) fails { Error } {
             if d.decision_id != p.decision_id || d.run_id != p.run_id ||
                 d.operation_id != p.operation_id || !d.allowed.contains(p.answer) { fail .StaleDecision }
         },
+        .RunStart(p) if p.addressed.is_some() && !p.recipients.is_empty() => {
+            if current.decision.is_some() || (current.busy && current.run_id.is_none()) { fail .Busy }
+        },
         .RunStart(_) | .SessionNew(_) | .SessionResume(_) | .SessionBranch(_) | .SessionFork(_) | .AgentClose(_) => {
             if current.run_id.is_some() || current.busy || current.decision.is_some() { fail .Busy }
         },
@@ -80,8 +83,11 @@ priv fn validate_method(m: Method) fails { Error } {
         .SessionAction(p) => {
             if p.action is .Compact(.Confirm { review_id }) { review_id.len() == 64 && std.enc.is_lower_hex(review_id) } else { true }
         },
-        .SessionInspect(p) => p.subscription.valid(),
-        .SessionRead(p) => !p.session_id.is_empty() && (!p.preview || p.cursor.is_some()),
+        .SessionInspect(p) => p.subscription.valid() && (p.resumes.is_none() || p.kind == .Navigation && p.resumes == .Some(true)) &&
+            (if p.kind is .Queue | .Navigation | .Execution | .Skills { (p.control_epoch ?? 0) > 0 } else { p.control_epoch.is_none() }),
+        .SessionRead(p) => !p.session_id.is_empty() && (!p.preview || p.cursor.is_some()) &&
+            !(p.cards is .Some(c) && (p.preview || c.runtime_id.is_empty() || c.control_epoch == 0 ||
+                (p.cursor is .Some(pos) && (pos.revision != c.revision || (c.item_id.is_some() && c.item_id != .Some(pos.item_id)))))),
         .SessionStart(p) => !p.project.cwd.is_empty() && !(p.fork is .Some(h) && h.session_id.is_empty()),
         .SessionResume(p) => !p.session_id.is_empty() && !(p.observe && p.switch.is_some()),
         .SessionReconnect(p) | .SessionUnsubscribe(p) => p.valid(),
@@ -93,10 +99,13 @@ priv fn validate_method(m: Method) fails { Error } {
             for peer in p.recipients {
                 if peer.agent_id.is_empty() || peer.session_id.is_empty() { fail .InvalidParams }
             }
-            !p.text.is_empty()
+            !p.text.is_empty() && p.skill != .Some(false) && (!(p.skill.is_some() || p.attachment_at.is_some()) || (p.recipients.is_empty() && p.addressed.is_none())) &&
+                !(p.attachment_at is .Some(at) && (at == 0 || at >= p.text.len() || !p.text.is_char_boundary(at)))
         },
-        .RunSteer(p) | .RunEnqueue(p) => p.run_id != 0 && !p.text.is_empty(),
-        .RunWithdraw(p) | .RunInterrupt(p) => p.run_id != 0,
+        .RunSteer(p) | .RunEnqueue(p) => p.run_id != 0 && !p.text.is_empty() &&
+            p.skill != .Some(false) && !(p.addressed is .Some(follow) && (p.skill.is_some() || follow != (m is .RunEnqueue(_)))),
+        .RunWithdraw(p) => p.run_id != 0 && valid_withdrawal(p.queue_ids),
+        .RunInterrupt(p) => p.run_id != 0 && p.queue_ids.is_none(),
         .StorageAbandon(p) => p.confirmed,
         .RecoveryReview(p) => !p.root_agent_id.is_empty(),
         .RecoveryResolve(p) => !p.root_agent_id.is_empty() && !p.review_id.is_empty() && p.confirmed,

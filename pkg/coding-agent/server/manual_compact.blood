@@ -40,6 +40,7 @@ priv fn manual_summary(mut r: SessionRuntime, tools: [ai.Tool], credential: Opti
     r.key = move key
     r.running = true
     r.manual_run = true
+    r.diagnostic = .None
     runtime_emit(mut r, .RunStarted)
     true
 }
@@ -97,6 +98,7 @@ priv fn manual_action(mut root: RootRegistry, owner: u64, ctx: ExecutionContext,
         }
         if !root.owners[owner].runtime.session.restore_checkpoint(move checkpoint) { fail .StaleReview }
         reset_compaction(mut root.owners[owner].runtime.compact)
+        root.owners[owner].runtime.diagnostic = .None
         let key = runtime_operation(mut root.owners[owner].runtime)
         root.owners[owner].runtime.commit = .Some(key.clone())
         let end = root.owners[owner].runtime.session.history.len()

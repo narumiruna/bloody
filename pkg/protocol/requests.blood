@@ -143,6 +143,18 @@ priv fn decode_method(mut c: Connection, v: jsonrpc.RequestView) -> Method fails
         "recovery/resolve" => .RecoveryResolve(gated<Resolve>(c, v, "recovery")?),
         _ => fail .UnknownMethod
     }
+    let enhanced = match method {
+        .SessionRead(p) => p.cards.is_some()
+        .SessionInspect(p) => p.kind is .Execution | .Queue | .Skills | .Navigation
+        .RunStart(p) => p.skill.is_some() || p.addressed.is_some() || p.attachment_at.is_some()
+        .RunEnqueue(p) | .RunSteer(p) => p.skill.is_some() || p.addressed.is_some()
+        .RunWithdraw(p) => p.queue_ids.is_some()
+        _ => false
+    }
+    if enhanced {
+        require_scope(c, INTERACTIVE)?
+        require_scope(c, PARITY)?
+    }
     validate_method(method)?
     move method
 }

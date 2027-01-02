@@ -1,0 +1,49 @@
+namespace coding_agent
+
+priv fn inspect_queue(root: RootRegistry, i: u64, client: u64, p: protocol.Inspect) -> protocol.QueueReport fails { protocol.Error } {
+    if root.controller != .Some(client) { fail .NotController }
+    if p.control_epoch != .Some(root.control_epoch) { fail .StaleEpoch }
+    if root.review_required { fail .RecoveryRequired }
+    let owner = root.owners[i]
+    let r = owner.runtime
+    let record = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
+    if record.closed || record.current_session_id != r.key.session_id { fail .StaleBinding }
+    if root.store.blocked || r.storage_error || r.journal.failed || owner.unsaved.is_some() { fail .StorageError }
+    if owner.waiting_for.is_some() || owner.decision.is_some() || r.commit.is_some() || !r.staged.is_empty() ||
+        r.stopping.is_some() { fail .Busy }
+    if !r.running { fail .StaleRun }
+    let report = protocol.QueueReport { run_id: r.key.run_id, drafts: [] }
+    let bytes = 0u64
+    for index in 0..r.session.queued() {
+        let input = r.session.queued_input(index) ?? fail .Internal
+        if input.peer { continue }
+        if !catalog_visible(input.text) { report.withheld += 1; continue }
+        let draft = protocol.QueueDraft {
+            queue_id: input.queue_id, text: move input.text, follow_up: input.follow, literal: input.literal
+        }
+        bytes += protocol.json_size(draft) + 1
+        if bytes > protocol.LIMIT - 1024 { fail .TooLarge }
+        report.drafts.push(move draft)
+    }
+    move report
+}
+
+priv fn stage_withdraw(mut r: SessionRuntime, p: protocol.RunTarget) fails { protocol.Error } {
+    if p.queue_ids is .Some(ids) && !protocol.valid_queue_ids(ids) { fail .InvalidParams }
+    let selected: Vec<u64> = []
+    for i in 0..r.session.queued() {
+        let input = r.session.queued_input(i) ?? fail .Internal
+        if input.peer { continue }
+        if p.queue_ids is .Some(ids) {
+            if !ids.contains(input.queue_id) { continue }
+            if !catalog_visible(input.text) { fail .Forbidden }
+        }
+        selected.push(input.queue_id)
+    }
+    if selected.is_empty() || (p.queue_ids is .Some(ids) && selected.len() != ids.len()) { fail .NotFound }
+    let entry = if p.queue_ids.is_some() { SessionEntry.Withdrawn { queue_ids: selected.clone() } } else { SessionEntry.Discard {} }
+    let at = r.session.history.len()
+    r.withdrawal = move selected
+    r.journal.unsaved.push(QueueEvent { at, entry })
+    runtime_stage(mut r, .History { end: at })
+}

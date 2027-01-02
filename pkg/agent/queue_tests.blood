@@ -97,6 +97,36 @@ test "withdrawal preserves peer order when queued labels are identical" {
     assert dropped[1].peer && dropped[1].text == "second" && !s.busy()
 }
 
+test "queue IDs survive dispatch and reject partial, duplicate and peer withdrawals" {
+    let s = Session.new("instructions")
+    assert s.submit("start", false) == .Start && s.next() is .Model
+    let follow = s.next_queue_id()
+    assert s.submit("same", true) == .FollowUp
+    let steer = s.next_queue_id()
+    assert s.submit("same", false) == .Steer
+    s.receive_peer("same")
+    let peer = s.queued_input(2) ?? fail NotFound {}
+    assert peer.peer && peer.queue_id == 0 && steer > follow
+    let other = s.next_queue_id()
+    assert s.submit_named("body", false, .Some("/skill:check")) == .Steer
+    for invalid in [[follow, follow], [follow, peer.queue_id], [follow, other + 1]] {
+        assert s.take_selected(invalid).is_empty()
+        assert s.queued() == 4 && s.steering_count() == 3
+    }
+    s.reply(done())
+    assert s.next() is .Model && s.queued() == 3
+    assert s.take_selected([follow, steer]).is_empty()
+    let later = s.next_queue_id()
+    assert s.submit_literal("same", true) == .FollowUp
+    let taken = s.take_selected([other, follow])
+    assert taken.len() == 2 && taken[0].queue_id == follow && taken[0].follow && taken[0].text == "same"
+    assert taken[1].queue_id == other && !taken[1].follow && taken[1].text == "/skill:check"
+    assert s.take_selected([follow]).is_empty() && s.queued() == 2 && s.steering_count() == 1
+    assert s.queued_input(0) is .Some(input) && input.queue_id == peer.queue_id && input.peer
+    assert s.queued_input(1) is .Some(input) && input.queue_id == later && input.literal && input.follow
+    assert s.next_queue_id() > later
+}
+
 test "stop reports original labels, never expanded inputs" {
     let s = Session.new("instructions")
     let _ = s.submit("start", false)

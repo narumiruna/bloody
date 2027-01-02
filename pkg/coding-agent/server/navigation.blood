@@ -1,0 +1,106 @@
+namespace coding_agent
+
+priv fn navigation_label(text: str) -> str {
+    if card_visible(text) { card_label(text) } else { "[redacted]" }
+}
+
+priv fn navigation_tool(call_id: str, name: str, arguments: str) -> str {
+    if name.len() > MCP_ALIAS_LIMIT || !card_visible(name) || !card_visible(arguments) { return "[redacted]" }
+    let call = ai.Call { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone() }
+    let approval: Approval = if name == "bash" && (try ai.validate_call(tools(.Auto), call)).is_ok() { .Auto } else { .Yolo }
+    let a = activity(call, approval)
+    if name == "bash" {
+        if !a.target.is_empty() { return navigation_label("Bash   ${a.action} ${a.target}") }
+        return navigation_label("Bash   ${a.summary}")
+    }
+    if communication(name) { return navigation_label(a.tool) }
+    navigation_label(a.literal)
+}
+
+priv fn navigation_nodes(entries: [SessionEntry]) -> protocol.NavigationReport fails { protocol.Error } {
+    let (nodes, tip) = tree_nodes(entries) ?? fail .StorageError
+    let parents = Vec.filled<u64>(nodes.len(), 0)
+    for node in nodes {
+        for child in node.children { parents[child] = node.line }
+    }
+    let report = protocol.NavigationReport { current: nodes[tip].line }
+    let bytes = 0u64
+    for i in 1..nodes.len() {
+        let item_id = nodes[i].line
+        let label = if entries[item_id] is .Output { .. } | .ImageOutput { .. } | .BlockOutput { .. } {
+            let calls: Vec<str> = []
+            for j in nodes[i - 1].line + 1..item_id {
+                if entries[j] is .Call { call_id, name, arguments, .. } {
+                    calls.push(navigation_tool(call_id, name, arguments))
+                }
+            }
+            card_label(std.text.join(calls, ", "))
+        } else if entries[item_id] is .Message { role: .User, .. } {
+            let prompt = branch_prompt(entries[item_id]) ?? fail .StorageError
+            navigation_label("user: ${prompt.text}")
+        } else if entries[item_id] is .Message { role: .Assistant, peer, content, .. } && peer != .Some(true) {
+            navigation_label("assistant: $content")
+        } else { navigation_label(nodes[i].label) }
+        let node = protocol.NavigationNode {
+            item_id, parent_id: parents[i], label, prompt: entries[item_id] is .Message { role: .User, .. }
+        }
+        bytes += protocol.json_size(node) + 1
+        if bytes > protocol.LIMIT - 1024 { fail .TooLarge }
+        report.nodes.push(move node)
+    }
+    move report
+}
+
+priv fn navigation_title(root: RootRegistry, binding: SessionBinding) -> protocol.NavigationTitle
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let (text, file) = catalog_journal(root.store.dir, root.store.config_path, binding.session_id)?
+    let entries = decode_journal(text)?
+    check_history_header(.Some(root.tree), binding.session_id, entries[0])?
+    let playback = replay_chat("", session_path(move entries))?
+    for at in 0..playback.session.history.len() {
+        let .Message(msg) = playback.session.history[at] else { continue }
+        if msg.role != .User { continue }
+        let prompt = display_prompt(msg.content, playback.recovery.skill_commands.lookup(at), playback.recovery.attachments.lookup(at))
+        let revision = history_revision(file, std.hash.blake3(text), binding)
+        return protocol.NavigationTitle { revision, label: navigation_label(prompt) }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn inspect_navigation(root: RootRegistry, i: u64, ctx: ExecutionContext, client: u64, resumes: bool, epoch: Option<u64>)
+    -> protocol.NavigationReport needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    let owner = root.owners[i]
+    let r = owner.runtime
+    if !owner.subscribers.contains(client) { fail .Forbidden }
+    let grant = protocol.Release { root_agent_id: root.tree.root_agent_id.clone(), control_epoch: epoch ?? 0 }
+    grant.check_grant(client, control_state(root))?
+    if root.review_required || root.abandoned { fail .RecoveryRequired }
+    if owner.closing || owner.view.runtime_id != r.key.runtime_id { fail .RuntimeGone }
+    let agent = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
+    if agent.closed || agent.current_session_id != r.key.session_id || r.journal.name != "${r.key.session_id}.jsonl" { fail .StaleBinding }
+    if root.store.blocked || r.storage_error || r.journal.failed || owner.unsaved.is_some() || owner.view.history_error ||
+        owner.view.storage != .Healthy { fail .StorageError }
+    if root.saving.is_some() || r.commit.is_some() || !r.staged.is_empty() { fail .Busy }
+    validate_context(ctx) catch { e => fail live_error(e) }
+    if root.store.dir != ctx.dir || root.store.config_path != ctx.config_path || root.store.project != ctx.id { fail .ProjectMismatch }
+    tree_check_owner(root.tree, r.key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StaleBinding
+    if resumes {
+        let report = protocol.NavigationReport {}
+        for binding in root.tree.sessions {
+            if binding.agent_id != r.key.agent_id || binding.session_id == r.key.session_id || !binding.has_history { continue }
+            let title = navigation_title(root, binding) ?? continue
+            report.titles.insert(binding.session_id.clone(), move title)
+        }
+        if protocol.json_size(report) > protocol.LIMIT - 1024 { fail .TooLarge }
+        return move report
+    }
+    let binding = tree_binding(root.tree, r.key.session_id) ?? fail .StaleBinding
+    if !binding.has_history && r.journal.file.is_none() { return protocol.NavigationReport {} }
+    let (text, file) = catalog_journal(ctx.dir, ctx.config_path, r.key.session_id) catch { e => fail live_error(e) }
+    if r.journal.file != .Some(file) || r.journal.bytes != text.len() || r.journal.prefix != .Some(std.hash.blake3(text)) {
+        fail .StaleRevision
+    }
+    let entries = decode_journal(text) ?? fail .StorageError
+    check_history_header(.Some(root.tree), r.key.session_id, entries[0]) ?? fail .StaleBinding
+    navigation_nodes(entries)?
+}
