@@ -231,13 +231,13 @@ priv fn compact_bash_warning(mode: str, cells: u64, max_rows: u64) -> Vec<str> {
     if cells >= 55 && max_rows >= 2 {
         return [
             "Bash approval: $mode. No user prompts. No sandbox."
-            "Bash can act outside the project with your permissions."
+            "bd can act outside the project with your permissions."
         ]
     }
     if cells >= 31 && max_rows >= 3 {
-        return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
+        return ["Bash $mode: no prompt or sandbox", "bd can act outside the project", "with your permissions."]
     }
-    let full = wrap_words("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
+    let full = wrap_words("Bash $mode: no prompt or sandbox. bd can act outside the project with your permissions.", cells)
     if full.len() <= max_rows && cells >= 12 { return full }
     let compact = wrap_words("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
     if compact.len() <= max_rows && cells >= 8 { return compact }
@@ -378,14 +378,14 @@ priv fn startup_warning(app: App, rows: u64, controls: u64 = 2, welcome_notices:
         return [
             "bd can edit files and run commands without asking."
             "Bash ($mode) runs as you, without a sandbox."
-            "Commands can change files outside this project."
+            "bd can read and change files outside this project."
         ]
     }
     if cells >= 39 && room >= 4 {
         return [
             "bd can edit files without asking."
             "Bash ($mode) runs as you without asking."
-            "No sandbox. Commands can change files"
+            "No sandbox. bd can read and edit files"
             "outside this project."
         ]
     }

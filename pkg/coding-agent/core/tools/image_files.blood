@@ -156,7 +156,7 @@ priv fn inspect_image_files(project: std.os.Fd, dir: str, path: str, references:
     move files
 }
 
-priv fn discard_image_stage(tmp: std.path.OsPath, move fd: std.os.Fd) needs { std.sys.Fs } {
+priv fn discard_file_stage(tmp: std.path.OsPath, move fd: std.os.Fd) needs { std.sys.Fs } {
     defer std.sys.Fs.close_quiet(move fd)
     let id = (std.sys.Fs.stat_fd(fd) ?? return).file_id() ?? return
     if (std.sys.Fs.stat_os(tmp) ?? return).file_id() == .Some(id) { std.sys.Fs.remove_os(tmp) ?? return }
@@ -190,7 +190,7 @@ priv fn publish_image_with(project: std.os.Fd, dir: str, path: str, files: Image
     let file = image_leaf(parent, target)?
     let staged = std.sys.AtomicFile.create(file, 0o600) ?? fail .Write
     let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
-    defer discard_image_stage(tmp, move fd)
+    defer discard_file_stage(tmp, move fd)
     if write(fd, pic.data).is_err() { fail .Write }
     let ready = std.sys.Fs.stat_fd(fd) ?? fail .Write
     if ready.kind != .File || ready.len != pic.data.len() || ready.nlink != 1 ||

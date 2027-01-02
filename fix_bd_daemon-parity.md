@@ -119,7 +119,9 @@ Linux 驗收：`server/cards_tests.blood`、`client/cards_tests.blood`、`protoc
 - [x] 依序執行 `blood check`、`blood lint`、`bash scripts/build-bd.sh`、`blood build cli.main -o bin/codemode-worker`、`blood build host.main -o bin/host`、`blood test`；記錄結果並修復新增失敗。
 - [x] 執行 `changenote status`、`git diff --check` 並審閱變更，確認相容、權限、復原與效能檢查通過，未驗證項目分列。
 
-Linux 整合檢查（2027-01-03，暫存 HOME，假模型）：依序 check、lint（0）、三建置、`blood test` 1990/1990（skipped=0，refused=0）、Changenote status（codemode patch 0.0.19）、git diff --check、fixture 建置、daemon 與完整雙模式 terminal 測試通過。另通過 engine 32、export 22、Native/WASI、bundled／packaged smoke。可選 legacy runtime 使用暫存 Ubuntu 24.04 Python 3.12 與隔離掛載，runner 20、compiler 12、CodeMode smoke 通過。檢查中曾發現 recovery 匯出及技能列預期值未含新欄位，已補上精確比對並重跑。最終 commit、CI 與獨立審查結果記於 PR。
+Linux 整合檢查（2027-01-03，暫存 HOME，假模型）：依序 check、lint（0）、三建置、`blood test` 1990/1990（skipped=0，refused=0）、Changenote status（codemode patch 0.0.19）、git diff --check、fixture 建置、daemon 與完整雙模式 terminal 測試通過。另通過 engine 32、export 22、Native/WASI、bundled／packaged smoke。可選 legacy runtime 使用暫存 Ubuntu 24.04 Python 3.12 與隔離掛載，runner 20、compiler 12、CodeMode smoke 通過。檢查中曾發現 recovery 匯出及技能列預期值未含新欄位，已補上精確比對並重跑。以上是同步 main 前的測試數。最終 commit 與審查結果以交付紀錄為準。
+
+交付狀態：實作期間，PR #134 已由維護者以 2a7a42c 合併，遠端分支已刪除。合併時的 CI 不含本次修改。保留本機工作，已同步 main 6dcb23b 的路徑與全域指示更新，並保留雙方 PTY 案例。未建立新 PR；遠端交付需另外授權。
 
 剩餘限制：未執行下方實機項目。遮罩依已知特徵判定，不能辨識所有無標記的秘密。超出協定限制的分支清單拒絕傳送。更新 journal 後不要用舊 binary 直接開啟。
 

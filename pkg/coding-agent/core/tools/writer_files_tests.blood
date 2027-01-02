@@ -1,0 +1,197 @@
+namespace coding_agent
+
+priv fn writer_case(project: std.os.Fd, dir: str, name: str, path: str, content: str = "changed")
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+    let fields = match name {
+        "write" => ",\"content\":${std.json.encode(content)}"
+        "edit" => ",\"old_text\":\"before\",\"new_text\":${std.json.encode(content)}"
+        _ => ""
+    }
+    let args = "{\"path\":${std.json.encode(path)}$fields}"
+    writer_file_tool(call(name, args), .Yolo, project, dir, dir, SkillPaths {})
+}
+
+test "Linux mount paths map an alias to the same private backing tree" {
+    let info = "51 1 0:5 /user\\040data /home rw - fs source rw\n52 1 0:5 /user\\040data/.bd/nested /repo/view ro - fs source ro"
+    assert writer_backing_path(info, 51, "/home/.bd") == .Some("/user data/.bd")
+    assert writer_backing_path(info, 52, "/repo/view/activity") == .Some("/user data/.bd/nested/activity")
+    assert writer_backing_path(info, 52, "/repo/view") == .Some("/user data/.bd/nested")
+    assert writer_backing_path(info, 52, "/repo/view-file").is_none()
+    assert writer_backing_path(info, 5, "/repo/view").is_none()
+}
+
+test "a mount of a skill subdirectory or single file still belongs to the source" {
+    provide { std.sys.Host } {
+        let info = "12 1 0:5 /data /mock rw - fs source rw\n13 1 0:5 /data/home/store/repo /mock/mounted rw - fs source rw\n14 1 0:5 /data/home/store/repo/SKILL.md /mock/one rw - fs source rw"
+        let root = WriterTree { path: "/mock/home/store", mount: 12, dev: 5 }
+        assert writer_overlaps(root, "/mock/mounted", 5, 13, mut info)
+        assert writer_overlaps(root, "/mock/mounted/SKILL.md", 5, 13, mut info)
+        assert writer_overlaps(root, "/mock/one", 5, 14, mut info)
+        assert !writer_overlaps(root, "/mock/home/store-other", 5, 12, mut info)
+        assert !writer_overlaps(root, "/mock/one", 6, 14, mut info)
+    }
+}
+
+priv layer WriterNoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.NotPermitted, "link")
+    }
+    ..
+}
+
+test "new writer files can be published without hard links" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-no-links") { home =>
+            let path = "$home/new"
+            let stage = std.sys.AtomicFile.create(path, 0o644)?
+            let (tmp, fd) = std.sys.AtomicFile.into_parts(move stage)
+            defer discard_file_stage(tmp, move fd)
+            std.sys.Fs.write_all(fd, "bytes")?
+            let ready = std.sys.Fs.stat_fd(fd)?
+            provide { WriterNoLinks } { writer_create(tmp, path, ready)? }
+            assert std.sys.Fs.read_text(path)? == "bytes" && std.sys.Fs.lstat(path)?.nlink == 1
+            std.sys.write_text(path, "concurrent")?
+            let result = provide { WriterNoLinks } { try writer_create(tmp, path, ready) }
+            assert result is .Err(e) && e.kind == .Exists
+            assert std.sys.Fs.read_text(path)? == "concurrent" && std.sys.Fs.list(home)?.len() == 2
+        }?
+    }
+}
+
+test "writers follow file and directory links but normalize caller dot segments first" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-writer") { home =>
+            let dir = open_dir(home)?
+            std.sys.Fs.make_dir_all("$home/work/repo")?
+            std.sys.Fs.make_dir_all("$home/notes")?
+            let root = "$home/work/repo"
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let file = "$home/notes/範例 plan.md"
+            let created = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o700)?
+            std.sys.Fs.close(move created)?
+            std.sys.Fs.symlink("../../notes", "$root/dir")?
+            std.sys.Fs.symlink("dir/範例 plan.md", "$root/note")?
+            std.sys.Fs.symlink("$root/note", "$home/current")?
+            assert writer_case(project, dir, "write", "~/current", "before").status == .Ok
+            assert writer_case(project, dir, "edit", "note").status == .Ok
+            assert std.sys.Fs.read_text(file)? == "changed" && (std.sys.Fs.lstat(file)?.mode & 0o777) == 0o700
+            assert std.sys.Fs.read_link("$root/note")? == "dir/範例 plan.md" && std.sys.Fs.read_link("$home/current")? == "$root/note"
+            assert writer_case(project, dir, "read", "../repo/note").output == "changed"
+            assert writer_case(project, dir, "edit", "~/current").status == .Error
+            assert std.sys.Fs.read_text(file)? == "changed" && std.sys.Fs.list("$home/notes")?.len() == 1
+            assert writer_case(project, dir, "write", "dir/new/sub/page").status == .Ok
+            assert std.sys.Fs.read_text("$home/notes/new/sub/page")? == "changed"
+            assert writer_case(project, dir, "write", "dir/../.bd/ok").status == .Ok
+            assert std.sys.Fs.read_text("$root/.bd/ok")? == "changed" && !std.sys.Fs.exists("$dir/ok")?
+            assert writer_case(project, dir, "write", "~/.bd-other/ok").status == .Ok
+            assert writer_case(project, dir, "write", "~other/file").status == .Ok
+            assert std.sys.Fs.read_text("$root/~other/file")? == "changed"
+            std.sys.Fs.rename("$home/work", "$home/moved")?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text("$root/note", "unrelated")?
+            assert writer_case(project, dir, "read", "note").output == "changed"
+            assert writer_case(project, dir, "write", "note").status == .Ok && std.sys.Fs.read_text("$root/note")? == "unrelated"
+        }?
+    }
+}
+
+test "all direct writer operations reject private aliases, dangling links, cycles and invalid paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-writer-guard") { home =>
+            let dir = open_dir(home)?
+            let root = "$home/repo"
+            std.sys.Fs.create_dir(root)?
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            std.sys.Fs.create_dir("$dir/nested")?
+            std.sys.write_text("$dir/nested/data", "before private fixture")?
+            std.sys.Fs.symlink("$dir/nested", "$root/alias")?
+            std.sys.Fs.symlink("alias/data", "$root/leaf")?
+            std.sys.Fs.symlink("../missing", "$root/dangling")?
+            std.sys.Fs.symlink("b", "$root/a")?
+            std.sys.Fs.symlink("a", "$root/b")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/nested/data"), std.path.OsPath.from_str("$root/hard"))?
+            std.sys.write_text("$dir/nested/other", "before private fixture")?
+            for path in ["$dir/nested/data", "~/.bd/nested/other", "~/.bd/new/file", "../.bd/nested/other", "leaf", "alias/other",
+                "alias/missing/new", "dangling", "dangling/file", "a", "a/file", "hard", ".", "..", "~", "", "nul\u{0}file", "bad/",
+                "bad/.", "bad/..", "../too-long/${std.text.repeat("x", 256)}", std.text.repeat("x", 4096)] {
+                for op in ["read", "write", "edit"] {
+                    let result = writer_case(project, dir, op, path)
+                    assert result.status == .Error && !result.output.contains("private fixture")
+                }
+            }
+            assert !std.sys.Fs.exists("$home/missing")? && !std.sys.Fs.exists("$home/too-long")?
+            assert !std.sys.Fs.exists("$dir/new")? && !std.sys.Fs.exists("$dir/nested/missing")?
+            assert std.sys.Fs.read_link("$root/dangling")? == "../missing" && std.sys.Fs.read_link("$root/leaf")? == "alias/data"
+            assert std.sys.Fs.read_text("$dir/nested/other")? == "before private fixture"
+        }?
+    }
+}
+
+test "writer reads retain paging, typed text and image limits outside the working directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-writer-page") { home =>
+            let dir = open_dir(home)?
+            std.sys.Fs.create_dir("$home/project")?
+            let project = std.sys.Fs.open("$home/project", .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            std.sys.write_text("$home/note", "Error: diagnostic")?
+            let error = writer_case(project, dir, "read", "../note")
+            assert error.status == .Ok && error.output == "Error: diagnostic"
+            std.sys.write_text("$home/note", "${std.text.repeat("line\n", 2000)}last line")?
+            let first = writer_case(project, dir, "read", "~/note")
+            assert first.truncated && !first.output.contains("last line") && first.output.contains("2001")
+            let next = call("read", r#"{"path":"~/note","offset":2001,"limit":1}"#)
+            assert writer_file_tool(next, .Auto, project, dir, dir, SkillPaths {}).output.contains("last line")
+            let png = image.png_encode(image_pixel())?
+            std.sys.Fs.write("$home/pixel", png)?
+            let pic = writer_case(project, dir, "read", "~/pixel")
+            assert pic.status == .Ok && pic.image is .Some(data) && data.data == png
+            let image_fd = std.sys.Fs.open("$home/pixel", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move image_fd)
+            std.sys.Fs.truncate(image_fd, FILE_LIMIT + 1)?
+            assert writer_case(project, dir, "read", "~/pixel").status == .Error
+            assert writer_case(project, dir, "edit", "~/pixel").status == .Error
+        }?
+    }
+}
+
+test "publishing a writer change rechecks the selected file, link, parent and cancellation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-writer-race") { home =>
+            let dir = open_dir(home)?
+            std.sys.Fs.make_dir_all("$home/project")?
+            let project = std.sys.Fs.open("$home/project", .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            std.sys.Fs.create_dir("$home/out")?
+            std.sys.write_text("$home/out/note", "before")?
+            let link = "$home/project/link"
+            std.sys.Fs.symlink("../out/note", link)?
+            let request = writer_path("link", project, dir, dir, SkillPaths {})?
+            let (target, parent) = writer_target(request, false)?
+            defer std.os.close_quiet(move parent)
+            std.sys.Fs.remove(link)?
+            std.sys.Fs.symlink("../.bd/other", link)?
+            assert writer_publish(request, target, project, parent, "wrong", "ok")?.status == .Error
+            assert !std.sys.Fs.exists("$dir/other")? && std.sys.Fs.read_text("$home/out/note")? == "before"
+            std.sys.Fs.remove(link)?
+            std.sys.Fs.symlink("../out/note", link)?
+            std.sys.Fs.rename("$home/out", "$home/moved")?
+            std.sys.Fs.create_dir("$home/out")?
+            std.sys.write_text("$home/out/note", "unrelated")?
+            assert writer_publish(request, target, project, parent, "wrong", "ok")?.status == .Error
+            assert std.sys.Fs.read_text("$home/moved/note")? == "before" && std.sys.Fs.read_text("$home/out/note")? == "unrelated"
+            assert std.sys.Fs.list("$home/moved")?.len() == 1 && std.sys.Fs.list("$home/out")?.len() == 1
+            let (current, other) = writer_target(request, false)?
+            defer std.os.close_quiet(move other)
+            std.sys.write_text("$home/out/note", "concurrent")?
+            assert (try writer_publish(request, current, project, other, "wrong", "ok")) is .Ok(result) && result.status == .Error
+            scope {
+                std.tasks.scope_token().cancel()
+                assert writer_case(project, dir, "write", "../out/note").status == .Interrupted
+            }
+            assert std.sys.Fs.read_text("$home/out/note")? == "concurrent" && std.sys.Fs.list("$home/out")?.len() == 1
+        }?
+    }
+}

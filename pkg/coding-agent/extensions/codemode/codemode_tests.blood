@@ -280,6 +280,17 @@ test "CodeMode reports ordered activity and stops later actions after failure" {
     }
 }
 
+priv fn check_guest_note(ctx: ExecutionContext, lane: Lane, args: str, marker: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = example_guest("return await tools.read($args)", "blood-script")
+    assert context_call(lane, move script) is .Tool(result) && result.status == .Error && !result.output.contains(marker)
+    expect_script_activity(lane.events, "1", "Read", .Error)
+    let run = GuestRun { outer: "guest", approval: .Yolo, dialect: .Blood, deadline: std.sys.Clock.now() + codemode.host.TIMEOUT_NS }
+    let compiled = dispatch_guest(mut run, registry_request("read", args), ctx.project, ctx.dir, lane.events,
+        ctx.config_path, McpSnapshot {}, ctx.links.view_linear())
+    assert compiled is .Ok(reply) && reply.status == .Error && !reply.output.contains(marker)
+    expect_script_activity(lane.events, "1", "Read", .Error)
+}
+
 test "all CodeMode file tools reject paths outside the project and protected entries" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-guest-paths") { base =>

@@ -75,7 +75,7 @@ priv fn communication_tools(writer: bool = true) -> Vec<ai.Tool> {
 }
 
 priv fn agent_tools(approval: Approval, writer: bool, codemode: Option<codemode.host.Dialect>, imagegen: bool = false) -> Vec<ai.Tool> {
-    let offered = tools(approval)
+    let offered = file_tools(approval, writer)
     if writer && imagegen { offered.push(imagegen_tool()) }
     if writer && codemode is .Some(dialect) { offered.push(codemode_tool(approval, dialect)) }
     if !writer { offered = offered.filter { tool => tool.name == "read" } }

@@ -61,6 +61,31 @@ test "parallel file groups respect normalized targets and categories; ordered re
     }
 }
 
+test "writer mutations serialize home, external and linked paths without creating them during dispatch" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-alias-groups") { home =>
+            std.sys.Fs.create_dir("$home/repo")?
+            std.sys.write_text("$home/repo/file", "initial")?
+            std.sys.Fs.symlink("file", "$home/repo/link")?
+            std.sys.Fs.symlink("$home", "$home/repo/folder")?
+            let project = std.sys.Fs.open("$home/repo", .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            for path in ["~/repo/file", "../repo/file", "link", "folder/repo/file", "$home/external", "../new/file", "~/new/file"] {
+                let app = sample_app()
+                submit(mut app, "write", false)
+                let first = ai.Call { call_id: "a", name: "write", arguments: r#"{"path":"file","content":"one"}"# }
+                let second = ai.Call { call_id: "b", name: "write", arguments: "{\"path\":\"$path\",\"content\":\"two\"}" }
+                receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [first, second] }))
+                schedule(mut app)
+                let .Some(job) = app.chat.job.take() else { assert false; return }
+                assert dispatch(app.chat.session, move job, project).len() == 1
+            }
+            assert !std.sys.Fs.exists("$home/new")? && !std.sys.Fs.exists("$home/repo/~")?
+            assert std.sys.Fs.read_text("$home/repo/file")? == "initial"
+        }?
+    }
+}
+
 test "missing paths with ambiguous spellings are never dispatched together" {
     assert may_alias("abcdefghijk/one", "abcdefgh/two")
     assert !may_alias("dir/first-file.blood", "dir/second-file.blood")

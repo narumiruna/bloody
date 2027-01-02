@@ -25,7 +25,7 @@ export PATH="$HOME/.local/bin:$PATH"
 For future releases, run [`bd update`](docs/bd.md#update-bd) in your shell. Check the installed version with `bd --version`. If your copy does not recognize `update`, run the installer above again.
 
 > [!WARNING]
-> `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
+> `bd` can read and change files outside the project and run Bash commands without asking. It runs with your permissions. File contents can reach your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
 
 Start `bd` in the project you want to work on:
 

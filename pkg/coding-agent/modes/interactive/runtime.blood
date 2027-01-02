@@ -517,6 +517,7 @@ Use /login to sign in, /help for commands and /detach to leave work running.
 Use bd -r ID to reconnect. A second client observes until it claims control.
 Use /exit or Ctrl+D at an empty, idle prompt to quit.
 Project trust controls what loads, not what tools can do. Bash runs without a sandbox.
+Writer agents can read and change files outside the project without asking.
 
 Options:
   --no-daemon             Run the standalone terminal without starting or contacting the daemon

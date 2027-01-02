@@ -17,7 +17,7 @@ test "an edit detects replacement of the file between read and publication" {
     }
 }
 
-test "project boundaries, config directory and links are checked before file operations" {
+test "the public file tools still enforce project boundaries and reject links and private data" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-paths") { base =>
             let root = "$base/project"

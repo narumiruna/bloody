@@ -45,7 +45,7 @@ test "startup centers six-cell stamps and shortcut columns above the disclosure 
     assert narrow.contains("\x1b[3;20H$stamp") && narrow.contains("\x1b[7;8H$ACCENT/resume${tui.PRIMARY}     Resume a session")
     assert narrow.contains("\x1b[10;7H${DIM}bd can edit files without asking.")
     assert narrow.contains("Bash (${CAUTION}YOLO$DIM) runs as you without asking.")
-    assert narrow.contains("${CAUTION}No sandbox.$DIM Commands can change files") && narrow.contains("outside this project.")
+    assert narrow.contains("${CAUTION}No sandbox.$DIM bd can read and edit files") && narrow.contains("outside this project.")
     assert narrow.contains("\x1b[15;1H${tui.FRAME}╭") && narrow.contains("\x1b[17;1H${tui.FRAME}╰")
     assert narrow.ends_with("\x1b[5G\x1b[?25h")
     app.accent = tui.SUCCESS
@@ -588,7 +588,7 @@ test "welcome shows the active mode and unsandboxed Bash access before any task"
     let app = sample_app()
     let start = plain_screen(frame(mut app, 80, 24))
     assert start.contains("Bash (YOLO) runs as you, without a sandbox.")
-    assert start.contains("Commands can change files outside this project.")
+    assert start.contains("bd can read and change files outside this project.")
     app.settings.approval = .Auto
     let compact = plain_screen(frame(mut app, 32, 7))
     assert compact.contains("Bash Auto: no prompt or sandbox")

@@ -17,6 +17,7 @@ priv struct Batch {
     files: ScriptFiles = ScriptFiles {}
     jobs: Vec<Job>
     grants: Vec<Option<Skill>>
+    sources: SkillPaths = SkillPaths {}
     read_only: bool
     codemode: Option<codemode.host.Dialect> = .None
     offered: McpSnapshot = McpSnapshot {}
@@ -111,7 +112,8 @@ priv fn run_scoped_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: s
                 } else {
                     let shell = batch.jobs.any { job => job is .Tool { call, .. } && call.name == "bash" }
                     let env: Option<Vec<str>> = if shell { ScriptAccess.bash_env() } else { .None }
-                    work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.key, batch.grants, batch.read_only, batch.files, env)
+                    work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.key, batch.grants,
+                        batch.read_only, batch.files, env, config_path, batch.sources)
                 }
             }
             if lane.finish.recv() ?? false { worker.join_ok() } else { worker.cancel() }

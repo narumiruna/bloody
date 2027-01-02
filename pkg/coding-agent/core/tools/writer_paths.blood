@@ -1,0 +1,186 @@
+namespace coding_agent
+
+priv struct SkillPaths {
+    roots: Vec<str> = []
+    ids: Vec<std.sys.FileId> = []
+}
+
+priv struct WriterTree {
+    path: str
+    dev: u64
+    mount: u64
+}
+
+priv fn writer_tree(path: str) -> WriterTree needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.os.open(path, traversal_flags(), 0) ?? fail std.sys.io(.Denied, path)
+    defer std.os.close_quiet(move fd)
+    let mount = skill_mount(fd) ?? fail std.sys.io(.Denied, path)
+    WriterTree { path: anchor_location(fd_path(fd)?)?, dev: std.sys.Fs.stat_fd(fd)?.dev, mount }
+}
+
+priv struct WriterPath {
+    full: str
+    project: str
+    anchor: str
+    config: str
+    dir: str
+    ids: Vec<std.sys.FileId>
+    skills: Vec<std.sys.FileId>
+    mount: u64
+    private: WriterTree
+    external: Vec<WriterTree>
+}
+
+@derive(Eq)
+priv struct WriterTarget {
+    parent: std.sys.FileId
+    leaf: str
+    snapshot: Option<std.sys.Stat>
+}
+
+priv fn writer_path(path: str, project: std.os.Fd, dir: str, config: str, sources: SkillPaths)
+    -> WriterPath needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.ends_with("/") ||
+        path.ends_with("/.") || path.ends_with("/..") || path == ".." || path == "." || path == "~" {
+        fail std.sys.io(.Invalid, path)
+    }
+    check_config_path(dir, config) ?? fail std.sys.io(.Denied, path)
+    let root = project_location(project)
+    if root.is_empty() { fail std.sys.io(.Denied, path) }
+    let private = writer_tree(dir)?
+    let home = std.path.parent(private.path) ?? fail std.sys.io(.Denied, path)
+    let full = std.path.normalize(if path.starts_with("~/") { "$home/${path[2..]}" } else { std.path.join(root, path) })
+    if !std.path.is_abs(full) || full.len() >= 4096 { fail std.sys.io(.Invalid, path) }
+    for part in full.split_views("/") { if part.len() > 255 { fail std.sys.io(.Invalid, path) } }
+    let skills = sources.ids.clone()
+    let external: Vec<WriterTree> = []
+    for source in sources.roots {
+        if std.path.is_under_in(.Posix, full, source) && !std.path.is_under_in(.Posix, full, root) {
+            fail std.sys.io(.Denied, path)
+        }
+        if (try std.sys.Fs.lstat(source)) is .Ok(stat) && stat.kind == .Dir && stat.file_id() is .Some(id) {
+            if !skills.contains(id) { skills.push(id) }
+            if !std.os.macos() { external.push(writer_tree(source)?) }
+        }
+    }
+    let mount = skill_mount(project) ?? fail std.sys.io(.Denied, path)
+    WriterPath {
+        full, project: root, anchor: fd_path(project)?, config: config.clone(), dir: dir.clone(),
+        ids: protected_ids(dir)?, skills, mount, private, external
+    }
+}
+
+priv fn mount_field(value: str) -> str {
+    value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+priv fn writer_backing_path(info: str, mount: u64, location: str) -> Option<str> {
+    for line in info.split_views("\n") {
+        if !line.starts_with("$mount ") { continue }
+        let fields = line.to_owned().split(" ")
+        if fields.len() < 5 { return .None }
+        let root = mount_field(fields[3])
+        let point = mount_field(fields[4])
+        if !std.path.is_abs(root) || !std.path.is_abs(point) { return .None }
+        if location == point { return .Some(move root) }
+        if !std.path.is_under_in(.Posix, location, point) { return .None }
+        return .Some(std.path.join(root, std.path.relative(point, location)))
+    }
+    .None
+}
+
+priv fn writer_overlaps(tree: WriterTree, path: str, dev: u64, mount: u64, mut info: str) -> bool needs { std.sys.Fs } {
+    if dev != tree.dev { return false }
+    if tree.mount == mount { return path == tree.path || std.path.is_under_in(.Posix, path, tree.path) }
+    if info.is_empty() { info = std.sys.Fs.read_text("/proc/self/mountinfo") ?? return true }
+    let root = writer_backing_path(info, tree.mount, tree.path) ?? return true
+    let target = writer_backing_path(info, mount, path) ?? return true
+    root == target || std.path.is_under_in(.Posix, target, root)
+}
+
+priv fn writer_private(request: WriterPath, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.stat_fd(fd) ?? return true
+    if std.os.macos() && file.kind == .File { return false }
+    let path = anchor_location(fd_path(fd) ?? return true) ?? return true
+    let mount = skill_mount(fd) ?? return true
+    let info = ""
+    if writer_overlaps(request.private, path, file.dev, mount, mut info) { return true }
+    if mount == request.mount && (path == request.project || std.path.is_under_in(.Posix, path, request.project)) { return false }
+    for source in request.external {
+        if writer_overlaps(source, path, file.dev, mount, mut info) { return true }
+    }
+    false
+}
+
+priv fn writer_target(request: WriterPath, create: bool) -> (WriterTarget, std.os.Fd)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = request.full
+    check_config_path(request.dir, request.config) ?? fail std.sys.io(.Denied, path)
+    if anchor_location(request.anchor)? != request.project { fail std.sys.io(.Denied, path) }
+    let local = std.path.is_under_in(.Posix, path, request.project)
+    let start = if local { "${request.anchor}/." } else { "/" }
+    let todo = if local { std.path.relative(request.project, path).split("/") } else { path.split("/") }
+    todo.reverse()
+    let creatable = todo.len()
+    let links: u64 = 0
+    let dir = std.os.open(start, traversal_flags(), 0) ?? fail std.sys.io(.Denied, path)
+    errdefer std.os.close_quiet(move dir)
+    let external_skill = false
+    loop {
+        if std.tasks.scope_cancelled() { fail std.sys.io(.Denied, path) }
+        let part = todo.pop() ?? fail std.sys.io(.Invalid, path)
+        if part.is_empty() || part == "." { continue }
+        let anchor = fd_path(dir)?
+        if std.text.ascii_lower_str(part) == ".vol" || part == "proc" || part == "fd" {
+            let current = anchor_location(anchor)?
+            if current == (if part == "fd" { "/dev" } else { "/" }) { fail std.sys.io(.Denied, path) }
+        }
+        let file = "$anchor/$part"
+        let stat: Option<std.sys.Stat> = match try std.sys.Fs.lstat(file) {
+            .Ok(found) => .Some(found)
+            .Err(e) => {
+                if e.kind != .NotFound || todo.len() >= creatable { fail e }
+                .None
+            }
+        }
+        if stat is .Some(entry) {
+            if protected(entry, request.ids) { fail std.sys.io(.Denied, path) }
+            if entry.kind == .Symlink {
+                if links >= std.path.MAX_SYMLINKS { fail std.sys.io(.Invalid, path) }
+                links += 1
+                let link = std.sys.Fs.read_link(file)?
+                if link.is_empty() || link.len() >= 4096 || std.sys.Fs.lstat(file)? != entry { fail std.sys.io(.Invalid, path) }
+                if std.path.is_abs(link) {
+                    let root = std.os.open("/", traversal_flags(), 0) ?? fail std.sys.io(.Denied, path)
+                    std.os.close_quiet(std.mem.replace(mut dir, move root))
+                }
+                creatable = std.num.min(creatable, todo.len())
+                let parts = link.split("/")
+                parts.reverse()
+                for item in move parts { todo.push(move item) }
+                continue
+            }
+        }
+        if todo.is_empty() || stat.is_none() {
+            if external_skill || writer_private(request, dir) { fail std.sys.io(.Denied, path) }
+            if todo.is_empty() {
+                if stat is .Some(entry) && (entry.kind != .File || entry.nlink != 1) { fail std.sys.io(.Invalid, path) }
+                let parent = std.sys.Fs.stat_fd(dir)?.file_id() ?? fail std.sys.io(.Denied, path)
+                return (WriterTarget { parent, leaf: part, snapshot: stat }, move dir)
+            }
+            if !create { fail std.sys.io(.NotFound, path) }
+            if anchor_location(request.anchor)? != request.project { fail std.sys.io(.Denied, path) }
+            if (try std.sys.Fs.create_dir(file)) is .Err(e) && e.kind != .Exists { fail e }
+        }
+        let next = std.os.openat(dir, part, traversal_flags(), 0) ?? fail std.sys.io(.Denied, path)
+        std.os.close_quiet(std.mem.replace(mut dir, move next))
+        let opened = std.sys.Fs.stat_fd(dir)?
+        if opened.kind != .Dir || protected(opened, request.ids) || (stat is .Some(entry) && entry.file_id() != opened.file_id()) {
+            fail std.sys.io(.Denied, path)
+        }
+        if external_skill || protected(opened, request.skills) {
+            let current = anchor_location(fd_path(dir)?)?
+            external_skill = current != request.project && !std.path.is_under_in(.Posix, current, request.project)
+        }
+    }
+}

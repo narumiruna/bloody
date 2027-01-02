@@ -1,0 +1,83 @@
+namespace coding_agent
+
+priv fn writer_file_tool(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, config: str, sources: SkillPaths)
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+    if std.tasks.scope_cancelled() { return interrupted() }
+    let args = arguments(call, approval) ?? return failed(INVALID.clone())
+    let path = args.get("path") ?? return failed(INVALID.clone())
+    try {
+        let request = writer_path(path, project, dir, config, sources)?
+        writer_file(request, call.name, args, project)?
+    } catch { e => file_error(e) }
+}
+
+priv fn writer_current(request: WriterPath, target: WriterTarget, project: std.os.Fd) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if project_location(project) != request.project { return false }
+    let (actual, parent) = writer_target(request, false) ?? return false
+    defer std.os.close_quiet(move parent)
+    actual == target
+}
+
+priv fn writer_file(request: WriterPath, name: str, args: Map<str, str>, project: std.os.Fd)
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (target, parent) = writer_target(request, name == "write")?
+    defer std.os.close_quiet(move parent)
+    if name == "write" {
+        let content = args.get_view("content") ?? return failed(INVALID.clone())
+        return writer_publish(request, target, project, parent, content, "Wrote ${content.len()} bytes.")?
+    }
+    let snapshot = target.snapshot ?? fail std.sys.io(.NotFound, target.leaf)
+    let file = "${fd_path(parent)?}/${target.leaf}"
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != snapshot || writer_private(request, fd) { return failed(CHANGED.clone()) }
+    if name == "read" {
+        let result = read_file(fd, snapshot.len, args)?
+        if std.tasks.scope_cancelled() { return interrupted() }
+        if std.sys.Fs.stat_fd(fd)? != snapshot || !writer_current(request, target, project) { return failed(CHANGED.clone()) }
+        return move result
+    }
+    let text = match edit_source(fd, snapshot)? {
+        .Ok(value) => move value
+        .Err(result) => return move result
+    }
+    let (replacement, output) = match edit_contents(text, args) {
+        .Ok(pair) => move pair
+        .Err(result) => return move result
+    }
+    writer_publish(request, target, project, parent, replacement, move output)?
+}
+
+priv fn writer_publish(request: WriterPath, target: WriterTarget, project: std.os.Fd, parent: std.os.Fd, data: [u8], move output: str)
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() { return interrupted() }
+    let file = "${fd_path(parent)?}/${target.leaf}"
+    let mode: u32 = if target.snapshot is .Some(snapshot) {
+        let access = std.os.openat(parent, target.leaf, std.sys.open_flags(.WriteOnlyNoFollow) | std.os.O_NONBLOCK, 0) ?? fail std.sys.io(.Denied, file)
+        defer std.os.close_quiet(move access)
+        if std.sys.Fs.stat_fd(access)? != snapshot || writer_private(request, access) { return failed(CHANGED.clone()) }
+        (snapshot.mode & 0o777).to_u32()
+    } else { 0o644 }
+    let stage = std.sys.AtomicFile.create(file, mode)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move stage)
+    defer discard_file_stage(tmp, move fd)
+    std.sys.Fs.write_all(fd, data)?
+    let ready = std.sys.Fs.stat_fd(fd)?
+    if !writer_current(request, target, project) || ready.len != data.len() || ready.nlink != 1 || std.sys.Fs.stat_os(tmp)? != ready {
+        return failed("Error: file changed. No changes were written.")
+    }
+    if std.tasks.scope_cancelled() { return interrupted() }
+    if target.snapshot.is_some() { std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(file))? }
+    else { writer_create(tmp, file, ready)? }
+    ToolResult { output }
+}
+
+priv fn writer_create(tmp: std.path.OsPath, file: str, ready: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(file))) is .Err(error) {
+        if error.kind != .NotPermitted && error.kind != (.Other { code: std.os.ENOTSUP }) &&
+            error.kind != (.Other { code: std.os.ENOSYS }) { fail error }
+        let source = tmp.to_str() ?? fail std.sys.io(.Invalid, file)
+        if std.tasks.scope_cancelled() || std.sys.Fs.stat_os(tmp)? != ready { fail std.sys.io(.Denied, file) }
+        let _ = std.sys.Fs.copy_file_with(source, file, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    }
+}

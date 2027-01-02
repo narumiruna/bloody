@@ -28,7 +28,7 @@ priv fn confirm_session_directory(mut terminal: tui.Terminal, cwd: str) -> bool
         let page = tui.Frame.new(cols, rows)
         let fits = rows >= 5 && cols >= 58 && std.text.str_width(path) < cols
         if fits {
-            terminal_line(mut page, 1, cols, "No saved project. Allow tools to run in this directory?")
+            terminal_line(mut page, 1, cols, "No saved project. bd can edit files outside this folder.")
             page.push("\x1b[2;1H$path")
             terminal_line(mut page, 3, cols, "Bash runs without a sandbox. Type yes or press Esc.")
             page.push("\x1b[4;1H")

@@ -163,6 +163,7 @@ priv fn prepare_context_batch(ctx: ExecutionContext, mut batch: Batch) needs { s
     if batch.codemode is .Some(dialect) && dialect != ctx.options.dialect { fail .ConfigChanged }
     if batch.files.id.is_some() && batch.files.root.id != ctx.script.root.id { fail .ConfigChanged }
     batch.grants.clear()
+    batch.sources = ctx.skills.sources.clone()
     for job in batch.jobs {
         if job is .Tool { call, approval } {
             if approval != ctx.settings.approval { fail .ApprovalChanged }

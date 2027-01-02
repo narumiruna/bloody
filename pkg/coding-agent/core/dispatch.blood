@@ -15,7 +15,8 @@ priv fn mutation_target(call: ai.Call, approval: Approval, root: str, project: s
     if root.is_empty() || (call.name != "write" && call.name != "edit") { return .None }
     let args = arguments(call, approval) ?? return .None
     let path = args.get("path") ?? return .None
-    if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") || path.split_views("/").contains("..") { return .None }
+    if path == "~" || path.starts_with("~/") || path.split_views("/").contains("..") { return .None }
+    if path.is_empty() || path.len() >= 4096 || path.contains("\u{0}") { return .None }
     let full = std.path.normalize(std.path.join(root, path))
     if !std.path.is_under_in(.Posix, full, root) { return .None }
     let parts = std.path.relative(root, full).split("/")
@@ -126,12 +127,12 @@ priv struct Finished {
 
 priv fn work_group(jobs: [Job], project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, replies: std.sync.Channel<Finished>,
     gate: std.sync.Channel<bool>, key: WorkKey, grants: Vec<Option<Skill>> = [], read_only: bool = false, files: ScriptFiles = ScriptFiles {},
-    env: Option<Vec<str>> = .None)
+    env: Option<Vec<str>> = .None, config_path: str = "", sources: SkillPaths = SkillPaths {})
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ScriptAccess } {
     let _ = std.tasks.for_n_bounded(jobs.len(), GROUP_LIMIT) { i =>
         let start = std.sys.Clock.now()
         let reply = if ScriptAccess.paused() { Reply.Tool(interrupted()) }
-            else { work(jobs[i], project, dir, pending, gate, grants.get_cloned(i) ?? .None, read_only, files, env) }
+            else { work(jobs[i], project, dir, pending, gate, grants.get_cloned(i) ?? .None, read_only, files, env, config_path, sources) }
         let item = Finished { key: key.clone(), index: i, reply, duration_ms: (std.sys.Clock.now() - start) / 1_000_000 }
         replies.send(move item).is_ok()
     }

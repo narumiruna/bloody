@@ -95,6 +95,8 @@ Example `~/.bd/settings.json` (not a default model choice):
 | `edit` | Replace one exact match. Verify that surrounding text is unchanged. If the old text is missing or ambiguous, report the problem and leave the file unchanged. |
 | `bash` | Run a command in the working directory. Verify the model receives output and exit status for both a passing check and a failing check. Retain the beginning and end of output that exceeds 2,000 lines or 50 KiB. |
 
+**File paths:** In shared and standalone sessions, verify that a writer can read an absolute path outside the project, write to `~/notes/draft.md`, and edit it through a relative path or symbolic link. Keep the link intact. Reject dangling links and access to private `~/.bd` data, including through aliases. Read-only agents keep project and indexed skill reads. CodeMode file tools stay in the project.
+
 **Parallel calls:** Dispatch up to four consecutive reads, changes to distinct paths, or Bash commands per group. Verify that same-file changes and different groups run in order, and every result reaches the correct call ID in model order. An action failure skips later undispatched actions except reads, without rolling back siblings. With no menu or suggestions open, Esc cancels the group and reaps child processes. File contents must not determine tool status. Check capacity on the complete next request, not on projected results.
 
 **Loop check:** In a disposable checkout, use scripted model responses to request a read, an edit, and a test. Return a failing test result, then request a correction and a second test. Verify that each result reaches the corresponding call exactly once, the agent can correct its edit, and the final reply reports the actual test outcome.
@@ -135,6 +137,6 @@ Package responsibilities: `cmd/bd` starts the application. `pkg/coding-agent` ow
 
 First-version choices:
 
-1. Allow regular project-file reads, writes and edits automatically. At startup, show the current Bash mode and warn that commands run without asking the user, without a sandbox, and with the user's permissions outside the project. [YOLO](../bd.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
+1. Allow writers to read, write and edit regular files inside and outside the project automatically. At startup, show the current Bash mode and warn that file changes and commands can affect files outside the project without asking the user. Bash runs without a sandbox and with the user's permissions. [YOLO](../bd.md#what-bd-can-access) runs valid calls directly. In Auto the same model supplies a reason, risk and boolean decision in the call. Verify that high risk with `true` runs and low risk with `false` skips, with no extra review request. Invalid calls never run.
 2. Accept the OAuth redirect URL in a hidden field. Do not start a local server.
 3. On explicit stop, keep undispatched inputs as editable drafts. On an unrecoverable model error, report the unsent inputs and clear the queues. Let the model handle individual tool failures.

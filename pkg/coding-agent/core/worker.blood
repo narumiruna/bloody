@@ -51,7 +51,8 @@ priv fn model_login(gate: std.sync.Channel<bool>, dir: str, provider: ai.Provide
 
 priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>,
     skill: Option<Skill> = .None, read_only: bool = false, files: ScriptFiles = ScriptFiles {},
-    env: Option<Vec<str>> = .None) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    env: Option<Vec<str>> = .None, config_path: str = "", sources: SkillPaths = SkillPaths {}) -> Reply
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     match job {
         .Model { model, effort, input, tools, binding, disclosure, .. } => {
             let credential = model_login(gate, dir, model.provider, binding, true) catch {
@@ -69,6 +70,10 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
         .Tool { call, approval } => {
             if read_only && call.name != "read" { return .Tool(message_error("Read-only agent. Cannot change files or run Bash.")) }
             if script_file_tool(files, call, approval) is .Some(saved) { return .Tool(move saved) }
+            if !read_only && !config_path.is_empty() && skill.is_none() &&
+                (call.name == "read" || call.name == "write" || call.name == "edit") {
+                return .Tool(writer_file_tool(call, approval, project, dir, config_path, sources))
+            }
             .Tool(run_skill_tool(approval, call, project, dir, skill, env))
         }
         .Login { target, login, callback } => .Login { target, result: try ai.finish_login(login, callback) }

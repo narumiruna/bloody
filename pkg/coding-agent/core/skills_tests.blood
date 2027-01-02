@@ -126,6 +126,28 @@ priv fn skill_call(skills: Skills, home: str, name: str, args: str) -> str needs
     text_output(result.status, move result.output)
 }
 
+priv fn check_session_skill(lane: Lane, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let read = call("read", "{\"path\":${std.json.encode(path)}}")
+    for read_only in [true, false] {
+        assert context_call(lane, read.clone(), read_only) is .Tool(result) && result.status == .Ok && result.output.contains("BODY_MARKER")
+    }
+    let base = std.path.parent(path) ?? fail std.sys.io(.Invalid, path)
+    std.sys.write_text("$base/ref.md", "reference")?
+    for prefix in [base.clone(), "~/.agents/skills/personal", "../.agents/skills/personal"] {
+        let write = call("write", "{\"path\":${std.json.encode("$prefix/ref.md")},\"content\":\"replaced\"}")
+        assert context_call(lane, move write) is .Tool(result) && result.status == .Error
+    }
+    assert std.sys.Fs.read_text("$base/ref.md")? == "reference"
+    std.sys.write_text(path, "stale guide")?
+    for alias in ["~/.agents/skills/personal/SKILL.md", "../.agents/skills/personal/SKILL.md"] {
+        let alternate = call("read", "{\"path\":${std.json.encode(alias)}}")
+        assert context_call(lane, move alternate) is .Tool(result) && result.status == .Error
+    }
+    for read_only in [true, false] {
+        assert context_call(lane, read.clone(), read_only) is .Tool(result) && result.status == .Error && result.output == SKILL_CHANGED
+    }
+}
+
 test "only indexed files and bundled references get an extra read grant, never writes, links or stale content" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-scope") { home =>

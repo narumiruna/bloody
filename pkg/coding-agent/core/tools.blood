@@ -63,16 +63,22 @@ priv fn bash_tool(approval: Approval) -> ai.Tool {
 }
 
 pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
+    file_tools(approval, false)
+}
+
+priv fn file_tools(approval: Approval, writer: bool) -> Vec<ai.Tool> {
+    let source = if writer { "Read files inside or outside the project" } else { "Read project or indexed skill files" }
+    let paths = if writer { " Use absolute paths, ~/ or paths relative to the session directory, including ../. Existing links resolve to their targets. Private ~/.bd is off limits." } else { "" }
     let read = ai.Tool {
         name: "read"
-        description: "Read project or indexed skill files: text (UTF-8) or an image (PNG, JPEG, WebP, static GIF; large images are resized). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. Text is capped at 2,000 lines or 50 KiB. Follow the continuation offset for more lines."
+        description: "${source}: text (UTF-8) or an image (PNG, JPEG, WebP, static GIF; large images are resized). Prefer this over cat or sed. For text, offset is the first line (1-based), limit is the maximum line count. Use null for defaults (start of file, through EOF) and for images. Text is capped at 2,000 lines or 50 KiB. Follow the continuation offset for more lines.$paths"
         parameters: ["path", "offset", "limit"]
     }
     read.types.insert("offset", .OptionalPositiveInteger)
     read.types.insert("limit", .OptionalPositiveInteger)
     let edit = ai.Tool {
         name: "edit"
-        description: "Apply one or more exact replacements to a UTF-8 file (up to 8 MiB). Each nonempty old_text must match exactly once in the original file. Matches must not overlap. All changes succeed or none are written. Prefer this over sed -i or scripts."
+        description: "Apply one or more exact replacements to a UTF-8 file (up to 8 MiB). Each nonempty old_text must match exactly once in the original file. Matches must not overlap. All changes succeed or none are written. Prefer this over sed -i or scripts.$paths"
         parameters: ["path", "edits"]
     }
     edit.types.insert("edits", .StringObjects(["old_text", "new_text"]))
@@ -80,7 +86,7 @@ pub fn tools(approval: Approval = .Yolo) -> Vec<ai.Tool> {
         move read
         ai.Tool {
             name: "write"
-            description: "Create or replace the file at path with the full content. Creates missing parent directories. Prefer this over shell redirection or heredocs."
+            description: "Create or replace the file at path with the full content. Creates missing parent directories. Prefer this over shell redirection or heredocs.$paths"
             parameters: ["path", "content"]
         }
         move edit
@@ -183,11 +189,16 @@ priv fn run_tool(approval: Approval, call: ai.Call, project: std.os.Fd, config_d
         return bash(command, anchor, std.num.min(timeout_ns, 600_000_000_000), env)
     }
     try { file_tool(call.name, args, anchor, config_dir)? } catch {
-        std.sys.IoError { kind, .. } => failed(match kind {
-            .NotFound => "Error: file or parent directory not found."
-            .Denied => "Error: permission denied."
-            .Invalid => "Error: invalid file or size exceeds the edit or image limit."
-            _ => "Error: file operation failed. Check the path, permissions and links."
-        })
+        e => file_error(e)
     }
+}
+
+priv fn file_error(error: std.sys.IoError) -> ToolResult {
+    if std.tasks.scope_cancelled() { return interrupted() }
+    failed(match error.kind {
+        .NotFound => "Error: file or parent directory not found."
+        .Denied => "Error: permission denied."
+        .Invalid => "Error: invalid file or size exceeds the edit or image limit."
+        _ => "Error: file operation failed. Check the path, permissions and links."
+    })
 }

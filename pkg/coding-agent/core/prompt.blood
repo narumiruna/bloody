@@ -25,6 +25,7 @@ priv fn chat_prompt(writer: bool, codemode: bool = false) -> str {
         """
         - Use bash for file operations like ls, rg, find, as well as builds, tests, and Git.
         - Use read to examine files instead of cat or sed.
+        - Direct read, write and edit accept absolute paths, ~/ and paths relative to this session, including ../. They follow links to existing files. Stay within the requested scope. Do not use them on private ~/.bd data.
         - Use write only for new files or complete rewrites.
         - Use edit for targeted changes. Batch changes to one file in a single call.
         - Each edits[].old_text must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.
@@ -35,7 +36,7 @@ priv fn chat_prompt(writer: bool, codemode: bool = false) -> str {
         - Investigate unexpected bd behavior without waiting to be asked. Explain what went wrong and what to do next.
         - Check ~/.bd/debug.log only if helpful and only if it is a regular file with a link count of one. Never change it or follow symlinks. If you cannot read it safely, continue without it.
         """
-    } else { "- Use read to examine files. You cannot run commands or change files." }
+    } else { "- Use read to examine project files and indexed skill references only. You cannot run commands or change files." }
     """
     You are a coding assistant running inside bd, a coding agent harness. $task
 
@@ -68,7 +69,21 @@ pub fn Skills.prompt(skills: Skills, codemode: bool = false) -> str { with_skill
 
 pub fn Skills.teammate_prompt(skills: Skills) -> str { with_skills(skills, chat_prompt(false)) }
 
+priv fn read_append_system(dir: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    let fd = std.sys.Fs.open("$dir/APPEND_SYSTEM.md", .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        _ => fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    if st.kind != .File || st.nlink != 1 || (st.mode & 0o022) != 0 { fail .UnsafePermissions }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 64 * 1024) ?? fail .StorageUnavailable
+    let text = bytes.to_str() ?? fail .StorageUnavailable
+    text.trim().clone()
+}
+
 priv fn with_skills(skills: Skills, move base: str) -> str {
+    if !skills.append_system.is_empty() { base.push("\n\n${skills.append_system}") }
     if skills.items.is_empty() { return move base }
     let intro = if skills.catalog.is_empty() {
         "Use the read tool to load references for a manually selected skill."

@@ -1,5 +1,29 @@
 namespace coding_agent
 
+test "personal instructions refresh for writers and teammates without project skills" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-append") { home =>
+            let pins = SkillPins.new()
+            defer pins.close()
+            let dir = "$home/.bd"
+            let path = "$dir/APPEND_SYSTEM.md"
+            std.sys.Fs.create_dir(dir)?
+            assert pins.load([], dir).prompt() == prompt()
+            std.sys.write_text(path, "  \n")?
+            assert pins.load([], dir).prompt() == prompt()
+            std.sys.write_text(path, "請使用繁體中文。\n")?
+            let skills = pins.load([], dir)
+            assert skills.prompt() == "${prompt()}\n\n請使用繁體中文。"
+            assert skills.teammate_prompt() == "${Skills.new().teammate_prompt()}\n\n請使用繁體中文。"
+            std.sys.Fs.remove(path)?
+            std.sys.write_text("$home/other", "ignored")?
+            std.sys.Fs.symlink("$home/other", path)?
+            let skipped = pins.load([], dir)
+            assert skipped.prompt() == prompt() && !skipped.warnings.is_empty()
+        }?
+    }
+}
+
 test "chat rules use bd's edit schema and limit shell guidance to the writer" {
     let writer = prompt()
     let teammate = Skills.new().teammate_prompt()

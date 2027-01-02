@@ -28,6 +28,8 @@ pub struct Skills {
     pub items: Vec<Skill> = []
     pub warnings: Vec<str> = []
     priv catalog: str = ""
+    priv append_system: str = ""
+    priv sources: SkillPaths = SkillPaths {}
 }
 
 pub fn Skills.new() -> Skills { Skills {} }
@@ -217,8 +219,21 @@ priv fn skill_source(pins: SkillPins, roots: Vec<SkillRoot>, root: SkillRoot) ->
 }
 
 pub fn SkillPins.load(pins: SkillPins, roots: Vec<SkillRoot>, config_dir: str) -> Skills needs { std.sys.Fs, std.os.Libc } {
-    let skills = Skills {}
-    let protected = protected_ids(config_dir) ?? return Skills { warnings: ["Cannot check protected paths. Skills disabled."] }
+    let skills = Skills { sources: SkillPaths { roots: pins.reserved.clone(), ids: pins.project_ids.clone() } }
+    skills.append_system = read_append_system(config_dir) ?? {
+        skills.warn("Cannot safely read ~/.bd/APPEND_SYSTEM.md. Extra instructions skipped.")
+        ""
+    }
+    for root in roots {
+        if root.personal {
+            skills.sources.roots.push(root.path.clone())
+            skills.sources.ids.push(root.id)
+        }
+    }
+    let protected = protected_ids(config_dir) ?? {
+        skills.warn("Cannot check protected paths. Skills disabled.")
+        return move skills
+    }
     let remaining: u64 = 8192
     for root in roots {
         if remaining == 0 { skills.warn("Skill scan limit reached."); break }

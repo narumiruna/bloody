@@ -77,7 +77,10 @@ priv fn start_job(mut app: App, lanes: [Lane], project: std.os.Fd, move job: Job
             initial = script_initial(app.chat.journal.state)
         }
     }
-    let batch = Batch { jobs, grants, script, initial, read_only: !app.chat.writer, codemode: dialect, offered, files: app.chat.files.clone() }
+    let batch = Batch {
+        jobs, grants, script, initial, read_only: !app.chat.writer, codemode: dialect, offered, files: app.chat.files.clone(),
+        sources: app.skills.sources.clone()
+    }
     let flight = Flight { traces }
     if !send_batch(mut app, lane, move batch, mut flight) { return }
     if steering { let _ = next_step(mut app) }

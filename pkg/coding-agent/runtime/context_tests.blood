@@ -98,6 +98,49 @@ test "two concurrent roots isolate Bash, Git, both CodeMode Bash APIs, MCP and s
     }
 }
 
+test "only the direct writer can read an external note from the session home" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let cwd = "$home/project"
+        let id = context_project(cwd, "local")?
+        let skill = "$home/.agents/skills/personal"
+        fixture(skill, "description: Personal guide")?
+        let note = "$home/外部 note.md"
+        let marker = "EXTERNAL_NOTE_MARKER"
+        for tool in agent_tools(.Yolo, false, .None) {
+            if tool.name == "read" { assert tool.description.starts_with("Read project or indexed skill files") }
+            assert !tool.description.contains("outside the project")
+        }
+        std.sys.write_text(note, marker)?
+        let ctx = open_context(home, cwd, id, std.sys.EnvMap.empty(), ProjectOptions { no_mcp: true })?
+        defer close_context(move ctx)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[0]
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        scope {
+            let worker = fork { run_context_lane(ctx, lane, gate) }
+            defer worker.cancel()
+            check_session_skill(lane, "$skill/SKILL.md")?
+            let write = call("write", "{\"path\":${std.json.encode(note)},\"content\":\"changed\"}")
+            assert context_call(lane, move write, true) is .Tool(blocked) && blocked.status == .Error && blocked.output.contains("Read-only agent")
+            assert std.sys.Fs.read_text(note)? == marker
+            for path in [note.clone(), "~/外部 note.md", "../外部 note.md"] {
+                let read = call("read", "{\"path\":${std.json.encode(path)}}")
+                let api = Approval.Yolo.run(read, ctx.project, ctx.dir)
+                assert api.status == .Error && !api.output.contains(marker)
+                assert context_call(lane, read.clone(), true) is .Tool(denied) && denied.status == .Error && !denied.output.contains(marker)
+                check_guest_note(ctx, lane, read.arguments, marker)
+                assert context_call(lane, move read) is .Tool(result) && result.status == .Ok && result.output == marker
+            }
+        }
+    }
+}
+
 test "a replaced project cannot redirect an existing root or impersonate the initiating directory" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
         let tmp = std.r#test.TempDir.new()?
