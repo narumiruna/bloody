@@ -1,3 +1,9 @@
+## 0.0.20
+
+### Patch Changes
+
+- bd suggests project paths as you type, completes plain names with Tab, and filters file suggestions using .gitignore.
+
 ## 0.0.19
 
 ### Patch Changes
