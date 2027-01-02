@@ -19,6 +19,18 @@ test "the shared login and chat heartbeat refreshes an attached controller witho
     }
 }
 
+test "unknown slash input is chat while malformed known commands stay commands" {
+    let editor = tui.Editor.new()
+    for text in ["/hi", "/bd", "/modelx with arguments"] {
+        editor.text = text.clone()
+        assert terminal_command(editor).is_empty()
+    }
+    for text in ["/model", "/settings bad", "/control", "/allow 1"] {
+        editor.text = text.clone()
+        assert terminal_command(editor) == text
+    }
+}
+
 test "a switched literal exit draft sends text once while an ordinary exit remains a command" {
     provide { std.sys.Host } {
         let (cwd, id) = client_project_pin(".")?

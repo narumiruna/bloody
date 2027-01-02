@@ -154,20 +154,20 @@ test "pulse cycles every twelve beats, compacts before clipping and stops with m
     app.chat.turn_start = .Some(0)
     app.chat.working = "Thinking"
     app.progress_row = 7
-    let first = progress(app, 21)
-    assert first == "\x1b[7;1H${ACCENT}▁▁▁▁▁▁▁ ${tui.PRIMARY}Thinking$DIM · 0s$RESET"
-    assert plain_screen(progress(app, 20)).ends_with("⠋ Thinking · 0s")
-    assert plain_screen(progress(app, 13)).ends_with("Thinking · 0s")
+    let first = progress(app, 27)
+    assert first == "\x1b[7;1H${tui.FRAME}╭─ ${ACCENT}▁▁▁▁▁▁▁ ${tui.PRIMARY}Thinking$DIM · 0s$RESET${tui.FRAME} ─╮$RESET"
+    assert plain_screen(progress(app, 26)).ends_with("╭─ ⠋ Thinking · 0s ──────╮")
+    assert plain_screen(progress(app, 19)).ends_with("╭─ Thinking · 0s ─╮")
     for beat in 0..12 {
         app.chat.elapsed = beat * 125_000_000
         assert std.text.str_width(pulse(app, false)) == 7
-        assert (progress(app, 21) == first) == (beat == 0)
+        assert (progress(app, 27) == first) == (beat == 0)
     }
     app.chat.elapsed = 1_500_000_000
     assert pulse(app, false) == "▁▁▁▁▁▁▁"
     app.motion = false
     let reduced = progress(app, 45)
-    assert plain_screen(reduced).ends_with("● Thinking · 1s")
+    assert plain_screen(reduced).contains("╭─ ● Thinking · 1s ─")
     app.chat.elapsed += 125_000_000
     assert progress(app, 45) == reduced
     app.progress_row = 0
@@ -177,8 +177,8 @@ test "pulse cycles every twelve beats, compacts before clipping and stops with m
     app.chat.working = "Running 👩‍💻界\x1b[99J"
     for cells in 0..90 {
         let head = plain_screen(header(app, cells))
-        let row = plain_screen(progress(app, cells))
-        assert std.text.str_width(head[3..]) <= cells && std.text.str_width(row[6..]) <= cells
+        let row = plain_screen(progress(app, cells + 6))
+        assert std.text.str_width(head[3..]) <= cells && std.text.str_width(row[6..]) == cells + 6
         assert !head.contains("\x1b[99J") && !row.contains("\x1b[99J")
     }
 }
@@ -226,7 +226,7 @@ test "skill completion follows the input and respects remapped Tab" {
     }
 }
 
-test "wrapped command input leaves progress above and the candidate below the frame" {
+test "wrapped command input embeds progress in the top border and keeps the candidate below" {
     let app = sample_app()
     let _ = app.chat.session.submit("task", false)
     app.chat.transcript.push("", "task")
@@ -235,8 +235,8 @@ test "wrapped command input leaves progress above and the candidate below the fr
     app.chat.editor.apply(.Right)
     complete(mut app)
     let view = plain_screen(frame(mut app, 59, 24))
-    assert view.contains("Working…") && app.progress_row == 18
-    assert view.contains("\x1b[19;1H╭") && view.contains("\x1b[20;1H")
+    assert app.progress_row == 19 && view.split("Working…").len() == 2
+    assert view.contains("\x1b[19;1H╭─ ▁▁▁▁▁▁▁ Working… · 0s ─") && view.contains("\x1b[20;1H")
     assert view.contains("\x1b[22;1H╰") && view.contains("\x1b[23;1H\x1b[K→ /model")
     assert view.contains("\x1b[1A") && view.ends_with("\x1b[6G\x1b[?25h")
 }
@@ -287,7 +287,10 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
         on_key(mut app, .Text("/missing"))
         assert app.chat.suggestions.labels.is_empty()
         on_key(mut app, .Enter)
-        assert app.chat.transcript.contains("Commands:") && !app.chat.session.busy()
+        assert app.chat.sent == ["/missing"] && app.chat.session.busy()
+        on_key(mut app, .Text("/hi there"))
+        on_key(mut app, .Enter)
+        assert app.chat.sent == ["/missing", "/hi there"] && app.chat.session.queued() == 1
     }
 }
 
@@ -408,7 +411,7 @@ test "reload suggestions track the task and Enter fills only while busy" {
         }
         on_key(mut app, .Escape)
         let idle = plain_screen(frame(mut app, 42, 12))
-        assert app.chat.editor.text == "/re" && idle.contains("Ctrl+C clear") && !idle.contains("Enter run") && !idle.contains("Enter send")
+        assert app.chat.editor.text == "/re" && idle.contains("Ctrl+C clear") && !idle.contains("Enter run") && idle.contains("Enter send")
     }
 }
 
@@ -765,7 +768,7 @@ test "opening a long result switches to history before the first frame and batch
             app.chat.transcript.push_activity(move row, "Read   a.txt", body)
             let before = plain_screen(frame(mut app, 50, 14))
             assert before.contains("a.txt") && app.progress_row > 0
-            on_key(mut app, .Click { col: 6, row: app.transcript_row + 1 })
+            on_key(mut app, .Click { col: 6, row: app.transcript_row + 2 })
             assert app.chat.transcript.scrolled()
             if nav is .WheelDown {
                 let first = plain_screen(frame(mut app, 50, 14))

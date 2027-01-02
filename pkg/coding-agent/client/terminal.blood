@@ -82,7 +82,9 @@ priv fn terminal_draft(mut session: SessionView) -> tui.Editor {
 
 priv fn terminal_command(editor: tui.Editor) -> view str {
     if editor.literal { return "" }
-    std.text.trim_start_view(editor.text)
+    let text = std.text.trim_start_view(editor.text)
+    if text.starts_with("/") && !text.starts_with(SKILL_PREFIX) && !slash_command(text, true) { return "" }
+    text
 }
 
 priv fn terminal_interrupt(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription,

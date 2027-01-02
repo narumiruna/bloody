@@ -50,8 +50,11 @@ priv fn phase_row(app: App, task: str, cells: u64, in_header: bool) -> HeaderRow
 
 priv fn progress(app: App, cells: u64) -> str {
     let task = if app.chat.working.is_empty() { "Working…" } else { app.chat.working.clone() }
-    let row = phase_row(app, task, cells, false)
-    "\x1b[${app.progress_row};1H${row.text}$RESET"
+    let border = if app.accent == ACCENT { tui.FRAME } else { app.accent }
+    let room = cells.saturating_sub(6)
+    let row = phase_row(app, task, room, false)
+    let rule = std.text.repeat("─", room - row.cells + 1)
+    "\x1b[${app.progress_row};1H${border}╭─ ${row.text}$RESET${border} $rule╮$RESET"
 }
 
 priv fn header_state(app: App, cells: u64) -> HeaderRow {
