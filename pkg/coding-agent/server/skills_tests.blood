@@ -1,0 +1,120 @@
+namespace coding_agent
+
+test "daemon skill inspection and dispatch use only pinned trusted sources and never expose instructions in history or queues" {
+    provide { std.sys.Host, std.os.Libc, DurableInput } {
+        for trusted in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-skills") { home =>
+                let project = fixture_project(home)?
+                let path = "$home/project/.agents/skills/review"
+                fixture(path, "description: Review a change\ndisable-model-invocation: true", "PROJECT_BODY")?
+                fixture("$home/.agents/skills/personal", "description: Personal example", "PERSONAL_BODY")?
+                project.cwd = "$home/project"
+                project.id = std.sys.Fs.stat(project.cwd)?.file_id() ?? fail StorageError.ConfigChanged
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                save_login(host.dir, key_settings(), fake_key())?
+                save_project_decision(host.dir, project.cwd, trusted)?
+                let key = open_root(mut host, project, .Start, true)?
+                let ctx = host.contexts.view_linear()[0]
+                let target = subscription_key(key)
+                let frames: Vec<DeliveryFrame> = []
+                let snap = subscribe(mut host.registry.roots[0], target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                let _ = subscribe(mut host.registry.roots[0], target, Subscriber { client: 11 }, ctx.cwd, 2, mut frames)?
+                let inspect = protocol.Inspect {
+                    subscription: target, kind: .Skills, revision: snap.revision, control_epoch: .Some(snap.control.control_epoch)
+                }
+                assert (try inspect_session(host.registry.roots[0], ctx, 11, inspect)) is .Err(.NotController)
+                let stale_grant = inspect.clone()
+                stale_grant.control_epoch = .Some(snap.control.control_epoch + 1)
+                assert (try inspect_session(host.registry.roots[0], ctx, 10, stale_grant)) is .Err(.StaleEpoch)
+                let .Skills(report) = inspect_session(host.registry.roots[0], ctx, 10, inspect)? else { fail protocol.Error.InvalidResponse }
+                assert report.names.get_view("personal") == .Some("Personal example")
+                assert report.names.contains("review") == trusted
+                assert !std.json.encode(report).contains("BODY") && !std.json.encode(report).contains(home)
+                let name = "/skill:review\r\n  check me  \n"
+                let attached = "\n\n$SHELL_DATA\nSHELL_MARKER"
+                let method = protocol.Method.RunStart(protocol.Submit {
+                    command: test_command(host.registry.roots[0], 1), text: "$name$attached", skill: .Some(true), attachment_at: .Some(name.len())
+                })
+                assert (try live_command(mut host.registry.roots[0], mut host.registry.ids, ctx, 11, method, mut frames)) is .Err(.NotController)
+                let result = live_command(mut host.registry.roots[0], mut host.registry.ids, ctx, 10, method, mut frames)?
+                if !trusted {
+                    assert result.outcome is .Rejected { error: .Forbidden } && owner_idle(host.registry.roots[0].owners[0])
+                    assert !std.sys.Fs.exists("${ctx.dir}/sessions/${key.session_id}.jsonl")?
+                    return
+                }
+                assert result.outcome is .Accepted { run_id: .Some(1) }
+                assert live_command(mut host.registry.roots[0], mut host.registry.ids, ctx, 10, method, mut frames)? == result
+                let first = peer_dispatch(mut host.registry.roots[0], ctx, 0)?
+                assert first.jobs[0] is .Model { input, .. } && input[1] is .Message(m) && m.content.contains("PROJECT_BODY") &&
+                    m.content.ends_with("</skill>\n\n  check me  \n$attached")
+                let journal = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+                let entries = decode_journal(std.sys.Fs.read_text(journal)?)?
+                assert entries.len() == 2 && entries[1] is .Message { skill_command: .Some(original), attachment_at: .None, .. } && original == name
+                let rows = catalog_rows(replay_chat("test", session_path(move entries))?, [])?
+                assert rows.len() == 1 && rows[0].data == "user: $name"
+                let follow = "/skill:personal later"
+                let steer = "/skill:review now"
+                for (counter, text) in [(2u64, follow.clone()), (3, steer.clone())] {
+                    let input = protocol.Input { command: test_command(host.registry.roots[0], counter), text: text.clone(), run_id: 1, skill: .Some(true) }
+                    let queued = if counter == 2 { protocol.Method.RunEnqueue(input) } else { protocol.Method.RunSteer(input) }
+                    let receipt = live_command(mut host.registry.roots[0], mut host.registry.ids, ctx, 10, queued, mut frames)?
+                    assert receipt.outcome is .Accepted { run_id: .Some(1) }
+                }
+                let queue = published_queue(host.registry.roots[0].owners[0].runtime.session)
+                assert queue.len() == 2 && queue[0].text == follow && queue[0].follow_up && queue[1].text == steer && !queue[1].follow_up
+                let queued = decode_journal(std.sys.Fs.read_text(journal)?)?
+                assert queued.len() == 4 && queued[2] is .Queued { skill: .Some(true), queue_id: .Some(1), content, .. } && content == follow
+                assert queued[3] is .Queued { skill: .Some(true), queue_id: .Some(2), content, .. } && content == steer
+                fixture(path, "description: Replacement", "UNTRUSTED_REPLACEMENT")?
+                let changed = protocol.Method.RunSteer(protocol.Input {
+                    command: test_command(host.registry.roots[0], 4), text: steer.clone(), run_id: 1, skill: .Some(true)
+                })
+                assert live_command(mut host.registry.roots[0], mut host.registry.ids, ctx, 10, changed, mut frames)?.outcome is .Rejected { error: .Forbidden }
+                save_project_decision(host.dir, project.cwd, false)?
+                let stale = protocol.Method.RunSteer(protocol.Input {
+                    command: test_command(host.registry.roots[0], 5), text: follow.clone(), run_id: 1, skill: .Some(true)
+                })
+                assert live_command(mut host.registry.roots[0], mut host.registry.ids, ctx, 10, stale, mut frames)?.outcome is .Rejected { error: .ProjectMismatch }
+                answer(mut host.registry.roots[0].owners[0].runtime, ctx.project, move first, ai.Completion { text: "done", usage: .None })
+                let second = peer_dispatch(mut host.registry.roots[0], ctx, 0)?
+                assert second.jobs[0] is .Model { input, .. } && input[input.len() - 1] is .Message(m) &&
+                    m.content.contains("PROJECT_BODY") && m.content.ends_with("\n\nnow") && !m.content.contains("REPLACEMENT")
+                let restored = replay_chat("test", session_path(decode_journal(std.sys.Fs.read_text(journal)?)?))?
+                assert restored.recovery.skill_commands.get_view(3) == .Some(steer)
+                assert restored.recovery.inputs.len() == 2 && !restored.recovery.inputs[0].resolved && restored.recovery.inputs[1].resolved
+            }?
+        }
+    }
+}
+
+test "daemon shell attachments require a single writer and a valid boundary and remain separate from the journal prompt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let prompt = "go 請"
+            let submit = protocol.Submit { command: test_command(root, 1), text: "$prompt\n\n$SHELL_DATA\nOUTPUT", attachment_at: .Some(prompt.len()) }
+            let malformed = submit.clone()
+            malformed.attachment_at = .Some(1)
+            assert (try stage_live_submission(mut root, 0, malformed, ctx)) is .Err(.InvalidParams)
+            malformed.attachment_at = .Some(4)
+            assert (try stage_live_submission(mut root, 0, malformed, ctx)) is .Err(.InvalidParams)
+            malformed = submit.clone()
+            malformed.recipients.push(protocol.Recipient { agent_id: "someone", session_id: "else" })
+            assert (try stage_live_submission(mut root, 0, malformed, ctx)) is .Err(.InvalidParams)
+            root.owners[0].runtime.writer = false
+            assert (try stage_live_submission(mut root, 0, submit, ctx)) is .Err(.Forbidden)
+            root.owners[0].runtime.writer = true
+            assert owner_idle(root.owners[0])
+            let method = protocol.Method.RunStart(submit.clone())
+            let saved = live_command(mut root, mut ids, ctx, 10, method, mut frames)?
+            assert saved.outcome is .Accepted { run_id: .Some(1) } && live_command(mut root, mut ids, ctx, 10, method, mut frames)? == saved
+            let entries = decode_journal(std.sys.Fs.read_text("${ctx.dir}/sessions/${key.session_id}.jsonl")?)?
+            assert entries.len() == 2 && entries[1] is .Message { content, attachment_at: .Some(at), .. } && content == submit.text && at == prompt.len()
+            let rows = catalog_rows(replay_chat("test", session_path(move entries))?, [])?
+            assert rows.len() == 1 && rows[0].data == "user: $prompt"
+        }?
+    }
+}

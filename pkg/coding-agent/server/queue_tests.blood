@@ -1,0 +1,215 @@
+namespace coding_agent
+
+priv fn save_queued_message(mut root: RootRegistry, ctx: ExecutionContext, move text: str, follow: bool,
+    command: Option<str> = .None, literal: bool = false) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    assert runtime_submit(mut root.owners[0].runtime, move text, follow, command, literal)
+    let saved = run_save(recheck_save(mut root, ctx.project, ctx.cwd)?)
+    assert saved.status.is_ok() && finish_save(mut root, move saved)
+}
+
+priv fn queue_inspection(root: RootRegistry) -> protocol.Inspect {
+    let r = root.owners[0].runtime
+    protocol.Inspect {
+        subscription: subscription_key(r.key), revision: r.revision, kind: .Queue, control_epoch: .Some(root.control_epoch)
+    }
+}
+
+priv fn take_request(root: RootRegistry, counter: u64, move ids: Vec<u64>) -> protocol.Method {
+    .RunWithdraw(protocol.RunTarget {
+        command: test_command(root, counter), run_id: root.owners[0].runtime.key.run_id, queue_ids: .Some(move ids)
+    })
+}
+
+test "selected withdrawals persist once without taking peers, masked prompts, duplicate labels or expanded skills" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            assert runtime_submit(mut root.owners[0].runtime, "start", false)
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            save_queued_message(mut root, ctx, "same", true)?
+            save_queued_message(mut root, ctx, "same", false)?
+            assert runtime_peer(mut root.owners[0].runtime, Letter { id: 9, sender: "helper", message: "same" })
+            save_queued_message(mut root, ctx, "/exit", false, .None, true)?
+            save_queued_message(mut root, ctx, "private expansion", true, .Some("/skill:check"))?
+            save_queued_message(mut root, ctx, "Bearer synthetic", false)?
+            let frames: Vec<DeliveryFrame> = []
+            let target = subscription_key(batch.key)
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let probe = queue_inspection(root)
+            let wrong = probe.clone()
+            wrong.subscription.runtime_id = "stale"
+            assert (try inspect_session(root, ctx, 10, wrong)) is .Err(.RuntimeGone)
+            root.review_required = true
+            assert (try inspect_session(root, ctx, 10, probe)) is .Err(.RecoveryRequired)
+            root.review_required = false
+            let .Queue(report) = inspect_session(root, ctx, 10, probe)? else { fail NotFound {} }
+            assert report.run_id == batch.key.run_id && report.withheld == 1
+            assert [d.queue_id for d in report.drafts] == [1, 2, 3, 4]
+            assert [d.text.clone() for d in report.drafts] == ["same", "same", "/exit", "/skill:check"]
+            assert report.drafts[0].follow_up && !report.drafts[1].follow_up && report.drafts[2].literal
+            let raw = protocol.encode_response(4, .Inspection(.Queue(report)))?
+            assert !raw.contains("private expansion") && !raw.contains("Bearer") && !raw.contains("helper")
+            let path = "${ctx.dir}/sessions/${root.owners[0].runtime.journal.name}"
+            let before = std.sys.Fs.read_text(path)?
+            assert !before.contains("private expansion")
+            let masked = take_request(root, 1, [2, 5])
+            assert live_command(mut root, mut ids, ctx, 10, masked, mut frames)?.outcome is .Rejected { error: .Forbidden }
+            let missing = take_request(root, 2, [1, 8])
+            assert live_command(mut root, mut ids, ctx, 10, missing, mut frames)?.outcome is .Rejected { error: .NotFound }
+            assert std.sys.Fs.read_text(path)? == before && root.owners[0].runtime.session.queued() == 6
+            let select = take_request(root, 3, [4, 2])
+            let race = take_request(root, 4, [2, 3])
+            let receipt = live_command(mut root, mut ids, ctx, 10, select, mut frames)?
+            assert receipt.outcome == .Accepted { run_id: .Some(batch.key.run_id) }
+            assert live_command(mut root, mut ids, ctx, 10, select, mut frames)? == receipt
+            assert live_command(mut root, mut ids, ctx, 10, race, mut frames)?.outcome is .Rejected { error: .StaleRevision }
+            let retry = take_request(root, 5, [2, 3])
+            assert live_command(mut root, mut ids, ctx, 10, retry, mut frames)?.outcome is .Rejected { error: .NotFound }
+            flush_root(mut root, mut frames)
+            assert (try inspect_session(root, ctx, 10, probe)) is .Err(.StaleRevision)
+            let .Queue(after) = inspect_session(root, ctx, 10, queue_inspection(root))? else { fail NotFound {} }
+            assert [d.queue_id for d in after.drafts] == [1, 3] && after.withheld == 1
+            let r = root.owners[0].runtime
+            assert r.session.queued() == 4 && r.session.steering_count() == 3 && r.session.queued_input(1) is .Some(peer) && peer.peer
+            assert r.flight is .Some(active) && active.key == batch.key && r.withdrawal.is_empty()
+            let text = std.sys.Fs.read_text(path)?
+            assert text == "$before${journal_record(.Withdrawn { queue_ids: [2, 4] })}"
+            let playback = replay_chat("prompt", session_path(decode_journal(text)?))?
+            assert [item.resolved for item in playback.recovery.inputs] == [false, true, false, true, false]
+            assert playback.session.next_queue_id() == 6 && playback.session.queued() == 0
+            let legacy = protocol.Method.RunWithdraw(protocol.RunTarget { command: test_command(root, 6), run_id: batch.key.run_id })
+            assert live_command(mut root, mut ids, ctx, 10, legacy, mut frames)?.outcome is .Accepted { .. }
+            assert root.owners[0].runtime.session.queued() == 1 && root.owners[0].runtime.session.queued_input(0) is .Some(peer) && peer.peer
+            let cleared = replay_chat("prompt", session_path(decode_journal(std.sys.Fs.read_text(path)?)?))?
+            assert cleared.recovery.inputs.len() == 5 && !(cleared.recovery.inputs.any { item => !item.resolved })
+        }?
+    }
+}
+
+test "dispatch wins a withdrawal race and a new controller cannot replay the old epoch" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            assert runtime_submit(mut root.owners[0].runtime, "start", false)
+            let first = peer_dispatch(mut root, ctx, 0)?
+            save_queued_message(mut root, ctx, "later", true)?
+            save_queued_message(mut root, ctx, "now", false)?
+            let frames: Vec<DeliveryFrame> = []
+            let target = subscription_key(first.key)
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let _ = subscribe(mut root, target, Subscriber { client: 11 }, ctx.cwd, 2, mut frames)?
+            let race = take_request(root, 1, [1, 2])
+            assert (try inspect_session(root, ctx, 11, queue_inspection(root))) is .Err(.NotController)
+            assert (try inspect_session(root, ctx, 12, queue_inspection(root))) is .Err(.Forbidden)
+            answer(mut root.owners[0].runtime, ctx.project, move first, ai.Completion { text: "ok", calls: [], usage: .None })
+            let second = peer_dispatch(mut root, ctx, 0)?
+            assert second.jobs[0] is .Model { input, .. } && input[input.len() - 1] is .Message(msg) && msg.content == "now"
+            flush_root(mut root, mut frames)
+            assert live_command(mut root, mut ids, ctx, 10, race, mut frames)?.outcome is .Rejected { error: .StaleRevision }
+            let probe = queue_inspection(root)
+            let old = take_request(root, 2, [1])
+            assert release_controller(mut root, 10) && claim_controller(mut root, 11)
+            assert (try inspect_session(root, ctx, 10, probe)) is .Err(.NotController)
+            assert (try inspect_session(root, ctx, 11, probe)) is .Err(.StaleEpoch)
+            assert (try live_command(mut root, mut ids, ctx, 10, old, mut frames)) is .Err(.NotController)
+            assert (try live_command(mut root, mut ids, ctx, 11, old, mut frames)) is .Err(.StaleEpoch)
+            let consumed = take_request(root, 1, [1, 2])
+            assert live_command(mut root, mut ids, ctx, 11, consumed, mut frames)?.outcome is .Rejected { error: .NotFound }
+            let .Queue(report) = inspect_session(root, ctx, 11, queue_inspection(root))? else { fail NotFound {} }
+            assert report.drafts.len() == 1 && report.drafts[0].queue_id == 1 && report.drafts[0].follow_up
+            let remaining = take_request(root, 2, [1])
+            assert live_command(mut root, mut ids, ctx, 11, remaining, mut frames)?.outcome is .Accepted { .. }
+            assert root.owners[0].runtime.session.queued() == 0
+        }?
+    }
+}
+
+test "a failed queue sync retains the committed queue through recheck or abandon" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for abandon in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                assert runtime_submit(mut root.owners[0].runtime, "start", false)
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                save_queued_message(mut root, ctx, "retrieve", true)?
+                save_queued_message(mut root, ctx, "retain", false)?
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(batch.key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                let request = take_request(root, 1, [1])
+                let failed = provide { JournalSyncFailure } { live_command(mut root, mut ids, ctx, 10, request, mut frames)? }
+                assert failed.outcome is .Rejected { error: .StorageError }
+                flush_root(mut root, mut frames)
+                assert root.owners[0].runtime.session.queued() == 2 && root.owners[0].runtime.withdrawal == [1]
+                assert root.owners[0].view.queue.len() == 2 && (try inspect_session(root, ctx, 10, queue_inspection(root))) is .Err(.StorageError)
+                let path = "${ctx.dir}/sessions/${root.owners[0].runtime.journal.name}"
+                let written = std.sys.Fs.read_text(path)?
+                assert written.ends_with(journal_record(.Withdrawn { queue_ids: [1] }))
+                join_group(mut root.owners[0].runtime, ctx.project, move batch, true)
+                if abandon {
+                    assert abandon_storage(mut root, 0, mut frames)? is .Accepted { .. }
+                    assert root.abandoned && root.store.blocked && root.owners[0].runtime.session.queued() == 2
+                } else {
+                    let retry = prepare_recheck(mut root, 0)?
+                    let result = provide { JournalWriteFailure } { run_recheck(move retry) }
+                    finish_recheck(mut root, move result)?
+                    assert root.owners[0].runtime.withdrawal.is_empty() && root.owners[0].runtime.session.queued() == 1
+                    assert root.owners[0].runtime.session.queued_input(0) is .Some(q) && q.queue_id == 2 && q.text == "retain"
+                }
+                assert std.sys.Fs.read_text(path)? == written
+            }?
+        }
+    }
+}
+
+test "requeued literals receive fresh IDs and oversized escaped inspections fail before withdrawing anything" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            assert runtime_submit(mut root.owners[0].runtime, "start", false)
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(batch.key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            for n in [1u64, 2] {
+                let command = test_command(root, 2 * n - 1)
+                let input = protocol.Input { command, run_id: batch.key.run_id, text: "@all hello", addressed: .Some(true) }
+                assert live_command(mut root, mut ids, ctx, 10, .RunEnqueue(move input), mut frames)?.outcome is .Accepted { .. }
+                flush_root(mut root, mut frames)
+                let .Queue(report) = inspect_session(root, ctx, 10, queue_inspection(root))? else { fail NotFound {} }
+                assert report.drafts == [protocol.QueueDraft { queue_id: n, text: "@all hello", literal: true, follow_up: true }]
+                let withdraw = take_request(root, 2 * n, [1])
+                let result = live_command(mut root, mut ids, ctx, 10, withdraw, mut frames)?
+                if n == 1 { assert result.outcome is .Accepted { .. } }
+                else { assert result.outcome is .Rejected { error: .NotFound } }
+            }
+            let bytes = root.owners[0].runtime.journal.bytes
+            let escaped = std.text.repeat("\x01", 1536 * 1024)
+            assert root.owners[0].runtime.session.submit(escaped.clone(), true) == .FollowUp
+            let accepted = inspect_session(root, ctx, 10, queue_inspection(root))?
+            assert protocol.encode_response(std.i64.MAX.to_u64(), .Inspection(move accepted))?.len() <= protocol.LIMIT
+            assert root.owners[0].runtime.session.submit(move escaped, false) == .Steer
+            assert (try inspect_session(root, ctx, 10, queue_inspection(root))) is .Err(.TooLarge)
+            assert root.owners[0].runtime.session.queued() == 3 && root.owners[0].runtime.journal.bytes == bytes
+        }?
+    }
+}
+
+test "withdrawal replay rejects stale IDs and preserves the remaining dispatch order" {
+    let queue: Vec<SessionEntry> = [
+        .Queued { queue_id: .Some(1), content: "later", follow: true }
+        .Queued { queue_id: .Some(2), content: "delete", follow: false }
+        .Queued { queue_id: .Some(3), content: "now", follow: false }
+        .Withdrawn { queue_ids: [2] }
+    ]
+    let invalid_ids: Vec<Vec<u64>> = [[], [0], [2], [3, 3], [3, 9]]
+    for invalid in invalid_ids {
+        let path = queue.clone()
+        path.push(.Withdrawn { queue_ids: invalid.clone() })
+        assert (try replay_chat("prompt", move path)) is .Err(.StorageUnavailable)
+    }
+    let duplicate = queue.clone()
+    duplicate.push(.Queued { queue_id: .Some(2), content: "reused", follow: false })
+    assert (try replay_chat("prompt", move duplicate)) is .Err(.StorageUnavailable)
+    queue.push(.Message { role: .User, content: "now", images: [] })
+    queue.push(.Message { role: .User, content: "later", images: [] })
+    let replayed = replay_chat("prompt", queue.clone())?
+    assert replayed.session.history.len() == 3 && !(replayed.recovery.inputs.any { item => !item.resolved })
+    let copy = fork_prefix(.Message { role: .Developer, content: "prompt", images: [] }, mut queue)
+    assert !copy.contains("withdrawn") && !copy.contains("queue_id") && !copy.contains("delete")
+    assert queue.len() == 2 && replay_chat("prompt", move queue)?.session.history.len() == 3
+}

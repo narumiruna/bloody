@@ -34,6 +34,10 @@ priv fn prompt_text(text: str) -> str {
 }
 
 priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    expand_named_skill(app.skills, app.dir, text)
+}
+
+priv fn expand_named_skill(skills: Skills, dir: str, text: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
     let end = text.len()
     let start = end
     for pair in std.text.char_indices(text) {
@@ -47,7 +51,7 @@ priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs
     }
     let args: view str = text[start..]
     if skill_credentials(args) { return .Err(CREDENTIAL_WARNING.clone()) }
-    app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
+    skills.expand(text[SKILL_PREFIX.len()..end], args, dir)
 }
 
 priv fn agent_input(app: App) -> bool {
@@ -70,6 +74,7 @@ priv fn blocked_command(app: App, text: str) -> bool {
     if literal_input(app) || !local_command(text) { return false }
     let input = std.text.trim_start_view(text)
     if app.shared {
+        if shell_input(text) { return polling(app) }
         let name = input[..command_end(input)]
         return (name is "/model" | "/thinking" | "/settings" | "/tree" | "/fork" | "/reload" |
             "/compact" | "/scoped-models" | "/llama") && chat_busy(app.chat)
@@ -86,7 +91,7 @@ priv fn fills_command(app: App) -> bool {
     if login_argument(app.chat.editor) { return !login_suggestion_exact(app) }
     // Don't quit just because /exit is the first match for a partial name.
     let selected = app.chat.suggestions.labels.get_view(app.chat.suggestions.index) ?? return false
-    app.chat.editing_follow.is_some() || blocked_command(app, selected) ||
+    selected == "@all" || app.chat.editing_follow.is_some() || blocked_command(app, selected) ||
         ((selected == "/exit" || selected == "/detach") && app.chat.editor.text != selected)
 }
 
@@ -328,8 +333,13 @@ priv fn cancel_provider_job(mut app: App) {
 priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if app.shared {
         if !app.chat.editor.text.trim().is_empty() {
+            if app.chat.editing_follow.is_some() && !literal_input(app) &&
+                (local_command(app.chat.editor.text) || std.text.trim_start_view(app.chat.editor.text).starts_with("@")) {
+                app.chat.notice = DRAFT_COMMAND.clone()
+                return
+            }
             dismiss_completion(mut app)
-            app.remote_submit = .Some(follow)
+            app.remote_submit = .Some(follow || app.chat.editing_follow == .Some(true))
         }
         return
     }

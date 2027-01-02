@@ -269,7 +269,7 @@ test "a journal at capacity can export just the unresolved queue without making 
             assert (try prepare_recheck(mut root, 0)).is_err()
             let result = run_export(prepare_export(mut root, 0)?)
             let file = finish_export(mut root, move result)?
-            assert std.sys.Fs.read_text(file)? == journal_record(.Queued { content: "too much", follow: true })
+            assert std.sys.Fs.read_text(file)? == journal_record(.Queued { content: "too much", follow: true, queue_id: .Some(1) })
             assert root.owners[0].runtime.journal.unsaved.len() == 1 && root.owners[0].runtime.journal.bytes == SESSION_LIMIT
             assert std.sys.Fs.read_text(path)? == text && advance_owner(mut root.owners[0], project, 0) is .Wait
         }?

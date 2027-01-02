@@ -1,0 +1,44 @@
+namespace coding_agent
+
+priv fn inspect_skills(root: RootRegistry, ctx: ExecutionContext, client: u64, epoch: Option<u64>) -> protocol.SkillReport
+    needs { std.sys.Fs } fails { protocol.Error } {
+    if root.controller != .Some(client) { fail .NotController }
+    if epoch != .Some(root.control_epoch) { fail .StaleEpoch }
+    if root.review_required { fail .RecoveryRequired }
+    validate_context(ctx) catch { e => fail live_error(e) }
+    let names = Map.new<str, str>()
+    for skill in ctx.skills.items {
+        if !catalog_visible(skill.name) { continue }
+        names.insert(skill.name.clone(), published_text(skill.description))
+    }
+    protocol.SkillReport { names }
+}
+
+priv fn live_skill(ctx: ExecutionContext, text: str) -> str needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    if !text.starts_with(SKILL_PREFIX) || !skill_name(text[SKILL_PREFIX.len()..command_end(text)]) ||
+        skill_credentials(text) { fail .InvalidParams }
+    let .Ok(content) = expand_named_skill(ctx.skills, ctx.dir, text) else { fail .Forbidden }
+    move content
+}
+
+priv fn submit_live_input(mut r: SessionRuntime, ctx: ExecutionContext, input: protocol.Input, follow: bool)
+    needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    if input.addressed is .Some(mode) && (input.skill.is_some() || mode != follow || skill_credentials(input.text)) { fail .InvalidParams }
+    let content = if input.skill.is_some() { live_skill(ctx, input.text)? } else { input.text.clone() }
+    let command: Option<str> = if input.skill.is_some() { .Some(input.text.clone()) } else { .None }
+    if !runtime_submit(mut r, move content, follow, command, input.addressed.is_some()) { fail .Busy }
+}
+
+priv fn stage_live_submission(mut root: RootRegistry, owner: u64, submit: protocol.Submit, ctx: ExecutionContext)
+    -> SubmissionJob needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    if submit.skill.is_none() { return stage_submission(mut root, owner, submit, ctx.cwd)? }
+    if !submit.recipients.is_empty() || submit.addressed.is_some() { fail .InvalidParams }
+    if submit.attachment_at is .Some(at) {
+        if !root.owners[owner].runtime.writer { fail .Forbidden }
+        if !valid_attachment(submit.text, at) { fail .InvalidParams }
+    }
+    let end = submit.attachment_at ?? submit.text.len()
+    let content = live_skill(ctx, submit.text[..end])?
+    content.push(submit.text[end..])
+    stage_submission(mut root, owner, submit, ctx.cwd, .Some(move content))?
+}

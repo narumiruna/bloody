@@ -14,7 +14,7 @@ priv fn mcp_test_host(home: str, project: ProjectRequest) -> AgentHost
 }
 
 priv fn mcp_test_read(host: AgentHost, client: u64 = 10) -> protocol.McpReport
-    needs { std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { protocol.Error } {
     let root = host.registry.roots[0]
     let runtime = root.owners[0].runtime
     let inspect = protocol.Inspect { subscription: subscription_key(runtime.key), revision: runtime.revision, kind: .Mcp }

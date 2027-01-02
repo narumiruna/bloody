@@ -1,0 +1,39 @@
+namespace protocol
+
+test "execution inspection requires a negotiated controller epoch and carries bounded status categories" {
+    let target = Subscription { session_id: "s", runtime_id: "rt" }
+    let query = Method.SessionInspect(Inspect { subscription: target.clone(), revision: 7, kind: .Execution, control_epoch: .Some(2) })
+    let wire = encode_request(2, query)?
+    let c = ready_connection()?
+    assert c.receive(wire)?.method == query
+    assert (try encode_request(2, inspect_request(.Execution))) is .Err(.InvalidParams)
+    let old = required_capabilities()
+    old.push(INTERACTIVE.clone())
+    let pairs: Vec<(Vec<str>, Vec<str>)> = [(capabilities(), old.clone()), (move old, capabilities())]
+    for (server_caps, client_caps) in move pairs {
+        let server = Connection.new("1", "instance", server_caps)
+        let hello = Initialize { major: MAJOR, minor: MINOR, capabilities: client_caps }
+        let _ = server.receive(encode_request(1, .Initialize(move hello))?)?
+        assert rejected(mut server, wire).error == .CapabilityRequired
+        assert server.receive(encode_request(3, inspect_request(.Usage))?)?.method == inspect_request(.Usage)
+    }
+    let report = ExecutionReport {
+        subscription: target, revision: 7, control_epoch: 2, event_seq: 15, run_id: .Some(6), turn_id: .Some(3)
+        context: .Some(ExecutionContext { percent: 60, threshold: 65, phase: .Automatic })
+        tools: [
+            RunningTool { operation_id: 9, call_id: "a", label: "Read", literal: "Read   one" }
+            RunningTool { operation_id: 9, call_id: "b", label: "Read", literal: "Read   two" }
+        ]
+    }
+    let active = Reply.Inspection(.Execution(report.clone()))
+    let frame = encode_response(2, active)?
+    assert decode_response(frame, 2, query)? == active
+    assert (try decode_response(frame, 2, inspect_request(.Usage))) is .Err(.InvalidResponse)
+    report.tools.clear()
+    report.retry_after_ns = .Some(1_000_000_000)
+    report.failure = .Some(.Network)
+    let waiting = Reply.Inspection(.Execution(move report))
+    let backoff = encode_response(2, waiting)?
+    assert decode_response(backoff, 2, query)? == waiting
+    assert (try decode_response(backoff.replace("network", "upstream text"), 2, query)) is .Err(.InvalidResponse)
+}

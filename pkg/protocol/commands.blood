@@ -42,15 +42,38 @@ pub struct Recipient { pub agent_id: str, pub session_id: str }
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
-pub struct Submit { pub command: Command, pub text: str, pub recipients: Vec<Recipient> = [] }
+pub struct Submit {
+    pub command: Command
+    pub text: str
+    pub recipients: Vec<Recipient> = []
+    @std.Json(omit_empty)
+    pub skill: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub addressed: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub attachment_at: Option<u64> = .None
+}
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
-pub struct Input { pub command: Command, pub run_id: u64, pub text: str }
+pub struct Input {
+    pub command: Command
+    pub run_id: u64
+    pub text: str
+    @std.Json(omit_empty)
+    pub skill: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub addressed: Option<bool> = .None
+}
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
-pub struct RunTarget { pub command: Command, pub run_id: u64 }
+pub struct RunTarget {
+    pub command: Command
+    pub run_id: u64
+    @std.Json(omit_empty)
+    pub queue_ids: Option<Vec<u64>> = .None
+}
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)

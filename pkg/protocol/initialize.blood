@@ -39,10 +39,12 @@ pub struct Connection {
 }
 
 pub const INTERACTIVE: str = "interactive"
+pub const PARITY: str = "interactive-v2"
 
 pub fn capabilities() -> Vec<str> {
     let names = required_capabilities()
     names.push(INTERACTIVE.clone())
+    names.push(PARITY.clone())
     move names
 }
 

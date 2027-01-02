@@ -1,0 +1,36 @@
+namespace coding_agent
+
+priv fn model_failure(error: ai.Error) -> protocol.ExecutionFailure {
+    match error {
+        .Timeout | .TransportFailed => .Network
+        .WrongCredential | .InvalidCredential | .Expired | .InvalidToken => .Authentication
+        .RequestTooLarge => .Context
+        .UnknownProvider => .Configuration
+        .Http { status } => match status {
+            401 | 403 => .Authentication
+            413 => .Context
+            429 => .RateLimit
+            408 => .Network
+            _ => if status >= 500 { .Network } else { .Model }
+        }
+        _ => .Model
+    }
+}
+
+priv fn storage_failure(error: StorageError) -> protocol.ExecutionFailure {
+    match error {
+        .InvalidAuth | .LoginRequired | .LoginUncertain | .LoginChanged => .Authentication
+        .ConfigChanged | .ApprovalChanged | .McpChanged | .InvalidSettings | .InvalidTrust | .InvalidKeybindings => .Configuration
+        _ => .Storage
+    }
+}
+
+priv fn runtime_diagnose(mut r: SessionRuntime, outcome: RunOutcome) {
+    match outcome {
+        .Success => r.diagnostic = .None
+        .Interrupted => r.diagnostic = .Some(.Cancelled)
+        .Failed => if r.diagnostic.is_none() {
+            r.diagnostic = if r.manual_run { .Some(.Compaction) } else { .Some(.Unknown) }
+        }
+    }
+}

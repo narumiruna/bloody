@@ -2,7 +2,7 @@ namespace protocol
 
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum InspectKind { Usage, Tools, Trust, Mcp }
+pub enum InspectKind { Usage, Tools, Trust, Mcp, Execution, Queue, Skills, Navigation }
 
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
@@ -10,6 +10,10 @@ pub struct Inspect {
     pub subscription: Subscription
     pub revision: u64
     pub kind: InspectKind
+    @std.Json(omit_empty)
+    pub resumes: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub control_epoch: Option<u64> = .None
 }
 
 @derive(Eq, std.Json)
@@ -34,6 +38,10 @@ pub enum Inspection {
     Tools(ToolReport)
     Trust(TrustReport)
     Mcp(McpReport)
+    Execution(ExecutionReport)
+    Queue(QueueReport)
+    Skills(SkillReport)
+    Navigation(NavigationReport)
 }
 
 priv fn inspection_kind(report: Inspection) -> InspectKind {
@@ -42,5 +50,9 @@ priv fn inspection_kind(report: Inspection) -> InspectKind {
         .Tools(_) => .Tools
         .Trust(_) => .Trust
         .Mcp(_) => .Mcp
+        .Execution(_) => .Execution
+        .Queue(_) => .Queue
+        .Skills(_) => .Skills
+        .Navigation(_) => .Navigation
     }
 }

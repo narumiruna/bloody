@@ -8,6 +8,7 @@ priv struct QueueEvent {
 
 // Local UI metadata only; never sent in the provider's history.
 priv struct ResultInfo {
+    duration_ms: u64 = 0
     state: Option<ScriptDelta> = .None
     loaded: Vec<str> = []
     at: u64
@@ -34,6 +35,7 @@ priv struct ModelChoice {
 
 @derive(Copy)
 priv struct ResultSummary {
+    duration_ms: u64 = 0
     status: ToolStatus
     truncated: bool
 }
@@ -41,12 +43,13 @@ priv struct ResultSummary {
 priv fn result_summaries(move results: std.VecDeque<ResultInfo>) -> Map<u64, ResultSummary> {
     let summaries: Map<u64, ResultSummary> = Map.new()
     while results.pop_front() is .Some(info) {
-        summaries.insert(info.at, ResultSummary { status: info.status, truncated: info.truncated })
+        summaries.insert(info.at, ResultSummary { duration_ms: info.duration_ms, status: info.status, truncated: info.truncated })
     }
     move summaries
 }
 
 priv struct Journal {
+    standalone_writer: Option<bool> = .None
     outcomes: Map<u64, ResultSummary> = Map.new()
     state: ScriptState = ScriptState {}
     choice: Option<ModelChoice> = .None
@@ -108,12 +111,17 @@ priv enum SessionEntry {
         follow: bool
         @std.Json(omit_empty)
         skill: Option<bool> = .None
+        @std.Json(omit_empty)
+        queue_id: Option<u64> = .None
     }
+    Withdrawn { queue_ids: Vec<u64> }
     Discard {}
     Message {
         role: ai.Role
         content: str
         images: Vec<str>
+        @std.Json(omit_empty)
+        standalone_writer: Option<bool> = .None
         @std.Json(omit_empty)
         skill_command: Option<str> = .None
         @std.Json(omit_empty)
@@ -145,6 +153,8 @@ priv enum SessionEntry {
     Output {
         call_id: str
         output: str
+        @std.Json(omit_empty)
+        duration_ms: Option<u64> = .None
         status: Option<ToolStatus> = .None
         truncated: bool = false
         @std.Json(omit_empty)
@@ -152,7 +162,13 @@ priv enum SessionEntry {
         @std.Json(omit_empty)
         state: Option<ScriptDelta> = .None
     }
-    ImageOutput { call_id: str, output: str, image: str }
+    ImageOutput {
+        call_id: str
+        output: str
+        image: str
+        @std.Json(omit_empty)
+        duration_ms: Option<u64> = .None
+    }
     BlockOutput {
         version: u64
         call_id: str
@@ -160,6 +176,8 @@ priv enum SessionEntry {
         status: ToolStatus
         truncated: bool
         blocks: Vec<JournalBlock>
+        @std.Json(omit_empty)
+        duration_ms: Option<u64> = .None
         @std.Json(omit_empty)
         state: Option<ScriptDelta> = .None
     }
@@ -268,6 +286,7 @@ priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: 
         let _ = journal_script_index(session.history[..index], call_id)?
         result.state.clone()
     } else { .None }
+    let duration_ms: Option<u64> = if info is .Some(result) && result.duration_ms > 0 { .Some(result.duration_ms) } else { .None }
     match session.history[index] {
         .Message(msg) => {
             let first = index == 0 && msg.role == .Developer
@@ -275,6 +294,7 @@ priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: 
             for image in msg.images { images.push(image_url(image)) }
             .Message {
                 role: msg.role, content: msg.content.clone(), images, choice, meter
+                standalone_writer: if first { journal.standalone_writer } else { .None }
                 skill_command: skill_commands.lookup(index), attachment_at: journal.attachments.lookup(index)
                 peer: if journal.received.contains(index) { .Some(true) } else { .None }
                 literal: if session.literal_inputs.contains(index) { .Some(true) } else { .None }
@@ -300,18 +320,18 @@ priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: 
             }
             .BlockOutput {
                 version: 1, call_id: call_id.clone(), output: output.clone()
-                status: result.status, truncated: result.truncated, blocks: items, state
+                status: result.status, truncated: result.truncated, blocks: items, state, duration_ms
             }
         }
         .Output { call_id, output } => .Output {
             call_id: call_id.clone(), output: output.clone()
-            status: if info is .Some(i) { .Some(i.status) } else { .None }
+            duration_ms, status: if info is .Some(i) { .Some(i.status) } else { .None }
             truncated: if info is .Some(i) { i.truncated } else { false }
             loaded: if info is .Some(i) && i.status == .Ok { i.loaded.clone() } else { [] }
             state
         }
         .ImageOutput { call_id, output, image } => .ImageOutput {
-            call_id: call_id.clone(), output: output.clone(), image: image_url(image)
+            call_id: call_id.clone(), output: output.clone(), image: image_url(image), duration_ms
         }
     }
 }
@@ -357,7 +377,7 @@ priv fn append_records(mut journal: Journal, session: agent.Session, skill_comma
     while journal.saved < session.history.len() || i < events.len() {
         let index = journal.saved
         if i < events.len() && events[i].at == index {
-            if !(events[i].entry is .Queued { .. } | .Discard {}) { fail .StorageUnavailable }
+            if !(events[i].entry is .Queued { .. } | .Withdrawn { .. } | .Discard {}) { fail .StorageUnavailable }
             write_entry(mut journal, events[i].entry, emit)?
             i += 1
             continue
@@ -376,7 +396,7 @@ priv fn append_records(mut journal: Journal, session: agent.Session, skill_comma
         } else { .None }
         write_entry(mut journal, entry, emit)?
         if info is .Some(result) {
-            journal.outcomes.insert(index, ResultSummary { status: result.status, truncated: result.truncated })
+            journal.outcomes.insert(index, ResultSummary { duration_ms: result.duration_ms, status: result.status, truncated: result.truncated })
         } else if entry is .ImageOutput { .. } {
             journal.outcomes.insert(index, ResultSummary { status: .Ok, truncated: false })
         }

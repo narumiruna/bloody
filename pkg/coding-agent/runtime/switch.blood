@@ -21,6 +21,7 @@ priv struct SwitchJob {
     approval: Approval
     paused: bool
     staged: Option<JournalCommit> = .None
+    stale_resume: bool = false
 }
 
 priv struct SwitchView {
@@ -139,11 +140,18 @@ priv fn publish_switch(mut job: SwitchJob, move view: SwitchView) -> SwitchView
     move view
 }
 
-priv fn run_context_switch(mut job: SwitchJob, ctx: ExecutionContext) -> SwitchView
+priv fn run_context_switch(mut job: SwitchJob, ctx: ExecutionContext, expected: Option<u64> = .None) -> SwitchView
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Clock } fails { StorageError } {
     validate_context(ctx)?
     if ctx.dir != job.store.dir || job.store.project != ctx.id { fail .ConfigChanged }
     let view = prepare_switch(mut job, context_prompt(ctx, job.writer), ctx.cwd)?
+    if job.action is .Resume(id) && expected is .Some(revision) {
+        let binding = tree_binding(job.tree, id)?
+        if saved_revision(view.runtime.journal, binding)? != revision {
+            job.stale_resume = true
+            fail .ConfigChanged
+        }
+    }
     if view.runtime.journal.choice.is_none() && !(job.action is .New) {
         view.runtime.model = settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings
     }

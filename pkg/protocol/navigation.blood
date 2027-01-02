@@ -1,0 +1,25 @@
+namespace protocol
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NavigationNode {
+    pub item_id: u64
+    pub parent_id: u64
+    pub label: str
+    pub prompt: bool
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NavigationTitle {
+    pub revision: u64
+    pub label: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NavigationReport {
+    pub current: u64 = 0
+    pub nodes: Vec<NavigationNode> = []
+    pub titles: Map<str, NavigationTitle> = Map.new()
+}

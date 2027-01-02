@@ -63,7 +63,7 @@ priv fn resume_live(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exe
 }
 
 priv fn execute_switch(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext,
-    client: u64, owner: u64, move action: SwitchAction, mut frames: Vec<DeliveryFrame>) -> protocol.Outcome
+    client: u64, owner: u64, move action: SwitchAction, mut frames: Vec<DeliveryFrame>, expected: Option<u64> = .None) -> protocol.Outcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { protocol.Error } {
     let target = SwitchTarget {
         key: root.owners[owner].runtime.key.clone(), revision: root.owners[owner].runtime.revision
@@ -71,8 +71,12 @@ priv fn execute_switch(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: 
     }
     flush_root(mut root, mut frames)
     let job = begin_switch(mut root, mut ids, target, move action) catch { e => fail live_error(e) }
-    let result = try run_context_switch(mut job, ctx)
-    let change = finish_switch(mut root, move job, move result) catch { e => fail live_error(e) }
+    let result = try run_context_switch(mut job, ctx, expected)
+    let stale = job.stale_resume
+    let change = finish_switch(mut root, move job, move result) catch {
+        StorageError.ConfigChanged if stale => fail .StaleRevision
+        e => fail live_error(e)
+    }
     if !same_activation(change.previous, change.current) {
         let record = tree_record(root.tree, change.current.agent_id) ?? fail .Internal
         let agent = published_agent(root.tree, record)
@@ -104,14 +108,9 @@ priv fn save_input(mut root: RootRegistry, owner: u64, ctx: ExecutionContext, me
     match method {
         .RunSteer(input) | .RunEnqueue(input) => {
             check_queue_budget(root.owners[owner].runtime, input.text)?
-            if !runtime_submit(mut root.owners[owner].runtime, input.text.clone(), method is .RunEnqueue(_)) { fail .Busy }
+            submit_live_input(mut root.owners[owner].runtime, ctx, input, method is .RunEnqueue(_))?
         }
-        .RunWithdraw(_) => {
-            if root.owners[owner].runtime.session.take_queued().is_empty() { fail .NotFound }
-            let at = root.owners[owner].runtime.session.history.len()
-            root.owners[owner].runtime.journal.unsaved.push(QueueEvent { at, entry: .Discard {} })
-            runtime_stage(mut root.owners[owner].runtime, .History { end: at })
-        }
+        .RunWithdraw(p) => stage_withdraw(mut root.owners[owner].runtime, p)?
         _ => fail .InvalidParams
     }
     let key = runtime_operation(mut root.owners[owner].runtime)
@@ -144,6 +143,10 @@ priv fn live_mutation(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: E
         finish_recheck(mut root, run_recheck(move job)) ?? fail .StorageError
         return .Accepted { run_id: .None }
     }
+    if method is .RunWithdraw(p) && p.queue_ids.is_some() {
+        if root.review_required { fail .RecoveryRequired }
+        if !root.owners[owner].subscribers.contains(client) { fail .Forbidden }
+    }
     validate_context(ctx) catch { e => fail live_error(e) }
     let action: SwitchAction = match method {
         .RunEnqueue(_) | .RunSteer(_) | .RunWithdraw(_) => return save_input(mut root, owner, ctx, method)?
@@ -155,7 +158,7 @@ priv fn live_mutation(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: E
         .SessionNew(_) => .New
         .SessionFork(p) => .Fork(p.item_id)
         .SessionBranch(p) => .Branch(p.item_id)
-        .SessionResume(p) => .Resume(p.session_id.clone())
+        .SessionResume(p) => return execute_switch(mut root, mut ids, ctx, client, owner, .Resume(p.session_id.clone()), mut frames, p.revision)?
         .AgentRename(p) => return manage_agent(mut root, owner, .Some(p.name.clone()), mut frames)?
         .AgentClose(_) => return manage_agent(mut root, owner, .None, mut frames)?
         .AgentSpawn(p) => {
@@ -182,7 +185,7 @@ priv fn live_command(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Ex
     if method is .RunStart(submit) {
         let job = try {
             validate_context(ctx) catch { e => fail live_error(e) }
-            stage_submission(mut root, owner, submit, ctx.cwd)?
+            stage_live_submission(mut root, owner, submit, ctx)?
         }
         match move job {
             .Err(error) => return settle_command(mut root, id, .Rejected { error })?
@@ -207,6 +210,7 @@ priv fn live_request(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Ex
         .ControlClaim(p) => .Control(claim_tree(mut root, client, p, now)?)
         .ControlRelease(p) => .Control(release_tree(mut root, client, p)?)
         .SessionInspect(p) => .Inspection(inspect_session(root, ctx, client, p)?)
+        .SessionRead(p) if p.cards.is_some() => .Page(card_page(root, client, p, request.id)?)
         .SessionRead(p) => {
             let i = root.owners.find_index { owner => owner.runtime.key.session_id == p.session_id } ?? fail .RuntimeGone
             if p.preview && !root.owners[i].subscribers.contains(client) { fail .Forbidden }

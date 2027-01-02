@@ -1,0 +1,332 @@
+namespace coding_agent
+
+priv fn card_test_root(records: [SessionEntry]) -> RootRegistry fails { ai.Error, StorageError, protocol.Error } {
+    let (journal, text) = history_fixture(history_journal(2, 1, 1), records)?
+    let entries = decode_journal(text)?
+    journal.positions = history_positions(entries)
+    journal.records = entries.len()
+    let r = offline_session()?
+    r.key = WorkKey { agent_id: lineage_id(1), session_id: lineage_id(2), runtime_id: lineage_id(7) }
+    r.revision = 9
+    install_history(mut r, replay_chat("system", session_path(move entries))?, move journal)
+    let tree = nested_lineage()?
+    tree.sessions[0].has_history = true
+    let store = TreeStore { dir: "", config_path: "", instance_id: lineage_id(8), project: std.sys.FileId { dev: 1, low: 2 } }
+    let target = subscription_key(r.key)
+    let root = RootRegistry { tree, store, owners: [SessionOwner { runtime: r }] }
+    let frames: Vec<DeliveryFrame> = []
+    let snapshot = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, "/project", 1, mut frames)?
+    assert snapshot.control.controller == .Some(10) && snapshot.revision == 9 && snapshot.storage == .Healthy
+    move root
+}
+
+priv fn card_test_read(root: RootRegistry, item_id: Option<u64> = .None) -> protocol.Read {
+    let r = root.owners[0].runtime
+    let cards = protocol.CardRead {
+        runtime_id: r.key.runtime_id.clone(), revision: r.revision, control_epoch: root.control_epoch, item_id
+    }
+    protocol.Read { session_id: r.key.session_id.clone(), cards: .Some(move cards) }
+}
+
+priv fn card_test_header(row: protocol.PageRow) -> ToolCard fails { NotFound, std.json.Bad } {
+    std.json.decode<ToolCard>(row.data.strip_prefix("card: ") ?? fail NotFound {})?
+}
+
+priv fn card_test_body(root: RootRegistry, item_id: u64) -> ToolBody fails { protocol.Error, std.json.Bad } {
+    let page = card_page(root, 10, card_test_read(root, .Some(item_id)), 10)?
+    assert page.rows.len() == 1 && page.rows[0].item_id == item_id && page.next.is_none()
+    std.json.decode<ToolBody>(page.rows[0].data)?
+}
+
+test "tool card pages keep active journal ids and pair repeated names with committed outcomes" {
+    let root = card_test_root([
+        .Message { role: .User, content: "expanded skill", skill_command: .Some("/skill:check"), images: [] }
+        .Call { call_id: "retired", name: "read", arguments: r#"{"path":"other-branch"}"# }
+        .Output { call_id: "retired", output: "retired contents", status: .Some(.Ok) }
+        .Branch { parent: 1 }
+        .Call { call_id: "a", name: "read", arguments: r#"{"path":"sample.txt","offset":2,"limit":3}"# }
+        .Call { call_id: "b", name: "read", arguments: r#"{"path":"second.txt"}"# }
+        .Output { call_id: "a", output: "Error: literal text", status: .Some(.Ok), duration_ms: .Some(73) }
+        .Output { call_id: "b", output: "missing file", status: .Some(.Error), truncated: true, duration_ms: .Some(109) }
+        .Call { call_id: "c", name: "bash", arguments: r#"{"command":"printf hidden"}"# }
+        .Output { call_id: "c", output: "Exit status: 0\nhidden", status: .Some(.Ok) }
+        .Call { call_id: "d", name: "read", arguments: "{}" }
+        .Output { call_id: "d", output: "Skipped: literal" }
+        .Message { role: .Assistant, content: "done", images: [] }
+    ])?
+    let read = card_test_read(root)
+    let public = published_page(root.owners[0], protocol.Read { session_id: read.session_id.clone() }, 20)?
+    let page = card_page(root, 10, read, 21)?
+    assert [row.item_id for row in public.rows] == [1, 5, 6, 9, 11, 13]
+    assert [row.item_id for row in page.rows] == [row.item_id for row in public.rows]
+    assert [row.data.clone() for row in public.rows] == ["user: /skill:check", "read: ok", "read: error", "bash: ok", "read: unknown", "assistant: done"]
+    assert page.rows[0].data == "skill: /skill:check" && page.rows[0].item_id == public.rows[0].item_id
+    assert public.rows[5] == page.rows[5] && page.next.is_none()
+    let encoded = std.json.encode(page)
+    for hidden in ["other-branch", "expanded skill", "literal text", "missing file", "hidden", "Exit status:", "Skipped:", "arguments"] {
+        assert !encoded.contains(hidden)
+    }
+    let a = card_test_header(page.rows[1])?
+    let b = card_test_header(page.rows[2])?
+    assert a.name == "read" && a.call_id == "a" && a.target == "sample.txt:2-4" && a.literal.contains(a.target)
+    assert a.status == .Some(.Ok) && !a.truncated && a.duration_ms == 73 && !a.restricted
+    assert b.name == "read" && b.call_id == "b" && b.target == "second.txt" && b.status == .Some(.Error) && b.truncated && b.duration_ms == 109
+    assert card_test_header(page.rows[3])?.summary == "printf" && card_test_header(page.rows[4])?.status.is_none()
+    assert card_test_body(root, 5)?.output == "Error: literal text"
+    let second = card_test_body(root, 6)?
+    assert second.call_id == "b" && second.arguments == r#"{"path":"second.txt"}"# && second.output == "missing file"
+    let command = card_test_body(root, 9)?
+    assert command.arguments == r#"{"command":"printf hidden"}"# && command.output == "Exit status: 0\nhidden"
+    assert card_test_body(root, 11)?.output == "Skipped: literal"
+    for invalid in [0u64, 1, 2, 3, 4, 7, 8, 10, 12, 13, 14] {
+        assert (try card_page(root, 10, card_test_read(root, .Some(invalid)), 20)) is .Err(.NotFound)
+    }
+    read.cursor = .Some(protocol.PageCursor { revision: 9, item_id: 6 })
+    let suffix = card_page(root, 10, read, 22)?
+    assert suffix.rows == page.rows.slice(2, page.rows.len())
+}
+
+test "enhanced history resumes a split public row before the next card and following message" {
+    let root = card_test_root([
+        .Message { role: .User, content: std.text.repeat("x", protocol.LIMIT), images: [] }
+        .Call { call_id: "m", name: "mcp__docs__find", arguments: r#"{"query":"abc"}"# }
+        .Output { call_id: "m", output: r#"{"content":[{"type":"text","text":"found"}],"isError":false}"#, status: .Some(.Ok) }
+        .Message { role: .Assistant, content: "end", images: [] }
+    ])?
+    let read = card_test_read(root)
+    let first = card_page(root, 10, read, 1)?
+    let .Some(next) = first.next else { fail protocol.Error.InvalidResponse }
+    assert first.rows.len() == 1 && next.item_id == 1 && next.offset == first.rows[0].data.len() && next.offset > 64 * 1024
+    assert protocol.encode_response(1, .Page(first.clone()))?.len() <= protocol.LIMIT
+    read.cursor = .Some(next)
+    let rest = card_page(root, 10, read, 2)?
+    assert rest.next.is_none() && rest.rows.len() == 3 && rest.rows[0].offset == next.offset
+    assert rest.rows[0].data == root.owners[0].view.rows[0].data[next.offset..]
+    assert card_test_header(rest.rows[1])?.name == "mcp__docs__find" && rest.rows[2].data == "assistant: end"
+    assert !rest.rows[1].data.contains("abc") && !rest.rows[1].data.contains("found")
+    let body = card_test_body(root, 2)?
+    assert body.arguments == r#"{"query":"abc"}"# && body.output.contains("found")
+}
+
+test "live card reads recognize the saved Bash approval mode and expire the grant between pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        let root = card_test_root([
+            .Message { role: .User, content: "inspect", images: [] }
+            .Call { call_id: "b", name: "bash", arguments: r#"{"command":"git status","risk":"low","reason":"inspect","approved":true}"# }
+            .Output { call_id: "b", output: std.text.repeat("x", 65536), status: .Some(.Ok) }
+        ])?
+        std.sys.Fs.make_dir_all("/project")?
+        let project = std.sys.Fs.open("/project", .Read)?
+        let config = std.sys.Fs.open("/project", .Read) catch { e => { std.sys.Fs.close_quiet(move project); fail e } }
+        let ctx = ExecutionContext {
+            project, config, cwd: "/project", dir: "/project", config_path: "/project", id: root.store.project
+            env: std.Redacted.new([]), options: ProjectOptions { no_mcp: true }, settings: Settings {}, binding: .None
+            trusted: false, pins: [], skills: Skills.new(), mcp: McpSettings {}, links: [], script: ScriptLease {}
+        }
+        defer close_context(move ctx)
+        let ids = std.uuid.Sequence {}
+        let frames: Vec<DeliveryFrame> = []
+        let request = protocol.Request { id: 10, method: .SessionRead(card_test_read(root)) }
+        let .Page(headers) = live_request(mut root, mut ids, ctx, 10, request, 2, mut frames)? else { fail protocol.Error.InvalidResponse }
+        assert card_test_header(headers.rows[1])?.summary == "git status"
+        let detail = card_test_read(root, .Some(2))
+        request.method = .SessionRead(detail.clone())
+        let .Page(body) = live_request(mut root, mut ids, ctx, 10, request, 3, mut frames)? else { fail protocol.Error.InvalidResponse }
+        assert body.next.is_some() && body.rows[0].data.contains("git status")
+        detail.cursor = body.next
+        request.method = .SessionRead(move detail)
+        let until = root.expires ?? fail NotFound {}
+        assert (try live_request(mut root, mut ids, ctx, 10, request, until, mut frames)) is .Err(.NotController)
+        assert root.controller.is_none()
+    }
+}
+
+test "tool card reads require a current controller subscription and never fall through to the offline catalog" {
+    let root = card_test_root([
+        .Message { role: .User, content: "inspect", images: [] }
+        .Call { call_id: "x", name: "read", arguments: r#"{"path":"sample.txt"}"# }
+        .Output { call_id: "x", output: "controller only", status: .Some(.Ok) }
+    ])?
+    let target = subscription_key(root.owners[0].runtime.key)
+    let child = offline_session(lineage_id(12))?
+    child.key.agent_id = lineage_id(3)
+    child.key.session_id = lineage_id(4)
+    child.journal = session_journal(root.tree, child.key)?
+    root.owners.push(SessionOwner { runtime: child })
+    let frames: Vec<DeliveryFrame> = []
+    let _ = subscribe(mut root, target, Subscriber { client: 11 }, "/project", 2, mut frames)?
+    for read in [card_test_read(root), card_test_read(root, .Some(2))] {
+        assert (try card_page(root, 11, read, 1)) is .Err(.NotController)
+        assert (try card_page(root, 12, read, 1)) is .Err(.Forbidden)
+        provide { std.sys.MemFs, std.os.Libc } {
+            assert (try catalog_reply("/unused", "/unused", [], 1, .SessionRead(read.clone()))) is .Err(.RuntimeGone)
+        }
+        let .Some(params) = read.cards else { assert false; return }
+        let wrong = read.clone()
+        wrong.session_id = lineage_id(4)
+        assert (try card_page(root, 10, wrong, 1)) is .Err(.RuntimeGone)
+        wrong.cards = .Some(protocol.CardRead { runtime_id: lineage_id(12), ..params.clone() })
+        assert (try card_page(root, 10, wrong, 1)) is .Err(.Forbidden)
+        wrong = read.clone()
+        wrong.preview = true
+        assert (try card_page(root, 10, wrong, 1)) is .Err(.InvalidParams)
+        wrong = read.clone()
+        wrong.cards = .Some(protocol.CardRead { runtime_id: lineage_id(8), ..params.clone() })
+        assert (try card_page(root, 10, wrong, 1)) is .Err(.RuntimeGone)
+        wrong.cards = .Some(protocol.CardRead { revision: 8, ..params.clone() })
+        assert (try card_page(root, 10, wrong, 1)) is .Err(.StaleRevision)
+        wrong.cards = .Some(protocol.CardRead { control_epoch: 0, ..params.clone() })
+        assert (try card_page(root, 10, wrong, 1)) is .Err(.StaleEpoch)
+        root.review_required = true
+        assert (try card_page(root, 10, read, 1)) is .Err(.RecoveryRequired)
+        root.review_required = false
+        root.owners[0].runtime.storage_error = true
+        assert (try card_page(root, 10, read, 1)) is .Err(.StorageError)
+        root.owners[0].runtime.storage_error = false
+        root.tree.agents[0].current_session_id = lineage_id(9)
+        assert (try card_page(root, 10, read, 1)) is .Err(.StaleBinding)
+        root.tree.agents[0].current_session_id = target.session_id.clone()
+    }
+    let old = card_test_read(root, .Some(2))
+    let release = protocol.Release { root_agent_id: root.tree.root_agent_id.clone(), control_epoch: root.control_epoch }
+    let _ = release_tree(mut root, 10, release)?
+    assert (try card_page(root, 10, old, 1)) is .Err(.NotController)
+    let claim = protocol.Claim { root_agent_id: root.tree.root_agent_id.clone(), subscription: target.clone(), confirmed_project: true }
+    let _ = claim_tree(mut root, 11, claim, 3)?
+    assert (try card_page(root, 11, old, 1)) is .Err(.StaleEpoch)
+    let fresh = card_test_read(root, .Some(2))
+    assert card_page(root, 11, fresh, 1)?.rows[0].data.contains("controller only")
+    unsubscribe(mut root, 11, target)?
+    assert (try card_page(root, 11, fresh, 1)) is .Err(.Forbidden)
+}
+
+test "tool card detail pages pin the item revision epoch and UTF-8 offsets within 64 KiB on the wire" {
+    let output = std.text.repeat("🌏\t\n\\\"你", 12000)
+    let args = r#"{"path":"sample"}"#
+    let root = card_test_root([
+        .Message { role: .User, content: "inspect", images: [] }
+        .Call { call_id: "long", name: "read", arguments: args.clone() }
+        .Output { call_id: "long", output: output.clone(), status: .Some(.Ok) }
+    ])?
+    let header = card_page(root, 10, card_test_read(root), 1)?
+    assert header.next.is_none() && header.rows[1].data.len() < 1024 && !header.rows[1].data.contains("🌏")
+    let read = card_test_read(root, .Some(2))
+    let expected = std.json.encode(ToolBody { call_id: "long", arguments: args.clone(), output: output.clone() })
+    let data = ""
+    let count: u64 = 0
+    loop {
+        let page = card_page(root, 10, read, 199)?
+        let wire = protocol.encode_response(199, .Page(page.clone()))?
+        assert wire.len() <= 64 * 1024 && protocol.decode_response(wire, 199, .SessionRead(read.clone()))? == .Page(page.clone())
+        assert page.revision == 9 && page.rows.len() == 1
+        let row = page.rows[0]
+        assert row.item_id == 2 && row.offset == data.len() && !row.data.is_empty() && row.total_bytes == expected.len()
+        data.push(row.data)
+        count += 1
+        let .Some(cursor) = page.next else { break }
+        assert cursor == protocol.PageCursor { revision: 9, item_id: 2, offset: data.len() }
+        read.cursor = .Some(cursor)
+        root.owners[0].runtime.revision += 1
+        assert (try card_page(root, 10, read, 200)) is .Err(.StaleRevision)
+        root.owners[0].runtime.revision -= 1
+        root.control_epoch += 1
+        assert (try card_page(root, 10, read, 200)) is .Err(.StaleEpoch)
+        root.control_epoch -= 1
+    }
+    assert count >= 3 && data == expected && std.json.decode<ToolBody>(data)?.output == output
+    for cursor in [protocol.PageCursor { revision: 9, item_id: 1 }, protocol.PageCursor { revision: 8, item_id: 2 },
+        protocol.PageCursor { revision: 9, item_id: 2, offset: expected.find("🌏")? + 1 },
+        protocol.PageCursor { revision: 9, item_id: 2, offset: expected.len() }] {
+        read.cursor = .Some(cursor)
+        assert (try card_page(root, 10, read, 201)) is .Err(.StaleCursor)
+    }
+}
+
+test "tool cards redact credential-bearing identifiers, encoded arguments, results and data URLs before projection" {
+    for value in ["sk-synthetic", "Bearer synthetic", "bEaReR\tsynthetic", "hf_synthetic", "ghp_synthetic",
+        "Authorization: Basic synthetic", "SECRET=synthetic", "--api-key synthetic", "token=synthetic",
+        "http://localhost:1455/auth/callback?code=synthetic", "$MCP_REDIRECT?code=synthetic",
+        r#"{"path":"\u0073k-synthetic"}"#, r#"{"command":"\u0042earer\u0020synthetic"}"#,
+        r#"{"nested":{"pass\u0077ord":"synthetic"}}"#, r#"{"path":"data\u003aimage\/png;ba\u0073e64,synthetic"}"#,
+        r#"{"path":"%73%6B%2Dsynthetic"}"#, r#"{"path":"\\u0073k-synthetic"}"#, "data:text/plain,synthetic",
+        "data:;charset=utf-8,synthetic", "data%3Afont%2Fwoff,synthetic", "API key: synthetic", "ACCESS_KEY_ID=synthetic"] {
+        assert !card_visible(value)
+    }
+    assert card_visible(r#"{"path":"task-list/日本語.txt"}"#) && card_visible("100% complete") && card_visible("metadata:value")
+    let root = card_test_root([
+        .Message { role: .User, content: "inspect", images: [] }
+        .Call { call_id: "a", name: "read", arguments: r#"{"path":"\u0073k-synthetic"}"# }
+        .Output { call_id: "a", output: "private result", status: .Some(.Ok) }
+        .Call { call_id: "b", name: "bash", arguments: r#"{"command":"cat private-file"}"# }
+        .Output { call_id: "b", output: "Bearer synthetic", status: .Some(.Error) }
+        .Call { call_id: "sk-synthetic", name: "read", arguments: "{}" }
+        .Output { call_id: "sk-synthetic", output: "private", status: .Some(.Ok) }
+        .Call { call_id: "d", name: "ghp_synthetic", arguments: "{}" }
+        .Output { call_id: "d", output: "private", status: .Some(.Ok) }
+        .Call { call_id: "e", name: "mcp__test__media", arguments: "{}" }
+        .Output { call_id: "e", output: r#"{"content":[{"type":"image","data":"synthetic"}]}"#, status: .Some(.Ok) }
+    ])?
+    let page = card_page(root, 10, card_test_read(root), 1)?
+    let wire = std.json.encode(page)
+    assert page.rows.len() == 6 && !wire.contains("synthetic") && !wire.contains("private") && !wire.contains("Bearer")
+    for i in 1..page.rows.len() {
+        let row = page.rows[i]
+        let card = card_test_header(row)?
+        assert card.restricted && card.literal == "[redacted]" && card.target.is_empty() && card.summary.is_empty()
+        assert (try card_page(root, 10, card_test_read(root, .Some(row.item_id)), 2)) is .Err(.Forbidden)
+    }
+    let public = published_page(root.owners[0], protocol.Read { session_id: lineage_id(2) }, 3)?
+    assert !std.json.encode(public).contains("synthetic") && !std.json.encode(public).contains("card: ")
+}
+
+test "tool cards keep bounded activity headers and CodeMode block order without image payloads" {
+    let path = std.text.repeat("文", 2000)
+    let root = card_test_root([
+        .Message { role: .User, content: "inspect", images: [] }
+        .Call { call_id: "picture", name: "read", arguments: r#"{"path":"pixel.png"}"# }
+        .ImageOutput { call_id: "picture", output: "pixel", image: JOURNAL_PNG.clone(), duration_ms: .Some(41) }
+        mixed_call()
+        mixed_entry(.Ok, true)?
+        .Call { call_id: "edit", name: "edit", arguments: r#"{"path":"test","edits":[{"old_text":"before","new_text":"after"}]}"# }
+        .Output { call_id: "edit", output: "done", status: .Some(.Ok) }
+        .Call { call_id: "write", name: "write", arguments: "{\"path\":\"$path\",\"content\":\"unpublished\"}" }
+        .Output { call_id: "write", output: "done", status: .Some(.Ok) }
+    ])?
+    let page = card_page(root, 10, card_test_read(root), 1)?
+    assert page.rows.len() == 5
+    let header = std.json.encode(page)
+    for hidden in ["base64", "return 1", "literal 字", "before", "after", "unpublished", path.clone()] { assert !header.contains(hidden) }
+    let first = card_test_header(page.rows[1])?
+    assert first.image.starts_with("[Image (image/png, ") && first.duration_ms == 41 && first.status == .Some(.Ok)
+    let image = card_test_body(root, 2)?
+    assert image.output == "pixel" && image.image == first.image && !std.json.encode(image).contains("base64")
+    let script = card_test_body(root, 4)?
+    assert script.call_id == "guest" && script.arguments.contains("return 1") && script.blocks.len() == 4
+    assert script.blocks[0] is .Text { text: "Error: literal 字" } && script.blocks[1] is .Text { text: png } && png.contains("image/png")
+    assert script.blocks[2] is .Text { text: last } && last.starts_with("after") && script.blocks[3] is .Text { text: gif } && gif.contains("image/gif")
+    assert !std.json.encode(script).contains("base64") && card_test_header(page.rows[2])?.truncated
+    let edit = card_test_header(page.rows[3])?
+    assert edit.target == "test" && edit.stats == "+1 −1" && card_test_body(root, 6)?.arguments.contains("before")
+    let write = card_test_header(page.rows[4])?
+    assert write.target.ends_with("…") && write.target.len() < 512 && card_test_body(root, 8)?.arguments.contains(path)
+}
+
+test "tool cards serve committed results during a save but not pending or synthesized output" {
+    let root = card_test_root([
+        .Message { role: .User, content: "inspect", images: [] }
+        .Call { call_id: "a", name: "read", arguments: r#"{"path":"file"}"# }
+        .Output { call_id: "a", output: "committed", status: .Some(.Ok) }
+        .Call { call_id: "b", name: "read", arguments: r#"{"path":"not-yet-confirmed"}"# }
+    ])?
+    let page = card_page(root, 10, card_test_read(root), 1)?
+    assert page.rows.len() == 3 && !std.json.encode(page).contains("not-yet-confirmed")
+    let repair = card_test_header(page.rows[2])?
+    assert repair.status == .Some(.Interrupted) && repair.restricted
+    assert (try card_page(root, 10, card_test_read(root, .Some(4)), 2)) is .Err(.Forbidden)
+    root.owners[0].runtime.commit = .Some(root.owners[0].runtime.key.clone())
+    root.owners[0].runtime.session.history.push(.Call(ai.Call { call_id: "c", name: "read", arguments: "{}" }))
+    root.owners[0].runtime.session.history.push(.Output { call_id: "c", output: "uncommitted" })
+    assert card_test_body(root, 2)?.output == "committed"
+    assert card_page(root, 10, card_test_read(root), 3)? == page
+    assert (try card_page(root, 10, card_test_read(root, .Some(7)), 4)) is .Err(.NotFound)
+}

@@ -1,0 +1,237 @@
+namespace coding_agent
+
+priv fn card_unescape(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        i = std.bytes.find_byte2(text, i, text.len(), '\\', '%')
+        if i == text.len() { break }
+        if std.json.decode_escape_at(text, i, .Reject) is .Some(escape) {
+            out.push(text[start..i])
+            std.text.push_scalar(mut out, escape.cp)
+            i = escape.next
+            start = i
+            continue
+        }
+        let at = i + if text.byte(i) == '%' { 1 } else { 2 }
+        if at + 1 < text.len() && (text.byte(i) == '%' || text.byte(i + 1) == 'x') &&
+            std.enc.hex_nibble(text.byte(at)) is .Some(hi) && hi < 8 && std.enc.hex_nibble(text.byte(at + 1)) is .Some(lo) {
+            out.push(text[start..i])
+            std.text.push_scalar(mut out, (hi * 16 + lo).to_u32())
+            i = at + 2
+            start = i
+        } else { i += 1 }
+    }
+    out.push(text[start..])
+    move out
+}
+
+priv fn card_sensitive(text: str) -> bool {
+    if !catalog_visible(text) || text.contains(MCP_REDIRECT) { return true }
+    for mark in ["bearer ", "bearer\t", "bearer\n", "bearer\r", "bearer+", "private key-----", "github_pat_", "ghp_", "hf_",
+        "xoxb-", "xoxp-", "base64,"] {
+        if text.contains(mark) { return true }
+    }
+    let from = 0u64
+    while from < text.len() {
+        let at = text.find_from("data:", from) ?? break
+        from = at + 5
+        if (at == 0 || !std.text.is_ascii_alnum(text.byte(at - 1))) && from < text.len() &&
+            !std.text.is_ascii_space(text.byte(from)) { return true }
+    }
+    for field in ["api_key", "api-key", "api key", "apikey", "private_key", "secret_key", "access_key", "access_key_id",
+        "token", "secret", "password", "passwd", "authorization", "cookie", "bearer"] {
+        let start: u64 = 0
+        while start < text.len() {
+            let at = text.find_from(field, start) ?? break
+            start = at + field.len()
+            let end = start
+            while end < text.len() && (text.byte(end) is '"' | 39 || std.text.is_ascii_space(text.byte(end))) { end += 1 }
+            if end < text.len() && (text.byte(end) is '=' | ':' || at >= 2 && text.byte(at - 2) == '-' && text.byte(at - 1) == '-') {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn card_visible(text: str) -> bool {
+    let value = std.text.ascii_lower_str(text)
+    for _ in 0..4 {
+        if card_sensitive(value) { return false }
+        if !value.contains("\\") && !value.contains("%") { return true }
+        let decoded = card_unescape(value)
+        if decoded == value { return true }
+        value = std.text.ascii_lower_str(decoded)
+    }
+    false
+}
+
+priv fn card_image_label(image: ai.Image) -> str {
+    "[Image (${image.format.mime()}, ${script_image_size(image.data.len())})]"
+}
+
+priv fn card_result_visible(item: ai.Item) -> bool {
+    match item {
+        .ImageOutput { output, .. } => card_visible(output)
+        .Output { output, blocks, .. } => {
+            if !card_visible(output) || mcp_binary_content(output) { return false }
+            for block in blocks {
+                if block is .Text(text) && !card_visible(text) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn card_label(text: str) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), 512))
+    let label = tui.label(text[..end], 128)
+    if end < text.len() && !label.ends_with("…") { label.push("…") }
+    move label
+}
+
+priv fn card_data(r: SessionRuntime, call: ai.Call, output: u64, item_id: u64, detail: bool) -> str fails { protocol.Error } {
+    let item: view ai.Item = r.session.history[output]
+    let id_safe = !call.call_id.is_empty() && call.call_id.len() <= 256 && tui.single_line(call.call_id) == call.call_id &&
+        card_visible(call.call_id)
+    let name_safe = !call.name.is_empty() && call.name.len() <= MCP_ALIAS_LIMIT && tui.single_line(call.name) == call.name &&
+        card_visible(call.name)
+    let restricted = output >= r.journal.saved || !id_safe || !name_safe || !card_visible(call.arguments) || !card_result_visible(item)
+    if detail {
+        if restricted { fail .Forbidden }
+        return std.json.encode(card_body(call, item)?)
+    }
+    let info = r.journal.outcomes.lookup(output)
+    let card = ToolCard {
+        call_id: if id_safe { call.call_id.clone() } else { "item:$item_id" }
+        name: if name_safe { call.name.clone() } else { "tool" }
+        status: if info is .Some(result) { .Some(result.status) } else { .None }
+        duration_ms: if info is .Some(result) { result.duration_ms } else { 0 }
+        truncated: info is .Some(result) && result.truncated
+        literal: "[redacted]", restricted
+    }
+    if !restricted {
+        let a = activity(call, r.approval)
+        if call.name == "bash" && a.summary.is_empty() {
+            a = activity(call, if r.approval == .Auto { .Yolo } else { .Auto })
+        }
+        card.summary = card_label(a.summary)
+        card.literal = if call.name == "bash" && !card.summary.is_empty() { "Bash   ${card.summary}" }
+            else if communication(call.name) { card_label(a.tool) } else { card_label(a.literal) }
+        card.action = card_label(a.action)
+        card.target = card_label(a.target)
+        card.flags = card_label(a.flags)
+        card.stats = card_label(a.stats)
+        if item is .ImageOutput { image, .. } { card.image = card_image_label(image) }
+    }
+    "card: ${std.json.encode(card)}"
+}
+
+priv fn card_body(call: ai.Call, item: ai.Item) -> ToolBody fails { protocol.Error } {
+    let body = ToolBody { call_id: call.call_id.clone(), arguments: call.arguments.clone(), output: "" }
+    match item {
+        .Output { output, blocks, .. } => {
+            body.output = output.clone()
+            for block in blocks {
+                let value = match block {
+                    .Text(text) => text.clone()
+                    .Image(image) => card_image_label(image)
+                }
+                body.blocks.push(.Text { text: value })
+            }
+        }
+        .ImageOutput { output, image, .. } => {
+            body.output = output.clone()
+            body.image = card_image_label(image)
+        }
+        _ => fail .StorageError
+    }
+    move body
+}
+
+priv fn card_result(history: [ai.Item], at: u64, call_id: str, next: u64) -> u64 fails { protocol.Error } {
+    let index = std.num.max(at + 1, next)
+    while index < history.len() && history[index] is .Call(_) { index += 1 }
+    if next == 0 {
+        let first = at
+        while first > 0 && history[first - 1] is .Call(_) { first -= 1 }
+        index += at - first
+    }
+    if index < history.len() && history[index] is .Output { call_id: id, .. } | .ImageOutput { call_id: id, .. } && id == call_id {
+        return index
+    }
+    fail .StorageError
+}
+
+priv fn card_rows(owner: SessionOwner, cards: protocol.CardRead, cursor: Option<protocol.PageCursor>)
+    -> Vec<protocol.SerializedRow> fails { protocol.Error } {
+    let published = owner.view.rows.view_of()
+    let r: view SessionRuntime = owner.runtime
+    let history = r.session.history.view_of()
+    let detail = cards.item_id.is_some()
+    let first = 0u64
+    let bytes = 0u64
+    if cursor is .Some(c) {
+        if c.revision != cards.revision || detail && cards.item_id != .Some(c.item_id) { fail .StaleCursor }
+        first = published.binary_search_by(|row| row.item_id.cmp(c.item_id)) ?? fail .StaleCursor
+    } else if cards.item_id is .Some(item_id) {
+        first = published.binary_search_by(|row| row.item_id.cmp(item_id)) ?? fail .NotFound
+    }
+    if first == published.len() { return [] }
+    let rows: Vec<protocol.SerializedRow> = []
+    let positions = r.journal.positions.view_of()
+    let at = r.journal.positions.binary_search(published[first].item_id) ?? fail .Busy
+    let next = 0u64
+    for i in first..published.len() {
+        let item_id = published[i].item_id
+        while at < positions.len() && positions[at] < item_id { at += 1 }
+        if at >= history.len() || at >= positions.len() || positions[at] != item_id { fail .Busy }
+        let data = if history[at] is .Call(call) {
+            let output = card_result(history, at, call.call_id, next)?
+            next = output + 1
+            card_data(r, call, output, item_id, detail)?
+        } else {
+            if detail { fail .NotFound }
+            if r.commands.contains(at) && published[i].data.starts_with("user: /skill:") {
+                "skill: ${published[i].data[6..]}"
+            } else { published[i].data.clone() }
+        }
+        let offset = if i == first && cursor is .Some(c) { c.offset } else { 0 }
+        if offset > data.len() { fail .StaleCursor }
+        bytes += data.len() - offset
+        rows.push(protocol.SerializedRow { item_id, data })
+        if detail || bytes >= protocol.LIMIT { break }
+    }
+    move rows
+}
+
+priv fn card_page(root: RootRegistry, client: u64, read: protocol.Read, id: u64) -> protocol.Page fails { protocol.Error } {
+    let .Some(cards) = read.cards else { fail .InvalidParams }
+    if read.preview { fail .InvalidParams }
+    let target = protocol.Subscription { session_id: read.session_id.clone(), runtime_id: cards.runtime_id.clone() }
+    let i = find_subscription(root, target)?
+    let owner: view SessionOwner = root.owners[i]
+    let r: view SessionRuntime = owner.runtime
+    if client == 0 || !owner.subscribers.contains(client) { fail .Forbidden }
+    let grant = protocol.Release { root_agent_id: root.tree.root_agent_id.clone(), control_epoch: cards.control_epoch }
+    grant.check_grant(client, control_state(root))?
+    if root.review_required || root.abandoned { fail .RecoveryRequired }
+    if owner.view.runtime_id != cards.runtime_id { fail .RuntimeGone }
+    if r.revision != cards.revision || owner.view.revision != cards.revision { fail .StaleRevision }
+    let agent = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
+    let binding = tree_binding(root.tree, read.session_id) ?? fail .StaleBinding
+    if agent.closed || agent.current_session_id != read.session_id || binding.agent_id != r.key.agent_id ||
+        r.journal.name != "${read.session_id}.jsonl" { fail .StaleBinding }
+    if root.store.blocked || r.storage_error || r.journal.failed || owner.unsaved.is_some() || owner.view.history_error ||
+        owner.view.storage != .Healthy { fail .StorageError }
+    if r.journal.positions.len() != r.journal.saved { fail .Busy }
+    let rows = card_rows(owner, cards, read.cursor)?
+    let limit = if cards.item_id.is_some() { 64 * 1024 } else { protocol.LIMIT }
+    protocol.page(rows, cards.revision, read.cursor, id, limit) catch {
+        protocol.PageError.StaleCursor => fail .StaleCursor
+        protocol.PageError.TooLarge => fail .TooLarge
+    }
+}

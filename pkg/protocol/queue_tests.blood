@@ -1,0 +1,37 @@
+namespace protocol
+
+test "queue inspection and selected withdrawal require parity but legacy withdrawal stays unchanged" {
+    let ready = ready_connection()?
+    let old = capabilities()
+    old.retain { name => name != PARITY }
+    let legacy = Connection.new("1", "old", old)
+    let _ = legacy.receive(encode_request(1, handshake())?)?
+    let subscription = Subscription { session_id: "saved", runtime_id: "active" }
+    let query = Inspect { subscription, revision: 11, kind: .Queue, control_epoch: .Some(8) }
+    let target = RunTarget { command: sample_command(), run_id: 4, queue_ids: .Some([2, 9]) }
+    for method in [Method.SessionInspect(query.clone()), .RunWithdraw(target.clone())] {
+        let raw = encode_request(2, method)?
+        assert ready.receive(raw)?.method == method
+        assert rejected(mut legacy, raw).error == .CapabilityRequired
+    }
+    let report = QueueReport { run_id: 4, drafts: [
+        QueueDraft { queue_id: 2, text: "same", follow_up: true, literal: false }
+        QueueDraft { queue_id: 9, text: "same", follow_up: false, literal: true }
+    ] }
+    let reply = Reply.Inspection(.Queue(move report))
+    let encoded = encode_response(2, reply)?
+    assert decode_response(encoded, 2, .SessionInspect(query.clone()))? == reply
+    assert (try decode_response(encoded, 2, inspect_request(.Tools))) is .Err(.InvalidResponse)
+    query.control_epoch = .None
+    assert (try encode_request(2, .SessionInspect(move query))) is .Err(.InvalidParams)
+    assert (try encode_request(3, .RunInterrupt(target.clone()))) is .Err(.InvalidParams)
+    let invalid: Vec<Vec<u64>> = [[], [0], [4, 4], [n + 1 for n in 0..65]]
+    for ids in invalid {
+        target.queue_ids = .Some(ids.clone())
+        assert (try encode_request(3, .RunWithdraw(target.clone()))) is .Err(.InvalidParams)
+    }
+    target.queue_ids = .None
+    let all = Method.RunWithdraw(move target)
+    let raw = encode_request(4, all)?
+    assert !raw.contains("queue_ids") && legacy.receive(raw)?.method == all
+}

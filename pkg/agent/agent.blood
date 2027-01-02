@@ -9,6 +9,7 @@ pub struct Session {
     pub literal_inputs: Set<u64> = Set.new()
     priv pending: std.VecDeque<ai.Call> = std.VecDeque.new()
     priv inputs: Vec<PendingInput> = []
+    priv last_queue_id: u64 = 0
     priv steering: u64 = 0
     priv running: bool = false
     priv needs_reply: bool = false

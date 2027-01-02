@@ -35,6 +35,30 @@ test "initialize negotiates instance, version and capability intersection per co
     assert rejected(mut c, r#"{"jsonrpc":"2.0","id":15,"method":"session/exec"}"#).error == .UnknownMethod
 }
 
+test "tool cards are opt in for each connection and ordinary read payloads retain the original shape" {
+    let old = required_capabilities()
+    old.push(INTERACTIVE.clone())
+    let hello = encode_request(1, handshake())?
+    let legacy = Connection.new("old", "d", old)
+    let _ = legacy.receive(hello)?
+    assert !legacy.initialized().capabilities.contains(PARITY)
+    let read = Read { session_id: "s" }
+    let plain = encode_request(2, .SessionRead(read.clone()))?
+    assert !plain.contains("cards") && legacy.receive(plain)?.method == .SessionRead(read.clone())
+    let modern = ready_connection()?
+    let prior = Connection.new("new", "d", capabilities())
+    let _ = prior.receive(encode_request(1, .Initialize(Initialize { major: MAJOR, minor: MINOR, capabilities: old }))?)?
+    assert prior.receive(plain)?.method == .SessionRead(read.clone())
+    read.cards = .Some(CardRead { runtime_id: "r", revision: 1, control_epoch: 2, item_id: .Some(5) })
+    let method: Method = .SessionRead(read.clone())
+    let enhanced = encode_request(3, method)?
+    assert rejected(mut legacy, enhanced).error == .CapabilityRequired
+    assert rejected(mut prior, enhanced).error == .CapabilityRequired
+    assert modern.receive(enhanced)?.method == method
+    read.cursor = .Some(PageCursor { revision: 1, item_id: 7 })
+    assert (try encode_request(4, .SessionRead(move read))) is .Err(.InvalidParams)
+}
+
 test "incompatible connection can inspect and safely stop but cannot reinitialize or dispatch" {
     let c = Connection.new("2.0.0", "instance", capabilities())
     let wrong = encode_request(1, .Initialize(Initialize { major: MAJOR + 1, minor: MINOR, capabilities: capabilities() }))?

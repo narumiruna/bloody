@@ -1,0 +1,154 @@
+namespace coding_agent
+
+priv fn execution_fixture() -> RootRegistry fails { ai.Error, StorageError } {
+    let tree = nested_lineage()?
+    let store = TreeStore {
+        dir: "/fixture", config_path: "/fixture", instance_id: "test", project: std.sys.FileId { dev: 1, low: 1 }
+    }
+    let runtime = offline_session()?
+    runtime.key.agent_id = lineage_id(1)
+    runtime.key.session_id = lineage_id(2)
+    let owner = SessionOwner { runtime }
+    let _ = owner.subscribers.insert(7)
+    let _ = owner.subscribers.insert(9)
+    let _ = publish_events(mut owner)
+    RootRegistry { tree, store, controller: .Some(7), control_epoch: 1, owners: [move owner] }
+}
+
+priv fn execution_snapshot(mut root: RootRegistry) -> protocol.ExecutionReport needs { std.sys.Clock } fails { protocol.Error } {
+    let _ = publish_events(mut root.owners[0])
+    inspect_execution(root, 0, 7, std.sys.Clock.now(), .Some(1))?
+}
+
+test "execution reports require a subscribed current controller, a live branch and a committed runtime" {
+    let root = execution_fixture()?
+    root.expires = .Some(10)
+    assert (try inspect_execution(root, 0, 9, 0, .Some(1))) is .Err(.NotController)
+    assert (try inspect_execution(root, 0, 7, 10, .Some(1))) is .Err(.NotController)
+    assert (try inspect_execution(root, 0, 7, 9, .None)) is .Err(.StaleEpoch)
+    assert (try inspect_execution(root, 0, 7, 9, .Some(2))) is .Err(.StaleEpoch)
+    assert inspect_execution(root, 0, 7, 9, .Some(1))?.context.is_some()
+    let _ = root.owners[0].subscribers.remove(7)
+    assert (try inspect_execution(root, 0, 7, 9, .Some(1))) is .Err(.Forbidden)
+    let _ = root.owners[0].subscribers.insert(7)
+    root.review_required = true
+    assert (try inspect_execution(root, 0, 7, 9, .Some(1))) is .Err(.RecoveryRequired)
+    root.review_required = false
+    root.tree.agents[0].current_session_id = "elsewhere"
+    assert (try inspect_execution(root, 0, 7, 9, .Some(1))) is .Err(.StaleBinding)
+    root.tree.agents[0].current_session_id = lineage_id(2)
+    assert runtime_submit(mut root.owners[0].runtime, "not committed", false)
+    assert (try inspect_execution(root, 0, 7, 9, .Some(1))) is .Err(.Busy)
+    root.owners[0].runtime.storage_error = true
+    let failed = inspect_execution(root, 0, 7, 9, .Some(1))?
+    assert failed.failure == .Some(.Storage) && failed.tools.is_empty() && failed.context.is_none() && failed.run_id.is_none()
+    assert !std.json.encode(failed).contains("not committed")
+}
+
+test "reconnection recovers live calls by group slot, hiding out-of-order results and partial cancellation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        let project = std.sys.Fs.open("/project", .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let root = execution_fixture()?
+        assert runtime_submit(mut root.owners[0].runtime, "read files", false)
+        let job = next_batch(mut root.owners[0].runtime, project)?
+        let calls: Vec<ai.Call> = []
+        for i in 0..5 { calls.push(ai.Call { call_id: "read$i", name: "read", arguments: "{\"path\":\"file$i\"}" }) }
+        answer(mut root.owners[0].runtime, project, move job, ai.Completion { text: "", calls, usage: .None })
+        let group = next_batch(mut root.owners[0].runtime, project)?
+        let report = execution_snapshot(mut root)?
+        assert report.tools.len() == GROUP_LIMIT && group.jobs.len() == GROUP_LIMIT
+        for i in 0..GROUP_LIMIT {
+            let tool = report.tools[i]
+            assert tool.operation_id == group.key.operation_id && tool.call_id == "read$i" && tool.literal.contains("file$i")
+        }
+        return_item(mut root.owners[0].runtime, group, .Tool(ToolResult { output: "private result" }), 1)
+        return_item(mut root.owners[0].runtime, group, .Tool(ToolResult { output: "private result" }), 3)
+        let pending = execution_snapshot(mut root)?
+        let reconnect = subscription_snapshot(root.owners[0])
+        assert pending.event_seq == report.event_seq && execution_current(pending, reconnect)
+        assert pending.tools == [report.tools[0].clone(), report.tools[2].clone()]
+        assert !std.json.encode(pending).contains("private result")
+        assert runtime_submit(mut root.owners[0].runtime, "follow", true)
+        confirm_next(mut root.owners[0].runtime, project)
+        assert execution_snapshot(mut root)?.tools == pending.tools
+        assert runtime_interrupt(mut root.owners[0].runtime, "active", 1)
+        assert execution_snapshot(mut root)?.tools.is_empty() && root.owners[0].view.activity == .Cancelling
+        join_group(mut root.owners[0].runtime, project, move group, true)
+        let .Commit(key) = runtime_advance(mut root.owners[0].runtime, project, 0) else { fail NotFound {} }
+        assert (try inspect_execution(root, 0, 7, 0, .Some(1))) is .Err(.Busy)
+        assert runtime_confirm(mut root.owners[0].runtime, key, true)
+        confirm_next(mut root.owners[0].runtime, project)
+        let cancelled = execution_snapshot(mut root)?
+        assert cancelled.tools.is_empty() && cancelled.run_id.is_none() && cancelled.failure == .Some(.Cancelled)
+    }
+}
+
+test "undispatched skips have no preview and masked arguments and ids never enter an execution reply" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        let project = std.sys.Fs.open("/project", .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let root = execution_fixture()?
+        assert runtime_submit(mut root.owners[0].runtime, "run tools", false)
+        let job = next_batch(mut root.owners[0].runtime, project)?
+        let calls: Vec<ai.Call> = [
+            ai.Call { name: "bash", call_id: "first", arguments: r#"{"command":"echo example"}"# }
+            ai.Call { name: "write", call_id: "skipped", arguments: r#"{"path":"skip","content":"test"}"# }
+            ai.Call { name: "read", call_id: "Bearer sample-id", arguments: r#"{"path":"private-one"}"# }
+            ai.Call { name: "read", call_id: "secret=sample-id", arguments: r#"{"path":"private-two"}"# }
+            ai.Call { name: "read", call_id: "last", arguments: r#"{"path":"%42earer sample-argument"}"# }
+        ]
+        answer(mut root.owners[0].runtime, project, move job, ai.Completion { text: "", calls, usage: .None })
+        let first = next_batch(mut root.owners[0].runtime, project)?
+        let report = execution_snapshot(mut root)?
+        assert report.tools.len() == 1 && report.tools[0].literal.contains("echo example")
+        return_item(mut root.owners[0].runtime, first, .Tool(ToolResult { status: .Error, output: "failure" }))
+        join_group(mut root.owners[0].runtime, project, move first)
+        let reads = next_batch(mut root.owners[0].runtime, project)?
+        let events = publish_events(mut root.owners[0])
+        assert !(events.any { event => event is .ToolStarted(t) && t.call_id == "skipped" })
+        let after = execution_snapshot(mut root)?
+        assert reads.jobs.len() == 3 && after.tools.len() == 3 && after.tools[0].call_id != after.tools[1].call_id
+        for tool in after.tools { assert tool.literal.contains("[redacted]") }
+        let wire = std.json.encode(after)
+        for hidden in ["skipped", "private", "sample-id", "sample-argument", "echo example"] { assert !wire.contains(hidden) }
+    }
+}
+
+test "retry delay follows the daemon clock through deadline, cancellation and a new run" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        let project = std.sys.Fs.open("/project", .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let root = execution_fixture()?
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        assert runtime_submit(mut root.owners[0].runtime, "start", false)
+        let job = next_batch(mut root.owners[0].runtime, project)?
+        return_item(mut root.owners[0].runtime, job, request_error(.Timeout))
+        join_group(mut root.owners[0].runtime, project, move job)
+        assert runtime_advance(mut root.owners[0].runtime, project, std.sys.Clock.now()) is .Wait
+        let waiting = execution_snapshot(mut root)?
+        assert waiting.retry_after_ns == .Some(2_000_000_000) && waiting.failure == .Some(.Network)
+        std.sys.Clock.Test.advance(std.time.nanos(1_999_999_999))
+        assert execution_snapshot(mut root)?.retry_after_ns == .Some(1)
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert execution_snapshot(mut root)?.retry_after_ns == .Some(0)
+        let retry = next_batch(mut root.owners[0].runtime, project, std.sys.Clock.now())?
+        let active = execution_snapshot(mut root)?
+        assert active.retry_after_ns.is_none() && active.failure.is_none()
+        return_item(mut root.owners[0].runtime, retry, request_error(.Http { status: 429 }))
+        join_group(mut root.owners[0].runtime, project, move retry)
+        assert runtime_advance(mut root.owners[0].runtime, project, std.sys.Clock.now()) is .Wait
+        let delayed = execution_snapshot(mut root)?
+        assert delayed.retry_after_ns == .Some(4_000_000_000) && delayed.failure == .Some(.RateLimit)
+        assert runtime_interrupt(mut root.owners[0].runtime, "active", 1)
+        assert execution_snapshot(mut root)?.retry_after_ns.is_none()
+        confirm_next(mut root.owners[0].runtime, project, std.sys.Clock.now())
+        assert execution_snapshot(mut root)?.failure == .Some(.Cancelled)
+        assert runtime_submit(mut root.owners[0].runtime, "again", false)
+        confirm_next(mut root.owners[0].runtime, project, std.sys.Clock.now())
+        assert execution_snapshot(mut root)?.failure.is_none()
+    }
+}

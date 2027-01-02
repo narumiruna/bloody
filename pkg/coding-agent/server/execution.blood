@@ -1,0 +1,79 @@
+namespace coding_agent
+
+priv fn execution_context(r: SessionRuntime) -> Option<protocol.ExecutionContext> {
+    if r.model_required || r.model.context_window == 0 { return .None }
+    let phase: protocol.CompactionPhase = if r.manual_run { .Manual }
+        else if r.compact.waiting { .Waiting }
+        else if r.compact.active.is_some() { .Automatic } else { .Idle }
+    let overhead = 0u64
+    if r.compact.measured == 0 {
+        let catalog: Option<McpCatalog> = if r.offers.revision.is_some() { .Some(r.offers.snapshot.catalog.clone()) } else { .None }
+        let (tools, _) = runtime_declarations(r, r.offers.image.is_some(), move catalog)
+        overhead = ai.tool_tokens(tools) + r.offers.summary.len() / 3
+    }
+    let percent = compact_tokens(r.compact, r.session, overhead) * 100 / r.model.context_window
+    .Some(protocol.ExecutionContext { percent, threshold: r.threshold, phase })
+}
+
+priv fn running_tool(call: ai.Call, approval: Approval, operation_id: u64, index: u64) -> protocol.RunningTool {
+    let id = call.call_id
+    let safe_id = !id.is_empty() && id.len() <= 256 && !id.starts_with("[redacted]:") && tui.single_line(id) == id && card_visible(id)
+    let tool = protocol.RunningTool {
+        operation_id, call_id: if safe_id { id.clone() } else { "[redacted]:$index" }
+        label: "Tool", literal: "Tool   [redacted]"
+    }
+    if !safe_id || call.name.is_empty() || call.name.len() > MCP_ALIAS_LIMIT || call.arguments.len() > 65536 ||
+        tui.single_line(call.name) != call.name || !card_visible(call.name) || !card_visible(call.arguments) { return tool }
+    let display = activity(call, approval)
+    if !card_visible(display.tool) || !card_visible(display.literal) { return tool }
+    tool.label = card_label(display.tool)
+    tool.literal = card_label(display.literal)
+    move tool
+}
+
+priv fn execution_tools(owner: SessionOwner) -> Vec<protocol.RunningTool> {
+    let r = owner.runtime
+    let .Some(f) = r.flight.view_of() else { return [] }
+    if f.model || f.joining || r.stopping.is_some() || !r.turn_open || !same_activation(r.key, f.key) ||
+        f.key.run_id != r.key.run_id || f.key.turn_id != r.key.turn_id { return [] }
+    let operation_id = if owner.view.tool_operation > 0 { owner.view.tool_operation } else { f.key.operation_id }
+    let tools: Vec<protocol.RunningTool> = []
+    for i in 0..f.count {
+        if f.done.contains(i) { continue }
+        let .Some(call) = r.session.pending_call(i) else { continue }
+        tools.push(running_tool(call, r.approval, operation_id, i))
+    }
+    move tools
+}
+
+priv fn inspect_execution(root: RootRegistry, i: u64, client: u64, now: u64, epoch: Option<u64>) -> protocol.ExecutionReport fails { protocol.Error } {
+    if client == 0 || root.controller != .Some(client) || (root.expires is .Some(until) && now >= until) { fail .NotController }
+    if epoch != .Some(root.control_epoch) || root.control_epoch == 0 { fail .StaleEpoch }
+    if root.review_required || root.abandoned { fail .RecoveryRequired }
+    let owner = root.owners.get_view(i) ?? fail .RuntimeGone
+    let r = owner.runtime
+    let v = owner.view
+    if !owner.subscribers.contains(client) { fail .Forbidden }
+    if owner.closing || v.runtime_id != r.key.runtime_id { fail .RuntimeGone }
+    let record = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
+    if record.closed || record.current_session_id != r.key.session_id { fail .StaleBinding }
+    if v.revision != r.revision { fail .StaleRevision }
+    let report = protocol.ExecutionReport {
+        subscription: subscription_key(r.key), revision: v.revision, control_epoch: root.control_epoch
+        event_seq: v.event_seq, run_id: v.run_id, turn_id: v.turn_id
+    }
+    if root.store.blocked || v.storage != .Healthy || r.storage_error || r.journal.failed || owner.unsaved.is_some() {
+        report.failure = .Some(.Storage)
+        return report
+    }
+    if r.commit.is_some() || !r.staged.is_empty() || !r.events.is_empty() || owner.waiting_for.is_some() ||
+        v.run_id != (if r.running { .Some(r.key.run_id) } else { .None }) ||
+        v.turn_id != (if r.turn_open { .Some(r.key.turn_id) } else { .None }) { fail .Busy }
+    report.context = execution_context(r)
+    if v.activity == .Running { report.tools = execution_tools(owner) }
+    if v.activity == .Waiting && owner.question.is_none() && r.retry.is_some() {
+        report.retry_after_ns = .Some(r.retry_at.saturating_sub(now))
+    }
+    if !r.running || report.retry_after_ns.is_some() { report.failure = r.diagnostic }
+    move report
+}
