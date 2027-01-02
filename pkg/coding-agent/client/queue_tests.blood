@@ -114,6 +114,51 @@ test "shared retrieval sends selected IDs once, parks the caret and resubmits ed
     }
 }
 
+test "resubmitting over a recalled literal advances the offset only when the daemon publishes the user message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = queued_client()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        app.chat.editor = tui.Editor.new()
+        app.chat.editor.apply(.Text("parked"))
+        app.chat.editor.apply(.Left)
+        state.sessions[0].history = [protocol.SerializedRow { item_id: 1, data: "user: /exit" }]
+        state.sessions[0].history_done = true
+        client_present(mut app, mut state.sessions[0], true)
+        client_key(mut app, .Up)
+        assert app.chat.history_offset == 1 && app.chat.editor.text == "/exit" && literal_input(app)
+        app.chat.drafts.push(agent.QueuedInput { queue_id: 2, text: "follow", follow: true })
+        draft_menu(mut app, 0)
+        client_key(mut app, .Enter)
+        client_key(mut app, .Enter)
+        assert app.remote_submit == .Some(true)
+        let project = protocol.Project { cwd: app.cwd.clone(), dev: 1, inode: 1, env: [] }
+        let command = next_command(state, target)?
+        let receipt = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Accepted { run_id: .Some(5) } }
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Receipt(move receipt))?}\n")?
+        assert client_send(mut app, mut client, mut state, project, target, false, false)? == target
+        let method = protocol.Method.RunEnqueue(protocol.Input { command, run_id: 5, text: "follow" })
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, method)?}\n")
+        assert app.chat.history_offset == 1 && app.chat.sent.len() == 1 && literal_input(app)
+        client_key(mut app, .Up)
+        assert app.chat.editor.text == "/exit" && literal_input(app)
+        client_key(mut app, .Down)
+        assert app.chat.editor.text == "parked" && app.chat.editor.position() == 5
+        client_key(mut app, .Up)
+        state.sessions[0].history.push(protocol.SerializedRow { item_id: 2, data: "user: follow" })
+        client_present(mut app, mut state.sessions[0], true)
+        assert app.chat.history_offset == 2 && app.chat.sent.len() == 2 && literal_input(app)
+        client_key(mut app, .Up)
+        assert app.chat.editor.text == "/exit" && literal_input(app)
+        client_key(mut app, .Down)
+        assert app.chat.editor.text == "follow" && !literal_input(app)
+        client_key(mut app, .Down)
+        assert app.chat.editor.text == "parked" && app.chat.editor.position() == 5
+    }
+}
+
 test "retrieved literal prompts stay text through idle, steering and follow-up resubmission" {
     provide { std.sys.Host, std.os.Libc } {
         let (cwd, id) = client_project_pin(".")?

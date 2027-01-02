@@ -87,7 +87,7 @@ priv fn finish_draft(mut app: App, sent: bool) {
     app.chat.editing_follow = .None
     dismiss_completion(mut app)
     if sent {
-        if app.chat.history_offset > 0 { app.chat.history_offset += 1 }
+        if !app.shared && app.chat.history_offset > 0 { app.chat.history_offset += 1 }
         discard_draft(mut app, index)
     } else {
         app.chat.drafts[index].text = edited.take()

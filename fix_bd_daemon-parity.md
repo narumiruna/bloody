@@ -107,7 +107,7 @@ Linux 驗收：`server/cards_tests.blood`、`client/cards_tests.blood`、`protoc
 - [x] 將各階段雙模式案例納入常規測試，覆蓋 controller、observer、新舊端、斷線、慢速分頁、長歷史與窄窗；留存原始案例前後畫面與資源預算檢查結果。
 - [x] 更新 `README.md`、`docs/bd.md` 與內建說明，列出操作、授權差異、舊端限制及升級方法。先檢查 `.changenote/*.md`，每項獨立使用者變更更新或新增 `codemode` patch note。
 
-資源驗收：JSON-RPC 上限含外層 16 MiB，測試跨頁歷史及 UTF-8 接續；細節每頁含外層上限 64 KiB，折疊或離開可視區不再要求細節。100 筆合成歷史、45×7 內容區驗證可視項目優先、分頁間接受按鍵、交接時丟棄最後一頁。原始案例、跨模式輸入與離線複製已加入常規 terminal 測試。README、操作文件及 /help 已更新；新增 11 份 patch note，保留交接版狀態修正的原 note。
+資源驗收：JSON-RPC 上限含外層 16 MiB，測試跨頁歷史及 UTF-8 接續；細節每頁含外層上限 64 KiB，折疊或離開可視區不再要求細節。100 筆合成歷史、45×7 內容區驗證可視項目優先、分頁間接受按鍵、交接時丟棄最後一頁。原始案例、跨模式輸入與離線複製已加入常規 terminal 測試。README、操作文件及 /help 已更新；新增 11 份 patch note。交接版工具狀態修正已由 main 的發版流程收錄於 CHANGELOG.md。
 
 ## Rollback / Recovery
 
@@ -123,7 +123,11 @@ Linux 整合檢查（2027-01-03，暫存 HOME，假模型）：依序 check、li
 
 同步 main 後，第一輪獨立審查發現兩項問題：清理暫存檔的函式已改名；另一個 agent 留在線上時，/resume 會誤拒未載入且未變更的會話。已修正並加入先失敗再通過的版本檢查測試；舊版本必須拒絕且不建立訂閱。Linux check、lint、三建置、2001/2001（無跳過或拒絕）、daemon、完整雙模式 PTY、新舊端互連與 Changenote status 通過。main 的新 developer prompt 正常包含 private，因此 !! 測試改用專屬標記，檢查每個後續模型請求及整份 journal。
 
-交付狀態：實作期間，PR #134 已由維護者以 2a7a42c 合併，遠端分支已刪除。合併時的 CI 不含本次修改。保留本機工作，已同步 main 6dcb23b 的路徑與全域指示更新，並保留雙方 PTY 案例。後續同步 main 7c12876 的路徑補全，保留 skill、@all 和檔案查詢；12 份相依套件驗證通過，completion、paths、route 15 項測試通過。未建立新 PR；遠端交付需另外授權。
+交付狀態：實作期間，PR #134 已由維護者以 2a7a42c 合併，遠端分支已刪除。合併時的 CI 不含本次修改。保留本機工作，已同步 main 6dcb23b 的路徑與全域指示更新，並保留雙方 PTY 案例。後續同步 main 7c12876 的路徑補全，保留 skill、@all 和檔案查詢；12 份相依套件驗證通過，completion、paths、route 15 項測試通過。使用者已同意以新 PR 交付後續變更。
+
+第二輪獨立審查發現，回看第一筆提示時重新送出已取回的訊息，會在 daemon 尚未派送前先移動一次歷史位置。新增測試先確認錯誤（2 ≠ 1），修正後只在收到已派送的 user 紀錄時移動，並驗證派送前後的上下鍵、字面 /exit 和原草稿游標。23 項相關測試通過。
+
+同步 main e929cb7 後，Linux 完整檢查通過：check、lint 0、三建置、2004/2004（skipped=0，refused=0）、Changenote 0.18.0 status（codemode patch 0.0.20）、git diff --check、daemon fixture、daemon 與雙模式 terminal PTY。最終版本的 smoke、獨立審查和遠端 CI 狀態由後續 PR 記錄。
 
 剩餘限制：未執行下方實機項目。遮罩依已知特徵判定，不能辨識所有無標記的秘密。超出協定限制的分支清單拒絕傳送。更新 journal 後不要用舊 binary 直接開啟。
 
