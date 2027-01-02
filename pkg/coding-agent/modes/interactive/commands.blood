@@ -598,7 +598,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         return
     }
     if key is .Enter || key is .AltEnter { return send_chat(mut app, key is .AltEnter) }
-    // Moving an @ query changes its token; no-op keys should not reopen dismissed menus.
+    if key is .Tab { return complete(mut app, true) }
     let before = app.chat.editor.position()
     let size = app.chat.editor.text.len()
     if key is .ShiftEnter { app.chat.editor.apply(.Text("\n")) }

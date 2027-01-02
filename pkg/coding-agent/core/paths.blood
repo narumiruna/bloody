@@ -11,6 +11,9 @@ pub linear struct PathScan {
     priv listing: Option<std.os.DirFd> = .None
     priv cursor: std.os.DirCursor = std.os.DirCursor.new()
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv recursive: bool = true
+    priv ignore: walk.Ignore = walk.Ignore.empty()
+    priv ignore_bytes: u64 = 0
     priv remaining: u64 = 0
     priv deadline: u64 = 0
 }
@@ -42,8 +45,23 @@ priv fn path_component(name: str) -> bool {
     true
 }
 
+priv fn PathScan.load_ignore(mut scan: PathScan, anchor: str, folder: str) needs { std.sys.Fs } {
+    if scan.ignore_bytes == 0 { return }
+    let path = "$anchor/.gitignore"
+    let stat = std.sys.Fs.lstat(path) ?? return
+    if stat.kind != .File || stat.nlink != 1 || stat.len > scan.ignore_bytes || protected(stat, scan.ids) { return }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? return) != stat || skill_mount(fd) != scan.mount { return }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, scan.ignore_bytes) ?? return
+    let text = bytes.to_str() ?? return
+    scan.ignore_bytes -= text.len()
+    let end = if folder.is_empty() { 0 } else { folder.len() - 1 }
+    scan.ignore.add(folder[..end], text)
+}
+
 /// Start a new bounded search, optionally scoped to a relative folder ending in '/'.
-pub fn PathScan.start(mut scan: PathScan, folder: str, config_dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+pub fn PathScan.start(mut scan: PathScan, folder: str, config_dir: str, recursive: bool = true) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
     scan.cancel()
     if scan.mount.is_none() || folder.len() > 1024 { return }
     if !folder.is_empty() {
@@ -56,9 +74,22 @@ pub fn PathScan.start(mut scan: PathScan, folder: str, config_dir: str) needs { 
     let config = config_location(config_dir) ?? return
     if root == config || std.path.is_under_in(.Posix, root, config) { return }
     scan.ids = protected_ids(config_dir) ?? return
+    scan.deadline = std.sys.Clock.now() + 2_000_000_000
+    scan.recursive = recursive
+    scan.ignore = walk.Ignore.empty()
+    scan.ignore_bytes = 64 * 1024
+    let parent = ""
+    for part in folder.split_views("/") {
+        if part.is_empty() { break }
+        let dir = walk_dir(scan.anchor, parent, scan.ids, scan.mount) ?? return
+        defer std.os.close_quiet(move dir)
+        scan.load_ignore(fd_path(dir) ?? return, parent)
+        parent.push(part)
+        if scan.ignore.ignored(parent, .Dir) { return }
+        parent.push("/")
+    }
     scan.todo.push_back(folder.clone())
     scan.remaining = 4096
-    scan.deadline = std.sys.Clock.now() + 2_000_000_000
 }
 
 priv fn PathScan.open_next(mut scan: PathScan, move folder: str) needs { std.sys.Fs, std.os.Libc } {
@@ -66,6 +97,7 @@ priv fn PathScan.open_next(mut scan: PathScan, move folder: str) needs { std.sys
     defer std.os.close_quiet(move dir)
     let anchor = fd_path(dir) ?? return
     let listing = std.os.DirFd.open_dir_nofollow_bytes("$anchor/.") ?? return
+    scan.load_ignore(anchor, folder)
     scan.folder = move folder
     scan.cursor = std.os.DirCursor.new()
     let old = std.mem.replace(mut scan.listing, .Some(move listing))
@@ -90,9 +122,10 @@ priv fn PathScan.entry(mut scan: PathScan, name: str, mut paths: Vec<str>) needs
     if stat.kind != .Dir && (stat.kind != .File || stat.nlink != 1) { return }
     if protected(stat, scan.ids) { return }
     let path = "${scan.folder}$name"
+    if scan.ignore.ignored(path, if stat.kind == .Dir { .Dir } else { .File }) { return }
     if stat.kind == .Dir {
         path.push("/")
-        if path.split_views("/").len() <= 17 { scan.todo.push_back(path.clone()) }
+        if scan.recursive && path.split_views("/").len() <= 17 { scan.todo.push_back(path.clone()) }
     }
     paths.push(move path)
 }

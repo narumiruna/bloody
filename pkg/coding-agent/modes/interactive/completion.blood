@@ -116,7 +116,7 @@ priv fn complete_agent_names(mut app: App) {
     app.chat.suggestions.labels = move names
 }
 
-priv fn complete(mut app: App) {
+priv fn complete(mut app: App, force: bool = false) {
     // A removed skill must not be replaced by the next prefix match on Enter,
     // even after an argument edit or Undo.
     if app.chat.screen != .Chat || literal_input(app) || shell_input(app.chat.editor.text) || restored_skill(app) { return dismiss_completion(mut app) }
@@ -125,14 +125,15 @@ priv fn complete(mut app: App) {
         return complete_login(mut app)
     }
     let pos = app.chat.editor.position()
-    if (!app.shared || !app.chat.remote_id.is_empty()) && path_token(app.chat.editor.text, pos) is .Some((start, query)) {
+    let refining: Option<u64> = if app.file_menu && !app.paths.fuzzy { app.paths.start } else { .None }
+    if (!app.shared || !app.chat.remote_id.is_empty()) && path_token(app.chat.editor.text, pos, force, refining) is .Some((start, query, fuzzy)) {
         let input = std.text.trim_start_view(app.chat.editor.text)
-        if input.starts_with("/") && std.text.lower(input[..command_end(input)]) is "/model" | "/thinking" {
+        if input.starts_with("/") && std.text.lower(input[..command_end(input)]) is "/model" | "/thinking" | "/agent" {
             return dismiss_completion(mut app)
         }
-        if app.chat.editor.folded_at(start) || (start == 0 && !app.peers.is_empty() &&
+        if app.chat.editor.folded_at(start) || (fuzzy && start == 0 && !app.peers.is_empty() &&
             (std.text.lower(query) == "all" || named_agent(app, query).is_some())) { return dismiss_completion(mut app) }
-        return complete_paths(mut app, start, query)
+        return complete_paths(mut app, start, query, fuzzy)
     }
     dismiss_completion(mut app)
     if !app.chat.editor.text.starts_with("/") || pos == 0 || app.chat.editor.folded_at(0) { return }

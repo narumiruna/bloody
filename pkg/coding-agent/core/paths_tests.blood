@@ -51,6 +51,28 @@ test "path search pins the project, skips protected identities, links and contro
     }
 }
 
+test "path search respects root and nested gitignore rules for recursive and scoped queries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let config = "$root/.bd"
+        std.sys.Fs.make_dir_all("$root/src/build")?
+        std.sys.write_text("$root/.gitignore", "build/\n*.log\n")?
+        std.sys.write_text("$root/src/.gitignore", "!keep.log\nlocal.txt\n")?
+        for name in ["src/build/generated", "src/drop.log", "src/keep.log", "src/local.txt", "local.txt"] {
+            std.sys.write_text("$root/$name", "")?
+        }
+        let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let scan = PathScan.new(project)
+        defer scan.close()
+        assert search_paths(mut scan, "", config) == [".gitignore", "local.txt", "src/", "src/.gitignore", "src/keep.log"]
+        assert search_paths(mut scan, "src/", config) == ["src/.gitignore", "src/keep.log"]
+        assert search_paths(mut scan, "src/build/", config).is_empty()
+    }
+}
+
 test "path search yields in a large directory and can cancel or expire between pages" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.new()?

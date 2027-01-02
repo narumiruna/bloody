@@ -3,28 +3,54 @@ namespace coding_agent
 priv struct PathSearch {
     start: Option<u64> = .None
     folder: str = ""
+    prefix: str = ""
+    fuzzy: bool = false
     query: str = ""
+    typed: str = ""
     names: Vec<str> = []
     restart: bool = false
     pending: bool = false
 }
 
-// Only the text up to the caret participates. A directory containing spaces
-// leaves an open quote after @ until the user selects its final component.
-priv fn path_token(text: str, pos: u64) -> Option<(u64, str)> {
+priv fn path_token(text: str, pos: u64, force: bool, refining: Option<u64>) -> Option<(u64, str, bool)> {
     let from = if pos > 1026 { text.floor_char_boundary(pos - 1026) } else { 0 }
-    let start = loop (end: u64 = pos) {
-        let at = from + (std.text.rfind(text[from..end], "@") ?? return .None)
-        if at == 0 || std.text.is_whitespace(std.text.decode_char(text, text.floor_char_boundary(at - 1)).c) { break at }
-        continue(at)
+    let start = from
+    let quoted = false
+    for (offset, c) in std.text.char_indices(text[from..pos]) {
+        let at = from + offset
+        if c == '"' && (quoted || at == start || text[start..at] == "@") { quoted = !quoted }
+        if c < 32 || (!quoted && std.text.is_whitespace(c)) {
+            quoted = false
+            start = at + std.text.decode_char(text, at).len
+        }
     }
-    let quoted = text[start + 1..pos].starts_with("\"")
-    let offset = if quoted { start + 2 } else { start + 1 }
+    if from > 0 && start == from { return .None }
+    let fuzzy = text[start..pos].starts_with("@")
+    let offset = if fuzzy { start + 1 } else { start }
+    if quoted { offset += 1 }
     let query: view str = text[offset..pos]
-    for c in query.chars() {
-        if c == '"' || c < 32 || (!quoted && std.text.is_whitespace(c)) { return .None }
+    if query.contains("\"") || query.contains("://") { return .None }
+    if !fuzzy {
+        if start == 0 && query.starts_with("/") && !query[1..].contains("/") { return .None }
+        if !force && refining != .Some(start) && !query.contains("/") && !query.starts_with(".") { return .None }
     }
-    .Some((start, query.to_owned()))
+    .Some((start, query.to_owned(), fuzzy))
+}
+
+priv fn search_folder(app: App, prefix: str) -> Option<str> {
+    if prefix.is_empty() { return .Some("") }
+    let absolute = prefix.starts_with("/") || prefix.starts_with("~/") || prefix.starts_with("../")
+    let path = if absolute {
+        if !app.cwd.starts_with("/") { return .None }
+        let full = if prefix.starts_with("~/") {
+            if !app.home.starts_with("/") { return .None }
+            std.path.join(app.home, prefix[2..].clone())
+        } else if prefix.starts_with("/") { prefix.clone() } else { std.path.join(app.cwd, prefix) }
+        std.path.relative(app.cwd, std.path.normalize(full))
+    } else { std.path.normalize(prefix) }
+    if path == "." || path.is_empty() { return .Some("") }
+    if path == ".." || path.starts_with("../") || path.starts_with("/") { return .None }
+    .Some("$path/")
 }
 
 priv fn leaf_start(path: str) -> u64 {
@@ -39,9 +65,10 @@ priv fn path_labels(mut app: App) {
         let end = if relative.ends_with("/") { relative.len() - 1 } else { relative.len() }
         let leaf = leaf_start(relative[..end])
         if leaf > 0 && app.paths.query.is_empty() { continue }
+        if !app.paths.fuzzy && relative == app.paths.typed { continue }
         let lower = std.text.ascii_lower_str(relative[..end].clone())
         let rank = std.num.min(match_rank(lower, app.paths.query), match_rank(lower[leaf..], app.paths.query))
-        if rank < groups.len() { groups[rank].push(name.clone()) }
+        if rank < groups.len() && (app.paths.fuzzy || rank < 2) { groups[rank].push("${app.paths.prefix}$relative") }
     }
     let labels: Vec<str> = []
     for group in move groups {
@@ -58,13 +85,15 @@ priv fn path_labels(mut app: App) {
     app.file_menu = app.paths.pending || !app.chat.suggestions.labels.is_empty()
 }
 
-priv fn complete_paths(mut app: App, start: u64, query: str) {
+priv fn complete_paths(mut app: App, start: u64, query: str, fuzzy: bool) {
     let split = leaf_start(query)
-    let folder: view str = query[..split]
-    if app.paths.start != .Some(start) || app.paths.folder != folder {
-        app.paths = PathSearch { start: .Some(start), folder: folder.to_owned(), restart: true, pending: true }
+    let prefix: view str = query[..split]
+    if app.paths.start != .Some(start) || app.paths.prefix != prefix || app.paths.fuzzy != fuzzy {
+        let folder = search_folder(app, prefix) ?? return dismiss_completion(mut app)
+        app.paths = PathSearch { start: .Some(start), folder: move folder, prefix: prefix.to_owned(), fuzzy, restart: true, pending: true }
     }
-    app.paths.query = std.text.ascii_lower_str(query[split..].clone())
+    app.paths.typed = query[split..].clone()
+    app.paths.query = std.text.ascii_lower_str(app.paths.typed)
     app.chat.suggestions.index = 0
     path_labels(mut app)
 }
@@ -75,7 +104,7 @@ priv fn poll_paths(mut app: App, mut scan: PathScan) -> bool needs { std.sys.Fs,
     if app.chat.screen != .Chat && app.paths.start.is_some() { dismiss_completion(mut app) }
     if !app.paths.pending { scan.cancel(); return false }
     if app.paths.restart {
-        scan.start(app.paths.folder, app.dir)
+        scan.start(app.paths.folder, app.dir, app.paths.fuzzy)
         app.paths.restart = false
     }
     let before = app.paths.names.len()
@@ -89,9 +118,12 @@ priv fn insert_path(mut app: App, label: str) {
     let pos = app.chat.editor.position()
     let .Some(start) = app.paths.start else { return }
     let folder = label.ends_with("/")
-    let quoted = for c in label.chars() { if std.text.is_whitespace(c) { break true } } else { false }
+    let special = start == 0 && (label.starts_with("/") || label.starts_with("!") || label.starts_with("@"))
+    let spaces = for c in label.chars() { if std.text.is_whitespace(c) { break true } } else { false }
+    let quoted = special || spaces
+    let marker = if folder && app.paths.fuzzy { "@" } else { "" }
     let path = if folder {
-        if quoted { "@\"$label" } else { "@$label" }
+        if quoted { "$marker\"$label" } else { "$marker$label" }
     } else if quoted { "\"$label\"" } else { label.clone() }
     app.chat.editor.replace_range(start, pos, path)
     if folder { complete(mut app) } else { dismiss_completion(mut app) }
