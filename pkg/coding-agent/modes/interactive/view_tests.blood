@@ -287,7 +287,10 @@ test "slash suggestions filter immediately, Tab completes and Enter opens a loca
         on_key(mut app, .Text("/missing"))
         assert app.chat.suggestions.labels.is_empty()
         on_key(mut app, .Enter)
-        assert app.chat.transcript.contains("Commands:") && !app.chat.session.busy()
+        assert app.chat.sent == ["/missing"] && app.chat.session.busy()
+        on_key(mut app, .Text("/hi there"))
+        on_key(mut app, .Enter)
+        assert app.chat.sent == ["/missing", "/hi there"] && app.chat.session.queued() == 1
     }
 }
 
@@ -408,7 +411,7 @@ test "reload suggestions track the task and Enter fills only while busy" {
         }
         on_key(mut app, .Escape)
         let idle = plain_screen(frame(mut app, 42, 12))
-        assert app.chat.editor.text == "/re" && idle.contains("Ctrl+C clear") && !idle.contains("Enter run") && !idle.contains("Enter send")
+        assert app.chat.editor.text == "/re" && idle.contains("Ctrl+C clear") && !idle.contains("Enter run") && idle.contains("Enter send")
     }
 }
 

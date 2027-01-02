@@ -259,7 +259,7 @@ test "a startup skill notice preserves the debug failure and Bash disclosures" {
         assert small.contains(LOG_WARNING) && small.contains("No sandbox.") && small.contains("outside the project")
         let wide = frame(mut app, 100, 24)
         assert wide.contains(LOG_WARNING) && wide.contains("without a sandbox.") && wide.contains("Invalid, unsafe or oversized skill")
-        submit(mut app, "/unknown", false)
+        submit(mut app, "/", false)
         assert !app.chat.startup_notices && frame(mut app, 100, 24).contains("Commands:")
     }
 }

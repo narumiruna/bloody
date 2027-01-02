@@ -36,7 +36,7 @@ test "slash commands stay local; cancelled sign-in never exposes credentials or 
         let app = sample_app()
         app.dir = open_dir(home.path())?
         save_login(app.dir, app.settings, fake_key())?
-        for command in ["/login", "/settings", "/model", "/unknown"] {
+        for command in ["/login", "/settings", "/model", "/help"] {
             submit(mut app, command, false)
             on_key(mut app, .Escape)
             assert app.chat.screen is .Chat
@@ -261,7 +261,7 @@ test "chat arrows recall only submitted messages and restore the draft and curso
         on_key(mut app, .Up)
         assert app.chat.editor.text.is_empty()
         submit(mut app, "第一句", false)
-        submit(mut app, "/unknown", false)
+        submit(mut app, "/new", false)
         submit(mut app, "sk-rejected", false)
         submit(mut app, "second", true)
         on_key(mut app, .Text("ab"))
@@ -433,7 +433,7 @@ test "recall refreshes dismissed slash suggestions for the restored draft only" 
             on_key(mut app, .Text("!"))
             assert app.chat.editor.text == "/mo!d" && app.chat.suggestions.labels.is_empty()
             on_key(mut app, .Enter)
-            assert app.chat.screen is .Chat && app.chat.transcript.contains("Commands:")
+            assert app.chat.screen is .Chat && app.chat.sent == ["prior", "/mo!d"]
         }
     }
 }

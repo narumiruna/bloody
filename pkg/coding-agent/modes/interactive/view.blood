@@ -76,7 +76,7 @@ priv const EXIT_HINT: str = "Ctrl+D exit"
 // the prompt, frame and three-cell gap would crowd it out.
 priv fn inline_steer(app: App, cells: u64) -> bool {
     if !chat_running(app.chat) || app.chat.editing_follow == .Some(true) || !app.chat.notice.is_empty() ||
-        !(input_focus(app) is .Chat) || (!literal_input(app) && local_command(app.chat.editor.text)) { return false }
+        !(input_focus(app) is .Chat) || (!literal_input(app) && local_command(app.chat.editor.text, app.shared)) { return false }
     if app.chat.editor.text.len() > cells || app.chat.editor.text.contains("\n") { return false }
     let width = if app.chat.editor.text.is_empty() { std.text.str_width(STEER_PROMPT) }
         else { std.text.str_width(tui.single_line(app.chat.editor.text)) }
@@ -142,7 +142,7 @@ priv fn tool_toggle_hint(app: App) -> str {
 priv fn chat_footer(app: App, cells: u64, progress_visible: bool, info: str, queue: str, cancel: str) -> str {
     if suggesting(app) { return suggestion_footer(app, info, queue, cells) }
     if app.file_menu { return bar("File search", cancel, cells) }
-    let local = !literal_input(app) && local_command(app.chat.editor.text)
+    let local = !literal_input(app) && local_command(app.chat.editor.text, app.shared)
     if app.chat.editing_follow.is_some() && local { return bar(DRAFT_COMMAND, cancel, cells) }
     let toggle = tool_toggle_hint(app)
     let n = app.chat.transcript.pending()
@@ -666,7 +666,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64, mut tabs: Vec<tui
         else if count > 0 { suggestion_hint(app, count, cells, framed) }
         else if inline_steer(app, cells) { "${key_label(app, .Enter)} steer" }
         else if chat_running(app.chat) || app.file_menu || app.chat.editing_follow.is_some() || literal_input(app) || shell_input(app.chat.editor.text) { "" }
-        else if local_command(app.chat.editor.text) {
+        else if local_command(app.chat.editor.text, app.shared) {
             if blocked_command(app, app.chat.editor.text) { "" }
             else if agent_input(app) || available_commands(app).contains(app.chat.editor.text.trim()) { "${key_label(app, .Enter)} run" } else { "" }
         }

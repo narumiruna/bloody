@@ -58,9 +58,17 @@ priv fn agent_input(app: App) -> bool {
     agent_command(app.chat.editor.text) && !app.file_menu && app.chat.editing_follow.is_none() && !literal_input(app) && !skill_input(app)
 }
 
-priv fn local_command(text: str) -> bool {
-    let start = std.text.trim_start_view(text)
-    (start.starts_with("/") && !start.starts_with(SKILL_PREFIX)) || shell_input(text)
+priv fn slash_command(text: str, shared: bool) -> bool {
+    if !text.starts_with("/") { return false }
+    let name = std.text.lower(text[..command_end(text)])
+    if name == "/" { return true }
+    if shared && name is "/control" | "/recover" | "/detach" | "/draft" | "/allow" | "/deny" { return true }
+    for (command, _) in BUILTINS { if command == name { return true } }
+    false
+}
+
+priv fn local_command(text: str, shared: bool) -> bool {
+    slash_command(std.text.trim_start_view(text), shared) || shell_input(text)
 }
 
 priv fn command_access(name: str) -> CommandAccess {
@@ -71,7 +79,7 @@ priv fn command_access(name: str) -> CommandAccess {
 }
 
 priv fn blocked_command(app: App, text: str) -> bool {
-    if literal_input(app) || !local_command(text) { return false }
+    if literal_input(app) || !local_command(text, app.shared) { return false }
     let input = std.text.trim_start_view(text)
     if app.shared {
         if shell_input(text) { return polling(app) }
@@ -125,11 +133,11 @@ priv fn submit(mut app: App, text: str, follow: bool, interactive: bool = true) 
         return
     }
     let manual = text.starts_with(SKILL_PREFIX)
-    if text.starts_with("/") && !manual {
+    if !manual && text.starts_with("/") && skill_credentials(text) { return line(mut app, "  ! ", CREDENTIAL_WARNING) }
+    if slash_command(text, false) {
         let end = command_end(text)
         let name = std.text.lower(text[..end])
         let arg = text[end..].trim()
-        if skill_credentials(arg) { return line(mut app, "  ! ", CREDENTIAL_WARNING) }
         if name == "/login" {
             if arg.is_empty() { return login_menu(mut app) }
             return account_menu(mut app, .Both, arg)
@@ -334,7 +342,7 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random
     if app.shared {
         if !app.chat.editor.text.trim().is_empty() {
             if app.chat.editing_follow.is_some() && !literal_input(app) &&
-                (local_command(app.chat.editor.text) || std.text.trim_start_view(app.chat.editor.text).starts_with("@")) {
+                (local_command(app.chat.editor.text, app.shared) || std.text.trim_start_view(app.chat.editor.text).starts_with("@")) {
                 app.chat.notice = DRAFT_COMMAND.clone()
                 return
             }
@@ -359,7 +367,7 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random
         reset_recall(mut app)
         return
     }
-    if app.chat.editing_follow.is_some() && local_command(prompt) {
+    if app.chat.editing_follow.is_some() && local_command(prompt, app.shared) {
         app.chat.notice = DRAFT_COMMAND.clone()
         return
     }
