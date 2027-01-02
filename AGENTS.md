@@ -1,3 +1,5 @@
+Write code only in Blood.
+
 This Blood workspace (`workspace.blood`) keeps libraries in `pkg/` and executable entry points in `cmd/bd/`, `cmd/blood-script/` and `cmd/codemode/`. The CodeMode example host and integration tests are in `examples/host/`.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood pkg fetch` from the workspace root on a fresh checkout or after `package.lock` changes.

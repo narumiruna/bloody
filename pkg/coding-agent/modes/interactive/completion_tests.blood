@@ -112,6 +112,62 @@ test "file completion scopes folders, preserves the suffix, and never submits or
     }
 }
 
+test "plain paths complete one level at a time and Tab forces a prefix search" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let app = sample_app()
+        app.dir = "$root/.bd"
+        app.cwd = root.clone()
+        app.home = root.clone()
+        std.sys.Fs.make_dir_all("$root/src/my docs")?
+        std.sys.write_text("$root/src/my docs/hello.txt", "")?
+        std.sys.write_text("$root/src/more.txt", "")?
+        let project = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let scan = PathScan.new(project)
+        defer scan.close()
+        on_key(mut app, .Text("read s"))
+        assert !app.file_menu
+        on_key(mut app, .Tab)
+        finish_paths(mut app, mut scan)
+        on_key(mut app, .Text("r"))
+        assert app.chat.suggestions.labels == ["src/"]
+        on_key(mut app, .Tab)
+        finish_paths(mut app, mut scan)
+        assert app.chat.suggestions.labels == ["src/more.txt", "src/my docs/"]
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        finish_paths(mut app, mut scan)
+        assert app.chat.suggestions.labels == ["src/my docs/hello.txt"]
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "read \"src/my docs/hello.txt\"" && app.chat.sent.is_empty()
+        std.sys.Fs.create_dir("$root/@docs")?
+        std.sys.write_text("$root/@docs/file", "")?
+        completion_text(mut app, "see ")
+        on_key(mut app, .Tab)
+        finish_paths(mut app, mut scan)
+        assert app.chat.suggestions.labels[0] == "@docs/"
+        on_key(mut app, .Tab)
+        finish_paths(mut app, mut scan)
+        assert app.chat.suggestions.labels == ["@docs/file"]
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "see \"@docs/file\""
+        for prefix in ["./", "~/", "$root/", ""] {
+            completion_text(mut app, "read ${prefix}src/mo")
+            finish_paths(mut app, mut scan)
+            assert app.chat.suggestions.labels == ["${prefix}src/more.txt"]
+            on_key(mut app, .Escape)
+            assert !app.file_menu
+        }
+        for text in ["read ../", "read /", "https://example.com/", "/model foo/bar"] {
+            completion_text(mut app, text)
+            assert !app.file_menu
+        }
+    }
+}
+
 test "file completion filters the current cache, drops cancelled results and ignores email and login" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.new()?
