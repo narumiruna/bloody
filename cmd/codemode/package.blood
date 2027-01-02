@@ -1,6 +1,6 @@
 Package {
     name: "cli"
-    version: "0.0.18"
+    version: "0.0.19"
     entry: "cli.main"
     caps: [.Stdio]
     deps: [Dep { name: "codemode" }]
